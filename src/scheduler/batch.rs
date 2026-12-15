@@ -98,6 +98,32 @@ pub struct GpuBatch {
 }
 
 impl GpuBatch {
+    pub fn required_bytes(
+        maximum_tokens: usize,
+        request_slots: usize,
+        pages_per_slot: usize,
+    ) -> Result<usize> {
+        let u32_sz = std::mem::size_of::<u32>();
+        let i64_sz = std::mem::size_of::<i64>();
+        let token_bytes = maximum_tokens
+            .checked_mul(3 * u32_sz + i64_sz)
+            .context("GpuBatch token metadata byte overflow")?;
+        let segment_bytes = request_slots
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_mul(u32_sz))
+            .context("GpuBatch segment metadata byte overflow")?;
+        let block_table_bytes = request_slots
+            .checked_mul(pages_per_slot)
+            .and_then(|v| v.checked_mul(u32_sz))
+            .context("GpuBatch block table byte overflow")?;
+        let staging_bytes = packed_metadata_bytes(maximum_tokens, request_slots)?;
+        token_bytes
+            .checked_add(segment_bytes)
+            .and_then(|v| v.checked_add(block_table_bytes))
+            .and_then(|v| v.checked_add(staging_bytes))
+            .context("GpuBatch total byte overflow")
+    }
     pub fn new(
         runtime: &CudaRuntime,
         maximum_tokens: usize,

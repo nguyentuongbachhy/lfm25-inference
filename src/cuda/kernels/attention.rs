@@ -68,6 +68,26 @@ pub(crate) struct SegmentedFlashPrefillLaunch<'a> {
     pub(crate) total_tokens: usize,
 }
 
+pub(crate) struct HybridAttentionFp8Launch<'a> {
+    pub(crate) page_size: usize,
+    pub(crate) query: &'a CudaSlice<bf16>,
+    pub(crate) current_key: &'a CudaSlice<bf16>,
+    pub(crate) current_value: &'a CudaSlice<bf16>,
+    pub(crate) key_cache: &'a CudaSlice<u8>,
+    pub(crate) value_cache: &'a CudaSlice<u8>,
+    pub(crate) key_scales: &'a CudaSlice<f32>,
+    pub(crate) value_scales: &'a CudaSlice<f32>,
+    pub(crate) block_tables: &'a CudaSlice<u32>,
+    pub(crate) request_slots: &'a CudaSlice<u32>,
+    pub(crate) position_ids: &'a CudaSlice<u32>,
+    pub(crate) segment_offsets: &'a CudaSlice<u32>,
+    pub(crate) output: &'a mut CudaSlice<bf16>,
+    pub(crate) num_tokens: usize,
+    pub(crate) num_pages: usize,
+    pub(crate) block_table_stride: usize,
+    pub(crate) num_segments: usize,
+}
+
 pub(crate) struct AttentionKernels {
     prefill: KernelLaunch,
     prefill_flash: KernelLaunch,
@@ -82,6 +102,8 @@ pub(crate) struct AttentionKernels {
     ragged_ps32: KernelLaunch,
     hybrid_ragged_ps16: KernelLaunch,
     hybrid_ragged_ps32: KernelLaunch,
+    hybrid_ragged_fp8_ps16: KernelLaunch,
+    hybrid_ragged_fp8_ps32: KernelLaunch,
 }
 
 impl KernelSet for AttentionKernels {
@@ -123,6 +145,16 @@ impl KernelSet for AttentionKernels {
             Self::MODULE_NAME,
             "hybrid_ragged_gqa_lfm2_bf16_ps32",
         )?;
+        let hybrid_ragged_fp8_ps16 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "hybrid_ragged_gqa_lfm2_fp8_e4m3_ps16",
+        )?;
+        let hybrid_ragged_fp8_ps32 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "hybrid_ragged_gqa_lfm2_fp8_e4m3_ps32",
+        )?;
 
         Ok(Self {
             prefill: KernelLaunch::new_with_multiple(prefill, MAX_BLOCK_SIZE, 32)?,
@@ -147,6 +179,16 @@ impl KernelSet for AttentionKernels {
             )?,
             hybrid_ragged_ps32: KernelLaunch::new_with_multiple(
                 hybrid_ragged_ps32,
+                MAX_BLOCK_SIZE,
+                32,
+            )?,
+            hybrid_ragged_fp8_ps16: KernelLaunch::new_with_multiple(
+                hybrid_ragged_fp8_ps16,
+                MAX_BLOCK_SIZE,
+                32,
+            )?,
+            hybrid_ragged_fp8_ps32: KernelLaunch::new_with_multiple(
+                hybrid_ragged_fp8_ps32,
                 MAX_BLOCK_SIZE,
                 32,
             )?,
@@ -229,6 +271,110 @@ impl AttentionKernels {
             .arg(current_value)
             .arg(key_cache)
             .arg(value_cache)
+            .arg(block_tables)
+            .arg(request_slots)
+            .arg(position_ids)
+            .arg(segment_offsets)
+            .arg(output)
+            .arg(&num_tokens)
+            .arg(&num_pages)
+            .arg(&block_table_stride)
+            .arg(&num_segments);
+        unsafe {
+            args.launch(config)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn launch_hybrid_ragged_lfm2_fp8_e4m3(
+        &self,
+        stream: &CudaStream,
+        launch: HybridAttentionFp8Launch<'_>,
+    ) -> Result<()> {
+        let HybridAttentionFp8Launch {
+            page_size,
+            query,
+            current_key,
+            current_value,
+            key_cache,
+            value_cache,
+            key_scales,
+            value_scales,
+            block_tables,
+            request_slots,
+            position_ids,
+            segment_offsets,
+            output,
+            num_tokens,
+            num_pages,
+            block_table_stride,
+            num_segments,
+        } = launch;
+        ensure!(
+            num_tokens > 0,
+            "FP8 hybrid ragged attention requires tokens"
+        );
+        ensure!(
+            num_segments > 0,
+            "FP8 hybrid ragged attention requires segments"
+        );
+        ensure!(num_pages > 0, "FP8 hybrid ragged attention requires pages");
+        ensure!(
+            block_table_stride > 0,
+            "FP8 hybrid ragged block table stride must be positive"
+        );
+        let q_required = num_tokens
+            .checked_mul(32 * 64)
+            .context("FP8 hybrid query size overflow")?;
+        let cur_kv_required = num_tokens
+            .checked_mul(8 * 64)
+            .context("FP8 hybrid current KV size overflow")?;
+        let scale_required = num_pages
+            .checked_mul(8)
+            .and_then(|value| value.checked_mul(page_size))
+            .context("FP8 hybrid scale size overflow")?;
+        let cache_required = scale_required
+            .checked_mul(64)
+            .context("FP8 hybrid cache size overflow")?;
+        ensure!(query.len() >= q_required, "FP8 hybrid query too small");
+        ensure!(output.len() >= q_required, "FP8 hybrid output too small");
+        ensure!(
+            current_key.len() >= cur_kv_required && current_value.len() >= cur_kv_required,
+            "FP8 hybrid current KV too small"
+        );
+        ensure!(
+            key_cache.len() >= cache_required && value_cache.len() >= cache_required,
+            "FP8 hybrid KV cache too small"
+        );
+        ensure!(
+            key_scales.len() >= scale_required && value_scales.len() >= scale_required,
+            "FP8 hybrid KV scales too small"
+        );
+        ensure!(
+            request_slots.len() >= num_tokens && position_ids.len() >= num_tokens,
+            "FP8 hybrid metadata too small"
+        );
+        ensure!(
+            segment_offsets.len() > num_segments,
+            "FP8 hybrid segment offsets too small"
+        );
+        let kernel = match page_size {
+            16 => &self.hybrid_ragged_fp8_ps16,
+            32 => &self.hybrid_ragged_fp8_ps32,
+            other => anyhow::bail!("unsupported FP8 hybrid attention page size {other}"),
+        };
+        let blocks = num_tokens
+            .checked_mul(8)
+            .context("FP8 hybrid grid overflow")?;
+        let config = kernel.policy().exact_blocks(blocks)?;
+        let mut args = stream.launch_builder(kernel.function());
+        args.arg(query)
+            .arg(current_key)
+            .arg(current_value)
+            .arg(key_cache)
+            .arg(value_cache)
+            .arg(key_scales)
+            .arg(value_scales)
             .arg(block_tables)
             .arg(request_slots)
             .arg(position_ids)

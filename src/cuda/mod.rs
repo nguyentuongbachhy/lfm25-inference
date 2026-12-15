@@ -24,12 +24,14 @@ pub(crate) mod testing;
 
 pub(crate) use blaslt::{Fp8LinearConfig, fp8::Fp8ScaleMode};
 pub(crate) use kernels::{
-    EmbeddingLaunch, FastRaggedAttentionLaunch, FusedAttentionCommon, FusedDecodeLaunch,
-    FusedRaggedDecodeLaunch, GatherLaunch, HybridAttentionLaunch, KvCacheWriteLaunch,
-    PagedAttentionLaunch, QkPostprocessLaunch, ResidualRmsNormFp8Launch, ResidualRmsNormLaunch,
-    RmsNormLaunch, RopeLaunch, ScatterMetadataLaunch, SegmentedFlashPrefillLaunch,
-    SegmentedShortConvLaunch, ShortConvLaunch, ShortConvWithHistoryLaunch,
-    SplitKRaggedAttentionLaunch,
+    EmbeddingLaunch, FastRaggedAttentionFp8Launch, FastRaggedAttentionLaunch, FusedAttentionCommon,
+    FusedDecodeLaunch, FusedRaggedDecodeLaunch, GatherLaunch, HybridAttentionFp8Launch,
+    HybridAttentionLaunch, KvCacheWriteFp8Launch, KvCacheWriteLaunch, PagedAttentionFp8Launch,
+    PagedAttentionLaunch, QkPostprocessFp8Launch, QkPostprocessLaunch, ResidualRmsNormFp8Launch,
+    ResidualRmsNormLaunch, RmsNormLaunch, RopeLaunch, ScatterMetadataLaunch,
+    SegmentedFlashPrefillLaunch, SegmentedShortConvLaunch, ShortConvLaunch,
+    ShortConvWithHistoryLaunch, SplitKPagedAttentionFp8Launch, SplitKPagedAttentionLaunch,
+    SplitKRaggedAttentionFp8Launch, SplitKRaggedAttentionLaunch,
 };
 #[cfg(test)]
 pub(crate) use kernels::{RaggedAttentionLaunch, RaggedShortConvLaunch};

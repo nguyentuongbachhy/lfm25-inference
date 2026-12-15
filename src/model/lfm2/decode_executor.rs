@@ -1,44 +1,144 @@
+use std::collections::HashMap;
+
+use anyhow::{Context as _, Result, ensure};
+use half::bf16;
+
+use crate::{
+    config::Lfm2Config,
+    cuda::{CudaRuntime, Fp8ScaleMode},
+    ops,
+    tensor::{Shape, Tensor},
+};
+
+use super::{
+    BatchLayerCache, BatchModelCache, Fp8LinearWeight, Lfm2Model, LinearWeight, OperatorWeights,
+    RaggedBatchInput,
+};
+
 const CUDA_GRAPH_MIN_CONTEXT_TOKENS: usize = 128;
 const CUDA_GRAPH_MAX_CONTEXT_TOKENS_EXCLUSIVE: usize = 4117;
+const EXPANDED_GRAPH_MAX_CONTEXT_TOKENS_EXCLUSIVE: usize = 32_769;
+const EXPANDED_GRAPH_MAX_BATCH: usize = 16;
+const MAX_CACHED_DECODE_GRAPHS: usize = 48;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DecodeGraphBucket {
+    MokOneKernel,
     Unsplit,
-    // Split4,
+    Split4,
     Split8,
+    Split16,
+    Split32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DecodeGraphKey {
+    runtime_id: u64,
+    model_id: u64,
+    cache_id: u64,
+    fp8_generation: u64,
+    batch: usize,
+    bucket: DecodeGraphBucket,
+    fp8: bool,
+    kv_fp8: bool,
+    logits_only: bool,
+}
+
+struct StreamCaptureGuard<'a> {
+    stream: &'a std::sync::Arc<cudarc::driver::CudaStream>,
+    active: bool,
+}
+
+impl<'a> StreamCaptureGuard<'a> {
+    fn begin(stream: &'a std::sync::Arc<cudarc::driver::CudaStream>) -> Result<Self> {
+        stream
+            .begin_capture(
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+            .context("failed to begin bounded CUDA Graph decode capture")?;
+        Ok(Self {
+            stream,
+            active: true,
+        })
+    }
+
+    fn end(mut self) -> Result<Option<cudarc::driver::CudaGraph>> {
+        self.active = false;
+        self.stream
+            .end_capture(
+                cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+            )
+            .context("failed to end bounded CUDA Graph decode capture")
+    }
+}
+
+impl Drop for StreamCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.stream.end_capture(
+                cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+            );
+        }
+    }
 }
 
 struct DecodeGraphCache {
     enabled: bool,
-    unsplit: Option<cudarc::driver::CudaGraph>,
-    // split4: Option<cudarc::driver::CudaGraph>,
-    split8: Option<cudarc::driver::CudaGraph>,
+    expanded: bool,
+    clock: u64,
+    graphs: HashMap<DecodeGraphKey, (cudarc::driver::CudaGraph, u64)>,
+}
+
+fn expanded_cuda_graphs_from_env() -> bool {
+    std::env::var("LFM25_EXPANDED_CUDA_GRAPHS")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
 }
 
 impl DecodeGraphCache {
     fn new(runtime: &CudaRuntime) -> Self {
         Self {
             enabled: runtime.graph_capture_compatible(),
-            unsplit: None,
-            // split4: None,
-            split8: None,
+            expanded: expanded_cuda_graphs_from_env(),
+            clock: 0,
+            graphs: HashMap::new(),
         }
     }
 
-    fn get(&self, bucket: DecodeGraphBucket) -> Option<&cudarc::driver::CudaGraph> {
-        match bucket {
-            DecodeGraphBucket::Unsplit => self.unsplit.as_ref(),
-            // DecodeGraphBucket::Split4 => self.split4.as_ref(),
-            DecodeGraphBucket::Split8 => self.split8.as_ref(),
-        }
+    fn get(&mut self, key: DecodeGraphKey) -> Option<&cudarc::driver::CudaGraph> {
+        self.clock = self.clock.saturating_add(1);
+        let tick = self.clock;
+        self.graphs.get_mut(&key).map(|(graph, last_used)| {
+            *last_used = tick;
+            &*graph
+        })
     }
 
-    fn insert(&mut self, bucket: DecodeGraphBucket, graph: cudarc::driver::CudaGraph) {
-        match bucket {
-            DecodeGraphBucket::Unsplit => self.unsplit = Some(graph),
-            // DecodeGraphBucket::Split4 => self.split4 = Some(graph),
-            DecodeGraphBucket::Split8 => self.split8 = Some(graph),
+    fn insert(
+        &mut self,
+        runtime: &CudaRuntime,
+        key: DecodeGraphKey,
+        graph: cudarc::driver::CudaGraph,
+    ) {
+        if self.graphs.len() >= MAX_CACHED_DECODE_GRAPHS
+            && !self.graphs.contains_key(&key)
+            && let Some(victim) = self
+                .graphs
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| *k)
+        {
+            // Ensure no in-flight replay references the evicted graph before drop.
+            let _ = runtime.synchronize();
+            self.graphs.remove(&victim);
         }
+        self.clock = self.clock.saturating_add(1);
+        self.graphs.insert(key, (graph, self.clock));
     }
 }
 
@@ -61,7 +161,7 @@ pub(crate) struct DecodeExecutor {
     logits: Tensor<bf16>,
     fp8_input: Tensor<u8>,
     attention_splitk_partials: Tensor<f32>,
-    sampled: Tensor<u32>,
+    pub(super) sampled: Tensor<u32>,
     splitk_attention_enabled: bool,
     cuda_graphs: DecodeGraphCache,
 }
@@ -169,8 +269,46 @@ fn linear_decode_into(
 }
 
 impl DecodeExecutor {
+    pub(crate) fn required_bytes(config: &Lfm2Config, maximum_tokens: usize) -> Result<usize> {
+        let hidden = config.hidden_size;
+        let intermediate = config.effective_intermediate_size();
+        let kv_width = config.num_key_value_heads * config.head_dim();
+        let wide_width = (intermediate * 2).max(hidden * 3);
+        let fp8_input_width = intermediate.max(hidden);
+        let splitk_workspace = ops::splitk_workspace_elements(maximum_tokens)?;
+
+        let bf16_cols = hidden
+            .checked_mul(5)
+            .and_then(|v| v.checked_add(kv_width * 2))
+            .and_then(|v| v.checked_add(wide_width))
+            .and_then(|v| v.checked_add(intermediate))
+            .and_then(|v| v.checked_add(config.vocab_size))
+            .context("decode executor bf16 workspace width overflow")?;
+        let bf16_bytes = maximum_tokens
+            .checked_mul(bf16_cols)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<bf16>()))
+            .context("decode executor bf16 byte overflow")?;
+        let fp8_bytes = maximum_tokens
+            .checked_mul(fp8_input_width)
+            .context("decode executor fp8 byte overflow")?;
+        let splitk_bytes = splitk_workspace
+            .checked_mul(std::mem::size_of::<f32>())
+            .context("decode executor split-K byte overflow")?;
+        let sampled_bytes = maximum_tokens
+            .checked_mul(std::mem::size_of::<u32>())
+            .context("decode executor sampled byte overflow")?;
+        bf16_bytes
+            .checked_add(fp8_bytes)
+            .and_then(|v| v.checked_add(splitk_bytes))
+            .and_then(|v| v.checked_add(sampled_bytes))
+            .context("decode executor total byte overflow")
+    }
+
     fn new(runtime: &CudaRuntime, config: &Lfm2Config, maximum_tokens: usize) -> Result<Self> {
-        ensure!(maximum_tokens > 0, "decode executor requires token capacity");
+        ensure!(
+            maximum_tokens > 0,
+            "decode executor requires token capacity"
+        );
         let hidden = config.hidden_size;
         let intermediate = config.effective_intermediate_size();
         let kv_width = config.num_key_value_heads * config.head_dim();
@@ -189,11 +327,11 @@ impl DecodeExecutor {
             value: runtime.alloc_uninit::<bf16>(Shape::new([maximum_tokens, kv_width]))?,
             wide: runtime.alloc_uninit::<bf16>(Shape::new([maximum_tokens, wide_width]))?,
             activated: runtime.alloc_uninit::<bf16>(Shape::new([maximum_tokens, intermediate]))?,
-            logits: runtime.alloc_uninit::<bf16>(Shape::new([maximum_tokens, config.vocab_size]))?,
+            logits: runtime
+                .alloc_uninit::<bf16>(Shape::new([maximum_tokens, config.vocab_size]))?,
             fp8_input: runtime.alloc_fp8(Shape::new([maximum_tokens, fp8_input_width]))?,
-            attention_splitk_partials: runtime.alloc_uninit::<f32>(Shape::new([
-                splitk_workspace,
-            ]))?,
+            attention_splitk_partials: runtime
+                .alloc_uninit::<f32>(Shape::new([splitk_workspace]))?,
             sampled: runtime.alloc_uninit::<u32>(Shape::new([maximum_tokens]))?,
             splitk_attention_enabled: splitk_attention_enabled_from_env(),
             cuda_graphs: DecodeGraphCache::new(runtime),
@@ -201,7 +339,7 @@ impl DecodeExecutor {
     }
 
     #[inline]
-    fn eligible(&self, input: &RaggedBatchInput<'_>) -> bool {
+    pub(super) fn eligible(&self, input: &RaggedBatchInput<'_>) -> bool {
         let tokens = input.token_ids.len();
         if tokens == 0 || tokens > self.maximum_tokens {
             return false;
@@ -226,7 +364,13 @@ impl DecodeExecutor {
                 .all(|(index, &row)| usize::try_from(row).ok() == Some(index))
     }
 
-    fn cuda_graph_bucket(&self, cache: &BatchModelCache) -> Option<DecodeGraphBucket> {
+    fn cuda_graph_key(
+        &self,
+        runtime: &CudaRuntime,
+        model: &Lfm2Model,
+        cache: &BatchModelCache,
+        logits_only: bool,
+    ) -> Option<DecodeGraphKey> {
         if !self.cuda_graphs.enabled || !self.splitk_attention_enabled {
             return None;
         }
@@ -234,20 +378,71 @@ impl DecodeExecutor {
         let num_tokens = metadata.token_ids().numel();
         let context_tokens = metadata.max_context_tokens();
         let page_size = cache.page_size.value();
-        if num_tokens != 1
-            || page_size != 16
+        if page_size != 16 || context_tokens == 0 {
+            return None;
+        }
+        if self.cuda_graphs.expanded {
+            if num_tokens == 0
+                || num_tokens > EXPANDED_GRAPH_MAX_BATCH
+                || context_tokens >= EXPANDED_GRAPH_MAX_CONTEXT_TOKENS_EXCLUSIVE
+            {
+                return None;
+            }
+            let bucket = if !cache.kv_precision().is_fp8()
+                && ops::should_use_mok_one_kernel(page_size, context_tokens, num_tokens)
+            {
+                DecodeGraphBucket::MokOneKernel
+            } else {
+                match ops::splitk_decode_splits(num_tokens, context_tokens, page_size) {
+                    1 => DecodeGraphBucket::Unsplit,
+                    4 => DecodeGraphBucket::Split4,
+                    8 => DecodeGraphBucket::Split8,
+                    16 => DecodeGraphBucket::Split16,
+                    32 => DecodeGraphBucket::Split32,
+                    _ => return None,
+                }
+            };
+            return Some(DecodeGraphKey {
+                runtime_id: runtime.id(),
+                model_id: model.id,
+                cache_id: cache.id,
+                fp8_generation: model.fp8_generation,
+                batch: num_tokens,
+                bucket,
+                fp8: model.decode_fp8_enabled,
+                kv_fp8: cache.kv_precision().is_fp8(),
+                logits_only,
+            });
+        }
+
+        if logits_only
+            || num_tokens != 1
             || !(CUDA_GRAPH_MIN_CONTEXT_TOKENS..CUDA_GRAPH_MAX_CONTEXT_TOKENS_EXCLUSIVE)
                 .contains(&context_tokens)
-            || ops::should_use_mok_one_kernel(page_size, context_tokens, num_tokens)
+            || (!cache.kv_precision().is_fp8()
+                && ops::should_use_mok_one_kernel(page_size, context_tokens, num_tokens))
         {
             return None;
         }
-        match ops::splitk_decode_splits(num_tokens, context_tokens, page_size) {
-            1 => Some(DecodeGraphBucket::Unsplit),
-            4 => None,
-            8 => Some(DecodeGraphBucket::Split8),
-            _ => None,
-        }
+        let bucket = match ops::splitk_decode_splits(num_tokens, context_tokens, page_size) {
+            1 => DecodeGraphBucket::Unsplit,
+            4 => DecodeGraphBucket::Split4,
+            8 => DecodeGraphBucket::Split8,
+            16 => DecodeGraphBucket::Split16,
+            32 => DecodeGraphBucket::Split32,
+            _ => return None,
+        };
+        Some(DecodeGraphKey {
+            runtime_id: runtime.id(),
+            model_id: model.id,
+            cache_id: cache.id,
+            fp8_generation: model.fp8_generation,
+            batch: 1,
+            bucket,
+            fp8: model.decode_fp8_enabled,
+            kv_fp8: cache.kv_precision().is_fp8(),
+            logits_only: false,
+        })
     }
 
     fn forward_prepared_dispatch(
@@ -256,55 +451,124 @@ impl DecodeExecutor {
         runtime: &CudaRuntime,
         cache: &mut BatchModelCache,
     ) -> Result<()> {
-        let Some(bucket) = self.cuda_graph_bucket(cache) else {
+        let Some(key) = self.cuda_graph_key(runtime, model, cache, false) else {
             return self.forward_prepared(model, runtime, cache);
         };
 
-        // Graph replay executes fixed B1 kernel arguments against persistent
-        // storage. A prior direct larger-batch step can leave the host-side
-        // logical shape of `sampled` larger than one, so restore the externally
-        // observed shape before replay.
-        self.sampled.set_logical_shape(Shape::new([1]))?;
-        if let Some(graph) = self.cuda_graphs.get(bucket) {
+        self.sampled.set_logical_shape(Shape::new([key.batch]))?;
+        if let Some(graph) = self.cuda_graphs.get(key) {
             graph
                 .launch()
                 .context("bounded CUDA Graph decode replay failed")?;
             return Ok(());
         }
 
-        // First use of each measured-safe topology is captured lazily. Metadata
-        // preparation has already completed outside capture. Synchronize once so
-        // capture cannot inherit an uncaptured dependency, then execute the new
-        // graph once because stream capture records work without running it.
         runtime.synchronize()?;
-        let stream = runtime.stream();
-        stream
-            .begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-            .context("failed to begin bounded CUDA Graph decode capture")?;
-        self.forward_prepared(model, runtime, cache)?;
-        let graph = stream
-            .end_capture(
-                cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
-            )
-            .context("failed to end bounded CUDA Graph decode capture")?
-            .context("bounded CUDA Graph decode capture returned no graph")?;
-        graph
-            .upload()
-            .context("failed to upload bounded CUDA Graph decode")?;
+        let capture_and_upload = (|| -> Result<cudarc::driver::CudaGraph> {
+            let guard = StreamCaptureGuard::begin(runtime.stream())?;
+            let capture_result = self.forward_prepared(model, runtime, cache);
+            let ended = guard.end();
+            capture_result?;
+            let graph = ended?.context("bounded CUDA Graph decode capture returned no graph")?;
+            graph
+                .upload()
+                .context("failed to upload bounded CUDA Graph decode")?;
+            Ok(graph)
+        })();
+
+        let graph = match capture_and_upload {
+            Ok(graph) => graph,
+            Err(err) => {
+                eprintln!(
+                    "warning: CUDA Graph capture/upload failed ({err:#}); disabling graphs for executor and falling back to eager decode"
+                );
+                self.cuda_graphs.enabled = false;
+                return self.forward_prepared(model, runtime, cache);
+            }
+        };
+
         runtime.synchronize()?;
         graph
             .launch()
             .context("failed to execute newly captured CUDA Graph decode")?;
-        self.cuda_graphs.insert(bucket, graph);
+        self.cuda_graphs.insert(runtime, key, graph);
+        Ok(())
+    }
+
+    fn forward_prepared_logits_dispatch(
+        &mut self,
+        model: &Lfm2Model,
+        runtime: &CudaRuntime,
+        cache: &mut BatchModelCache,
+    ) -> Result<()> {
+        let Some(key) = self.cuda_graph_key(runtime, model, cache, true) else {
+            return self.forward_prepared_logits_only(model, runtime, cache);
+        };
+
+        self.logits
+            .set_logical_shape(Shape::new([key.batch, model.config.vocab_size]))?;
+        self.sampled.set_logical_shape(Shape::new([key.batch]))?;
+        if let Some(graph) = self.cuda_graphs.get(key) {
+            graph
+                .launch()
+                .context("bounded CUDA Graph logits-only decode replay failed")?;
+            return Ok(());
+        }
+
+        runtime.synchronize()?;
+        let capture_and_upload = (|| -> Result<cudarc::driver::CudaGraph> {
+            let guard = StreamCaptureGuard::begin(runtime.stream())?;
+            let capture_result = self.forward_prepared_logits_only(model, runtime, cache);
+            let ended = guard.end();
+            capture_result?;
+            let graph =
+                ended?.context("bounded CUDA Graph logits-only capture returned no graph")?;
+            graph
+                .upload()
+                .context("failed to upload bounded CUDA Graph logits-only decode")?;
+            Ok(graph)
+        })();
+
+        let graph = match capture_and_upload {
+            Ok(graph) => graph,
+            Err(err) => {
+                eprintln!(
+                    "warning: CUDA Graph logits-only capture/upload failed ({err:#}); falling back to eager decode"
+                );
+                self.cuda_graphs.enabled = false;
+                return self.forward_prepared_logits_only(model, runtime, cache);
+            }
+        };
+
+        runtime.synchronize()?;
+        graph
+            .launch()
+            .context("failed to execute newly captured CUDA Graph logits-only decode")?;
+        self.cuda_graphs.insert(runtime, key, graph);
         Ok(())
     }
 
     #[cfg(test)]
-    fn set_cuda_graphs_enabled_for_test(&mut self, enabled: bool) {
+    pub(super) fn set_cuda_graphs_enabled_for_test(&mut self, enabled: bool) {
         self.cuda_graphs.enabled = enabled;
     }
 
-    fn forward_prepared(
+    #[cfg(test)]
+    pub(super) fn set_expanded_cuda_graphs_for_test(&mut self, expanded: bool) {
+        self.cuda_graphs.expanded = expanded;
+    }
+
+    pub(super) fn forward_prepared(
+        &mut self,
+        model: &Lfm2Model,
+        runtime: &CudaRuntime,
+        cache: &mut BatchModelCache,
+    ) -> Result<()> {
+        self.forward_prepared_logits_only(model, runtime, cache)?;
+        ops::argmax_rows_bf16_into(runtime, &self.logits, &mut self.sampled)
+    }
+
+    fn forward_prepared_logits_only(
         &mut self,
         model: &Lfm2Model,
         runtime: &CudaRuntime,
@@ -339,7 +603,12 @@ impl DecodeExecutor {
             ..
         } = self;
 
-        ops::embedding_bf16_into(runtime, metadata.token_ids(), &model.weights.embedding, hidden)?;
+        ops::embedding_bf16_into(
+            runtime,
+            metadata.token_ids(),
+            &model.weights.embedding,
+            hidden,
+        )?;
         ops::rms_norm_bf16_into(
             runtime,
             hidden,
@@ -400,11 +669,13 @@ impl DecodeExecutor {
                     )?;
                     value.set_logical_shape(Shape::new([num_tokens, 8, 64]))?;
 
-                    if ops::should_use_mok_one_kernel(
-                        arena.page_size().value(),
-                        metadata.max_context_tokens(),
-                        num_tokens,
-                    ) {
+                    if !arena.precision().is_fp8()
+                        && ops::should_use_mok_one_kernel(
+                            arena.page_size().value(),
+                            metadata.max_context_tokens(),
+                            num_tokens,
+                        )
+                    {
                         ops::fused_ragged_paged_attention_decode_lfm2_bf16_into(
                             runtime,
                             ops::FusedRaggedAttentionInput {
@@ -563,7 +834,8 @@ impl DecodeExecutor {
         } else {
             ops::linear_bf16_into(runtime, normalized, &model.weights.embedding, logits)?;
         }
-        ops::argmax_rows_bf16_into(runtime, logits, sampled)
+        let _ = sampled;
+        Ok(())
     }
 }
 
@@ -654,5 +926,20 @@ impl Lfm2Model {
         cache.prepare_ragged(runtime, input)?;
         executor.forward_prepared_dispatch(self, runtime, cache)?;
         Ok(Some(&executor.sampled))
+    }
+
+    pub(crate) fn try_forward_ragged_decode_logits<'a>(
+        &self,
+        runtime: &CudaRuntime,
+        cache: &mut BatchModelCache,
+        executor: &'a mut DecodeExecutor,
+        input: &RaggedBatchInput<'_>,
+    ) -> Result<Option<(&'a mut Tensor<bf16>, &'a mut Tensor<u32>)>> {
+        if !executor.eligible(input) {
+            return Ok(None);
+        }
+        cache.prepare_ragged(runtime, input)?;
+        executor.forward_prepared_logits_dispatch(self, runtime, cache)?;
+        Ok(Some((&mut executor.logits, &mut executor.sampled)))
     }
 }

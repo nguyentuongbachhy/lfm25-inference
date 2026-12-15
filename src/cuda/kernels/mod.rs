@@ -24,10 +24,15 @@ use attention::AttentionKernels;
 #[cfg(test)]
 pub(crate) use attention::RaggedAttentionLaunch;
 pub(crate) use attention::{
-    HybridAttentionLaunch, PagedAttentionLaunch, SegmentedFlashPrefillLaunch,
+    HybridAttentionFp8Launch, HybridAttentionLaunch, PagedAttentionLaunch,
+    SegmentedFlashPrefillLaunch,
 };
 use attention_async_fast::AsyncAttentionFastKernels;
-pub(crate) use attention_async_fast::{FastRaggedAttentionLaunch, SplitKRaggedAttentionLaunch};
+pub(crate) use attention_async_fast::{
+    FastRaggedAttentionFp8Launch, FastRaggedAttentionLaunch, PagedAttentionFp8Launch,
+    SplitKPagedAttentionFp8Launch, SplitKPagedAttentionLaunch, SplitKRaggedAttentionFp8Launch,
+    SplitKRaggedAttentionLaunch,
+};
 use attention_fused::FusedAttentionKernels;
 pub(crate) use attention_fused::{
     FusedAttentionCommon, FusedDecodeLaunch, FusedRaggedDecodeLaunch,
@@ -39,11 +44,11 @@ use gather::GatherKernels;
 pub(crate) use gather::GatherLaunch;
 use kernel_set::KernelSet;
 use kv_cache::KvCacheKernels;
-pub(crate) use kv_cache::KvCacheWriteLaunch;
+pub(crate) use kv_cache::{KvCacheWriteFp8Launch, KvCacheWriteLaunch};
 use metadata::MetadataKernels;
 pub(crate) use metadata::ScatterMetadataLaunch;
 use qk_postprocess::QkPostprocessKernels;
-pub(crate) use qk_postprocess::QkPostprocessLaunch;
+pub(crate) use qk_postprocess::{QkPostprocessFp8Launch, QkPostprocessLaunch};
 use residual_rms_fp8::ResidualRmsFp8Kernels;
 pub(crate) use residual_rms_fp8::ResidualRmsNormFp8Launch;
 use rms_norm::RmsNormKernels;

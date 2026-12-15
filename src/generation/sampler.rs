@@ -1,9 +1,13 @@
-use std::collections::HashSet;
-
 use anyhow::{Result, ensure};
+#[cfg(feature = "cuda")]
 use half::bf16;
 
-use crate::{cuda::CudaRuntime, ops, tensor::Tensor};
+#[cfg(feature = "cuda")]
+use crate::{
+    cuda::CudaRuntime,
+    ops,
+    tensor::{Shape, Tensor},
+};
 
 pub const DEFAULT_SAMPLING_SEED: u64 = 0x4c46_4d32;
 
@@ -11,6 +15,7 @@ pub const DEFAULT_SAMPLING_SEED: u64 = 0x4c46_4d32;
 pub struct SamplingConfig {
     pub temperature: f32,
     pub top_k: usize,
+    pub top_p: f32,
     pub repetition_penalty: f32,
     pub seed: u64,
 }
@@ -20,6 +25,7 @@ impl Default for SamplingConfig {
         Self {
             temperature: 0.0,
             top_k: 50,
+            top_p: 1.0,
             repetition_penalty: 1.0,
             seed: DEFAULT_SAMPLING_SEED,
         }
@@ -34,13 +40,22 @@ impl SamplingConfig {
         );
         ensure!(self.top_k > 0, "top_k must be positive");
         ensure!(
+            self.top_p.is_finite() && self.top_p > 0.0 && self.top_p <= 1.0,
+            "top_p must be finite and in (0, 1]"
+        );
+        ensure!(
             self.repetition_penalty.is_finite() && self.repetition_penalty >= 1.0,
             "repetition_penalty must be finite and >= 1"
         );
         Ok(self)
     }
+
+    pub fn is_greedy(self) -> bool {
+        self.temperature == 0.0 && self.repetition_penalty == 1.0
+    }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub struct Sampler {
     config: SamplingConfig,
     random_state: u64,
@@ -60,6 +75,7 @@ impl Sampler {
         })
     }
 
+    #[cfg(feature = "cuda")]
     pub fn sample(
         &mut self,
         runtime: &CudaRuntime,
@@ -72,73 +88,35 @@ impl Sampler {
             logits.dims()
         );
 
-        if self.config.temperature == 0.0 && self.config.repetition_penalty == 1.0 {
+        if self.config.is_greedy() {
             let token = ops::argmax_bf16(runtime, logits)?;
             return Ok(runtime.download(&token)?[0]);
         }
 
-        let host = runtime.download(logits)?;
-        let repeated: HashSet<u32> = history.iter().copied().collect();
-        let mut candidates: Vec<(u32, f32)> = host
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let mut score = value.to_f32();
-                if repeated.contains(&(index as u32)) {
-                    score = if score >= 0.0 {
-                        score / self.config.repetition_penalty
-                    } else {
-                        score * self.config.repetition_penalty
-                    };
-                }
-                (index as u32, score)
-            })
-            .collect();
-
-        if self.config.temperature == 0.0 {
-            return candidates
-                .into_iter()
-                .max_by(|left, right| left.1.total_cmp(&right.1))
-                .map(|candidate| candidate.0)
-                .ok_or_else(|| anyhow::anyhow!("sampler received empty logits"));
-        }
-
-        let keep = self.config.top_k.min(candidates.len());
-        if keep < candidates.len() {
-            candidates.select_nth_unstable_by(keep - 1, |left, right| right.1.total_cmp(&left.1));
-            candidates.truncate(keep);
-        }
-
-        let maximum = candidates
-            .iter()
-            .map(|candidate| candidate.1)
-            .max_by(f32::total_cmp)
-            .ok_or_else(|| anyhow::anyhow!("sampler received empty logits"))?;
-        let mut total = 0.0f64;
-        let probabilities: Vec<f64> = candidates
-            .iter()
-            .map(|candidate| {
-                let probability =
-                    f64::from(((candidate.1 - maximum) / self.config.temperature).exp());
-                total += probability;
-                probability
-            })
-            .collect();
-        ensure!(
-            total.is_finite() && total > 0.0,
-            "sampling probabilities are invalid"
-        );
-
-        let mut threshold = self.next_unit_f64() * total;
-        for (candidate, probability) in candidates.iter().zip(probabilities) {
-            if threshold <= probability {
-                return Ok(candidate.0);
-            }
-            threshold -= probability;
-        }
-        Ok(candidates[candidates.len() - 1].0)
+        let mut output = runtime.alloc_u32(Shape::new([1]))?;
+        let mut rng_states = [self.random_state];
+        let top_k = u32::try_from(self.config.top_k.min(logits.dims()[1])).unwrap_or(u32::MAX);
+        let offsets = [0u32, u32::try_from(history.len()).unwrap_or(u32::MAX)];
+        let hist_len = offsets[1] as usize;
+        ops::sample_rows_bf16_into(
+            runtime,
+            logits,
+            ops::BatchedSamplingParams {
+                temperatures: &[self.config.temperature],
+                top_ks: &[top_k],
+                top_ps: &[self.config.top_p],
+                repetition_penalties: &[self.config.repetition_penalty],
+                history_tokens: &history[..hist_len],
+                history_offsets: &offsets,
+                rng_states: &mut rng_states,
+            },
+            &mut output,
+        )?;
+        self.random_state = rng_states[0];
+        Ok(runtime.download(&output)?[0])
     }
 
+    #[cfg(test)]
     fn next_unit_f64(&mut self) -> f64 {
         let mut value = self.random_state;
         value ^= value << 13;
@@ -166,6 +144,22 @@ mod tests {
         assert!(
             SamplingConfig {
                 top_k: 0,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SamplingConfig {
+                top_p: 0.0,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SamplingConfig {
+                top_p: 1.5,
                 ..Default::default()
             }
             .validate()

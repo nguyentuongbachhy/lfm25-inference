@@ -234,3 +234,141 @@ fn bench_cuda_graph_production_dispatch_abba() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn expanded_multibatch_cuda_graphs_exact_parity() -> Result<()> {
+    if !model_dir().exists() || !policy_path().exists() {
+        return Ok(());
+    }
+    let runtime = CudaRuntime::new(0)?;
+    let model = load_model(&runtime)?;
+    for &(batch, context) in &[
+        (1usize, 32usize),
+        (1, 512),
+        (2, 32),
+        (4, 32),
+        (8, 32),
+        (16, 32),
+        (2, 256),
+        (4, 256),
+        (8, 256),
+        (16, 256),
+    ] {
+        let mut direct_gpu = Vec::new();
+        let mut graph_gpu = Vec::new();
+        let mut direct_submit = Vec::new();
+        let mut graph_submit = Vec::new();
+        let mut reference_trace: Option<Vec<Vec<u32>>> = None;
+
+        for expanded in [false, true, true, false] {
+            let mut cache = prefill_cache(&runtime, &model, batch, context)?;
+            let mut executor = model.new_decode_executor(&runtime, batch)?;
+            executor.set_cuda_graphs_enabled_for_test(expanded);
+            executor.set_expanded_cuda_graphs_for_test(expanded);
+
+            let request_slots: Vec<u32> = (0..batch).map(|i| i as u32).collect();
+            let segment_offsets: Vec<u32> = (0..=batch).map(|i| i as u32).collect();
+            let mut trace = Vec::with_capacity(WARMUP_STEPS + MEASURED_STEPS);
+
+            for step in 0..(WARMUP_STEPS + MEASURED_STEPS) {
+                let token_ids: Vec<u32> = (0..batch)
+                    .map(|slot| 5000u32 + (step * 17 + slot) as u32)
+                    .collect();
+                let positions = vec![(context + step) as u32; batch];
+                let input = RaggedBatchInput {
+                    token_ids: &token_ids,
+                    positions: &positions,
+                    request_slots: &request_slots,
+                    segment_offsets: &segment_offsets,
+                    segment_slots: &request_slots,
+                    output_rows: &request_slots,
+                };
+                let gpu_started = runtime.record_timing_event()?;
+                let submit_started = Instant::now();
+                let sampled = model
+                    .try_forward_ragged_decode(&runtime, &mut cache, &mut executor, &input)?
+                    .context("decode dispatch fell back")?;
+                let gpu_finished = runtime.record_timing_event()?;
+                let submit = submit_started.elapsed().as_secs_f64() * 1_000_000.0;
+                let elapsed = runtime.elapsed_ms(&gpu_started, &gpu_finished)?;
+                trace.push(runtime.download(sampled)?);
+                if step >= WARMUP_STEPS {
+                    if expanded {
+                        graph_gpu.push(elapsed);
+                        graph_submit.push(submit);
+                    } else {
+                        direct_gpu.push(elapsed);
+                        direct_submit.push(submit);
+                    }
+                }
+            }
+            if let Some(ref expected) = reference_trace {
+                ensure!(
+                    trace == *expected,
+                    "expanded CUDA Graph trace mismatch at B={batch} C={context}"
+                );
+            } else {
+                reference_trace = Some(trace);
+            }
+        }
+        let d_mean = mean(&direct_gpu);
+        let g_mean = mean(&graph_gpu);
+        let d_p95 = percentile(&direct_gpu, 0.95);
+        let g_p95 = percentile(&graph_gpu, 0.95);
+        let d_sub = mean(&direct_submit);
+        let g_sub = mean(&graph_submit);
+        eprintln!(
+            "expanded_cuda_graph_abba B={batch} C={context} direct_ms={d_mean:.4} graph_ms={g_mean:.4} speedup={:.4}x direct_p95={d_p95:.4} graph_p95={g_p95:.4} p95_speedup={:.4}x submit_us={d_sub:.1}->{g_sub:.1} ({:.1}x) exact=true",
+            d_mean / g_mean,
+            d_p95 / g_p95,
+            d_sub / g_sub,
+        );
+    }
+
+    // Verify logits-only CUDA Graph replay (used by stochastic sampling & JSON grammar)
+    // matches eager logits-only bit-for-bit across all 65,536 vocab logits!
+    for &(batch, context) in &[(1usize, 32usize), (4, 64)] {
+        let mut ref_logits_steps: Option<Vec<Vec<u16>>> = None;
+        for graph_on in [false, true] {
+            let mut cache = prefill_cache(&runtime, &model, batch, context)?;
+            let mut executor = model.new_decode_executor(&runtime, batch)?;
+            executor.set_cuda_graphs_enabled_for_test(graph_on);
+            executor.set_expanded_cuda_graphs_for_test(graph_on);
+            let request_slots: Vec<u32> = (0..batch).map(|i| i as u32).collect();
+            let segment_offsets: Vec<u32> = (0..=batch).map(|i| i as u32).collect();
+            let mut steps = Vec::new();
+            for step in 0..4usize {
+                let token_ids: Vec<u32> = (0..batch)
+                    .map(|slot| 4000u32 + (step * 19 + slot) as u32)
+                    .collect();
+                let positions = vec![(context + step) as u32; batch];
+                let input = RaggedBatchInput {
+                    token_ids: &token_ids,
+                    positions: &positions,
+                    request_slots: &request_slots,
+                    segment_offsets: &segment_offsets,
+                    segment_slots: &request_slots,
+                    output_rows: &request_slots,
+                };
+                let (logits, _) = model
+                    .try_forward_ragged_decode_logits(&runtime, &mut cache, &mut executor, &input)?
+                    .context("logits-only decode fell back")?;
+                let bits: Vec<u16> = runtime
+                    .download(logits)?
+                    .into_iter()
+                    .map(half::bf16::to_bits)
+                    .collect();
+                steps.push(bits);
+            }
+            if let Some(ref expected) = ref_logits_steps {
+                ensure!(
+                    steps == *expected,
+                    "logits-only CUDA Graph mismatch at B={batch} C={context}"
+                );
+            } else {
+                ref_logits_steps = Some(steps);
+            }
+        }
+    }
+    Ok(())
+}

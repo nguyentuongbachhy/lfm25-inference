@@ -34,7 +34,7 @@ pub(crate) use attention::paged_attention_lfm2_bf16_sync;
 pub(crate) use attention::{HybridRaggedAttentionInput, hybrid_ragged_attention_lfm2_bf16};
 pub use attention::{prefill_attention_lfm2_bf16, segmented_prefill_attention_lfm2_bf16};
 pub(crate) use attention_async_fast::{
-    FastRaggedAttentionInput, paged_attention_fast_lfm2_bf16,
+    FastRaggedAttentionInput, paged_attention_fast_lfm2_bf16, paged_attention_splitk_lfm2_bf16,
     paged_ragged_attention_fast_lfm2_bf16, paged_ragged_attention_fast_lfm2_bf16_into,
     paged_ragged_attention_splitk_lfm2_bf16_into, splitk_workspace_elements,
 };
@@ -61,6 +61,7 @@ pub(crate) use rms_norm::{
 };
 pub use rms_norm::{residual_rms_norm_bf16, rms_norm_bf16};
 pub use rope::rope_qk_bf16_inplace;
+pub(crate) use sampling::{BatchedSamplingParams, SamplingWorkspace, sample_rows_bf16_into};
 pub(crate) use sampling_dispatch::argmax_rows_bf16_into;
 #[cfg(test)]
 pub(crate) use sampling_dispatch::set_atomic_argmax_test_override;

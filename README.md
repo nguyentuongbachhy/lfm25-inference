@@ -7,23 +7,23 @@ cuBLASLt GEMMs, paged KV caching, fused activations, low-latency decode, continu
 batching, and an OpenAI-compatible HTTP API server without PyTorch, Candle, GGUF/GGML, ONNX, or Burn.
 
 Key runtime features:
-- **OpenAI & Ollama Drop-in Serving**: Full OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/models` and native Ollama `/api/tags`, `/api/version`, `/api/show`, `/api/chat`, `/api/generate` endpoints with NDJSON streaming.
-- **High Concurrency Continuous Batching**: Zero-overhead continuous batching scaling up to **817+ tok/s** ($C=8$) on an RTX 5060 Laptop GPU.
-- **Multi-Turn Radix Tree Prefix Caching**: Automated KV block reuse across conversation turns delivering **6.20x TTFT speedup** on multi-turn chats.
-- **CUDA Graphs Decode Acceleration**: Default-enabled lazy graph capture reducing single-stream decode host launch overhead by 9.3x.
-- **Structured Outputs (JSON Schema)**: Strict OpenAI `response_format: {"type": "json_schema" | "json_object"}` alongside Ollama `format` / `options` schema compatibility with automated markdown fence stripping.
-- **Tensor Core FlashAttention**: Contiguous & segmented/ragged prefill FlashAttention delivering up to 2.51x E2E prefill speedup with zero padding waste.
-- **Selective FP8 E4M3 Decode**: Model-quality validated (+0.226% NLL delta) delivering up to 1.221x TPOT speedup at short context.
-- **Scratchless Atomic Greedy Argmax**: High-speed reduction for $B \le 16$ bypassing CPU staging with 100% top-1 agreement.
-- **Conservative Empirical Defaults**: High-risk paths (speculative decoding, fused RMS/SwiGLU) gated to opt-in flags after rigorous ABBA parity and latency verification.
+- **OpenAI & Ollama Compatible Serving (Documented Subset)**: Hyper 1.x HTTP/1.1 server implementing OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/models` and Ollama `/api/tags`, `/api/version`, `/api/show`, `/api/chat`, `/api/generate` (including `options` and real UTC timestamps) with SSE/NDJSON streaming, pre-`200 OK` GPU admission confirmation, bounded backpressure, slow-reader write timeouts, cancellation propagation, and `SIGINT`/`SIGTERM` graceful in-flight drain (see [`docs/campaign/capability_matrix.md`](docs/campaign/capability_matrix.md) for exact supported/rejected parameters).
+- **Continuous GPU Batching**: Authoritatively token-accounted continuous batching scaling up to **1,129.1 ± 25.3 gen tok/s (cold)** / **1,207.7 ± 11.5 gen tok/s (warm)** at $C=8$ and **2,095.4 ± 83.2 gen tok/s (cold)** / **2,442.7 ± 10.6 gen tok/s (warm)** at $C=16$ (`max_tokens=64`, RTX 5060 Laptop GPU, binary `81744e4f`; [`docs/campaign/final_benchmark_cold.json`](docs/campaign/final_benchmark_cold.json), [`docs/campaign/final_benchmark_warm.json`](docs/campaign/final_benchmark_warm.json)).
+- **Bounded Multi-Turn Radix Prefix Caching**: Reference-aware leaf-LRU KV & recurrent-convolution checkpoint cache with transactional pin-before-insert publication, fail-closed authenticated per-tenant bearer cache isolation (`LFM25_TENANT_KEYS=tenantA:secretA,...`, ignoring caller-supplied headers; cache confidentiality boundary only, not hard QoS/timing isolation), optional trusted-proxy header isolation (`LFM25_ENABLE_CACHE_NAMESPACES=1` + `X-Cache-Namespace`), authenticated admission diagnostics (`GET /metrics`), and `LFM25_DISABLE_PREFIX_CACHE=1` toggle ([`docs/campaign/final_prefix_caching.json`](docs/campaign/final_prefix_caching.json)).
+- **Bounded Multi-Batch & Logits-Only CUDA Graphs**: Default-enabled 48-entry LRU graph cache keyed by monotonic `(runtime_id, model_id, cache_id, fp8_generation, kv_fp8)` covering $B \le 16$ across `MokOneKernel`, `Unsplit`, `Split4`, `Split8`, `Split16`, and `Split32` buckets (up to `32,768` context) for both greedy and stochastic/structured-JSON (`logits_only`) paths with 100% bit-identical parity (`LFM25_EXPANDED_CUDA_GRAPHS=0` to disable).
+- **GPU-Native Batched Sampling**: Persistent `SamplingWorkspace` (zero per-step allocs) executing device-resident temperature, exact 64-bit radix top-k, 32-bit top-p nucleus, deduplicated repetition penalty, and deterministic seeded RNG with zero CPU logit downloads; differentially verified against CPU softmax reference.
+- **Structured Outputs (Levels 1–3)**: Level 1 strict JSON Schema keyword allowlist (`400` on unsupported keywords like `$ref`, `pattern`, `multipleOf`, `format`); Level 2 strict post-generation JSON Schema validation + truncation rejection (`422`); Level 3 GPU logit-masked RFC-8259 JSON PDA with typed `JsonRootKind` and full RFC-3629 multi-byte UTF-8 support (e.g. Vietnamese/CJK/emoji split across BPE tokens) initialized off the GPU-owner thread (`~13 ms`).
+- **Tensor Core FlashAttention**: Contiguous & segmented/ragged prefill FlashAttention with zero padding waste.
+- **Selective FP8 E4M3 Decode (v2 Provenance-Gated)**: Checkpoint- and GPU-validated (+0.226% NLL delta) selective FP8 decode policy (`schema_version: 2`, verifying full-file `model_sha256`, `config_sha256`, `tokenizer_sha256`, and GPU compute capability before auto-loading, falling back safely to BF16 on mismatch; serves decode batches $B \le 64$).
+- **Hardened Security Defaults**: Loopback-only default with post-bind resolved-IP verification; non-loopback bindings fail closed unless `LFM25_API_KEY` or `LFM25_TENANT_KEYS` is configured (constant-time Bearer auth), strict configurable CORS allowlist (`LFM25_CORS_ORIGINS`, no wildcard `*`), security headers, connection/tokenization/body/header/timeout bounds, and a `1000 RPS` default global token-bucket rate limiter (`LFM25_RATE_LIMIT_RPS`, exempting `/health`).
 
 The current validated target is an NVIDIA GeForce RTX 5060 Laptop GPU
 (Blackwell GeForce SM120) with CUDA 12.8.x. BF16 remains the golden reference
 and fallback path. A checkpoint- and GPU-specific selective E4M3 policy is
 available for decode.
 
-For the complete validated results, see
-[`docs/final_release_report.md`](docs/final_release_report.md) and [`walkthrough.md`](walkthrough.md).
+For full engineering verification, invariants, capability boundaries, and canonical benchmarks, see
+[`docs/campaign/campaign_report.md`](docs/campaign/campaign_report.md) and [`docs/campaign/capability_matrix.md`](docs/campaign/capability_matrix.md).
 
 ## Requirements
 
@@ -81,10 +81,16 @@ Check the project:
 LLM_CUDA_ARCH=compute_120 cargo check --all-features
 ```
 
-Run the correctness suite:
+Run the CPU-only correctness suite (no CUDA, NVCC, or model weights required):
 
 ```bash
-LLM_CUDA_ARCH=compute_120 cargo test --release -- --test-threads=1
+cargo test --locked --no-default-features --lib
+```
+
+Run the full GPU correctness suite:
+
+```bash
+LLM_CUDA_ARCH=compute_120 cargo test --locked --release -- --test-threads=1
 ```
 
 GPU tests and benchmarks require direct CUDA device access.
@@ -159,8 +165,17 @@ The runtime includes an OpenAI-compatible and vLLM-aligned HTTP API server power
 | `POST` | `/api/show` | Ollama | Show model architecture, context length, template, and parameters |
 | `GET` | `/api/version` | Ollama | Ollama version compatibility probe (`{"version": "0.1.0"}`) |
 | `GET` | `/health` | Generic | Server health check (`{"status": "ok"}`) |
+| `GET` | `/metrics`, `/v1/metrics` | Generic | Structured JSON admission rejection counters, KV/cache gauges, and 4-regime EWMA telemetry (requires Bearer auth when configured) |
 | `GET` | `/version` | Generic | Runtime version information |
-| `OPTIONS`| `*` | CORS | CORS preflight with full permissive headers for web UI / browser access |
+| `OPTIONS`| `*` | CORS | CORS preflight restricted to configured `LFM25_CORS_ORIGINS` allowlist (no wildcard `*`) |
+
+### Security & Serving Configuration
+
+- **Non-loopback binding & TLS requirement:** Binding outside loopback (e.g. `0.0.0.0:8088`) fails at startup unless `LFM25_API_KEY` or `LFM25_TENANT_KEYS` is set; all non-health routes (including `/metrics` and `/v1/metrics`) then require `Authorization: Bearer <token>` (constant-time verified, zero secret logging). Note that under `LFM25_TENANT_KEYS`, any authenticated tenant token can read global engine gauges on `/metrics`; restrict `/metrics` at the reverse proxy if tenant-level telemetry isolation is desired. Because the server speaks plaintext HTTP/1.1 only, **non-loopback deployments MUST terminate TLS at an external reverse proxy or ingress** so bearer credentials never traverse untrusted networks in cleartext.
+- **CORS:** Omitted by default; set comma-separated allowed origins via `LFM25_CORS_ORIGINS=https://app.example.com`.
+- **Rate limiting:** Global token bucket enabled by default at `1000 RPS` (configurable via `LFM25_RATE_LIMIT_RPS`; shared across tenants; health endpoints `/health`, `/v1/health` are exempt).
+- **Prefix cache controls & isolation scope:** Enabled by default in single-tenant namespace `0`; for fail-closed authenticated per-tenant prefix-cache confidentiality set `LFM25_TENANT_KEYS=tenantA:secretA,tenantB:secretB` (rejects empty/malformed/duplicate entries and ambiguous combinations with `LFM25_API_KEY` or `LFM25_ENABLE_CACHE_NAMESPACES=1`; derives `cache_namespace` strictly from authenticated bearer identities and ignores caller-supplied `X-Cache-Namespace` headers). Note: authenticated tenant keys enforce **prefix-cache confidentiality isolation** (disjoint radix roots, KV pages, and checkpoints), not complete multi-tenant security, hard compute QoS/fairness, or timing-side-channel isolation across shared GPU batches. For mutually trusted clients/proxies only, `LFM25_ENABLE_CACHE_NAMESPACES=1` enables header selection; disable prefix caching via `LFM25_DISABLE_PREFIX_CACHE=1`.
+- **Bounds:** `2 MiB` max request body, `128` max headers, `256` max concurrent connections, `16` max concurrent tokenization workers, bounded streaming channels, `15s` slow-reader write timeout, and `10s` graceful drain on `SIGINT`/`SIGTERM`.
 
 ### Starting the Server
 
@@ -170,7 +185,7 @@ Start the production continuous server on port `8088` (or any custom port):
 LLM_CUDA_ARCH=compute_120 cargo run --release -- \
   --model models/LFM2.5-1.2B-Instruct \
   --serve 127.0.0.1:8088 \
-  --hardware-profile docs/serving/fp8-splitk-hardware-ps16.cost-model.json
+  --hardware-profile docs/serving/m19-gqa4-hardware-ps16.cost-model.json
 ```
 
 > [!NOTE]
@@ -227,7 +242,7 @@ curl --noproxy "*" -N -s -X POST http://127.0.0.1:8088/v1/chat/completions \
 
 #### 3. Structured Output (OpenAI `json_schema`)
 
-Enforce strict JSON schema validation for reliable tool calling, information extraction, and agent workflows:
+Enforce JSON syntax masking during decode and Level-2 JSON Schema validation on the completed response (note: OpenAI `tools`/`tool_choice` function-calling parameters are not supported and return `400 Bad Request`):
 
 ```bash
 curl --noproxy "*" -s -X POST http://127.0.0.1:8088/v1/chat/completions \
@@ -267,7 +282,7 @@ curl --noproxy "*" -s -X POST http://127.0.0.1:8088/v1/chat/completions \
 
 #### 4. Ollama Payload Compatibility (`format` + `options`)
 
-Clients configured for Ollama can call `/v1/chat/completions` directly without modification:
+Supported Ollama request fields (`format`, `options.temperature`, `options.top_k`, `options.top_p`, `options.repeat_penalty`, `options.num_predict`) are accepted on `/v1/chat/completions`, `/api/chat`, and `/api/generate` (see [`docs/campaign/capability_matrix.md`](docs/campaign/capability_matrix.md) for the exact supported subset):
 
 ```bash
 curl --noproxy "*" -s -X POST http://127.0.0.1:8088/v1/chat/completions \
@@ -315,7 +330,7 @@ curl --noproxy "*" -s -X POST http://127.0.0.1:8088/v1/completions \
 
 #### 6. Native Ollama Chat (`/api/chat` - NDJSON Streaming)
 
-Drop-in replacement for Ollama clients and OpenWebUI. By default, `stream` is `true` emitting newline-delimited JSON (NDJSON) chunks:
+Compatible with the core Ollama chat streaming subset (`messages`, `format`, `options`, `stream`). By default, `stream` is `true`, emitting newline-delimited JSON (NDJSON) chunks:
 
 ```bash
 curl --noproxy "*" -N -s -X POST http://127.0.0.1:8088/api/chat \
@@ -350,47 +365,55 @@ curl --noproxy "*" -N -s -X POST http://127.0.0.1:8088/api/generate \
 #### 8. CORS Preflight Check
 
 ```bash
-curl --noproxy "*" -s -I -X OPTIONS http://127.0.0.1:8088/v1/chat/completions
-# Returns HTTP/1.1 204 No Content with Access-Control-Allow-Origin: *
+# Requires LFM25_CORS_ORIGINS=http://localhost:3000 to echo Access-Control-Allow-Origin
+curl --noproxy "*" -s -I -X OPTIONS \
+  -H "Origin: http://localhost:3000" \
+  http://127.0.0.1:8088/v1/chat/completions
+# Returns HTTP/1.1 204 No Content (no Access-Control-Allow-Origin unless origin is allowlisted)
 ```
 
 ### Performance & Scalability Evidence
 
-#### Continuous Batching Concurrency Scaling (RTX 5060 Laptop GPU)
+All HTTP serving figures below use authoritative engine-reported `usage.generated_tokens` and `usage.prompt_tokens_details.cached_tokens`, explicit cold (`0.0%` cached verified) and warm (`>97%` cached) modes, 5 measured waves per concurrency level after warmup, and 95% confidence intervals (final M29 release binary SHA-256 `81744e4f`, RTX 5060 Laptop GPU, FP8 v2 policy, M19 GQA-4 BF16 paged decode attention, VRAM-resident `m19-gqa4-hardware-ps16.cost-model.json`, `max_tokens=64`, `temperature=0.0`). These end-to-end HTTP serving figures include tokenization, prefill, scheduling, and SSE transport and are reported separately from isolated kernel and engine-level batched decode numbers. See [`docs/campaign/benchmark_methodology.md`](docs/campaign/benchmark_methodology.md).
 
-Continuous serving throughput under simultaneous active client streams ($C \in \{1, 2, 4, 8\}$):
+#### Continuous Batching Concurrency Scaling (Cold vs. Warm Prefix Cache — HTTP Serving)
 
-| Concurrency ($C$) | Total Tokens | Wall Clock (s) | Aggregate Throughput | Per-Stream Throughput | Mean TTFT | Scaling Efficiency |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | 44 tok | 0.29 s | **151.1 tok/s** | 151.1 tok/s | 18.14 ms | 1.00x |
-| **2** | 83 tok | 0.31 s | **270.0 tok/s** | 135.0 tok/s | 20.46 ms | 1.79x |
-| **4** | 170 tok | 0.32 s | **530.9 tok/s** | 132.7 tok/s | 29.93 ms | 3.51x |
-| **8** | 333 tok | 0.33 s | **1,006.8 tok/s** | 125.9 tok/s | 34.10 ms | **6.66x (>1k tok/s)** |
+| Concurrency ($C$) | Cold Gen Throughput (tok/s) | Cold Mean TPOT | Cold Mean TTFT | Cold Cached | Warm Gen Throughput (tok/s) | Warm Mean TTFT | Warm Cached |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | **167.9 ± 2.7** | 5.48 ms | 25.3 ms | 0.0% | **174.7 ± 4.7** | 16.9 ms | 97.6% |
+| **2** | **285.4 ± 6.0** | 5.47 ms | 29.3 ms | 0.0% | **312.3 ± 8.5** | 20.4 ms | 97.1% |
+| **4** | **561.7 ± 9.4** | 5.53 ms | 35.3 ms | 0.0% | **596.3 ± 16.8** | 18.5 ms | 97.0% |
+| **8** | **1,129.1 ± 25.3** | 5.51 ms | 44.2 ms | 0.0% | **1,207.7 ± 11.5** | 20.8 ms | 97.5% |
+| **16** | **2,095.4 ± 83.2** | 5.61 ms | 67.0 ms | 0.0% | **2,442.7 ± 10.6** | 19.3 ms | 98.1% |
+
+Canonical artifacts: [`docs/campaign/final_benchmark_cold.json`](docs/campaign/final_benchmark_cold.json) and [`docs/campaign/final_benchmark_warm.json`](docs/campaign/final_benchmark_warm.json).
 
 #### Multi-Turn Radix Tree Prefix Caching Speedup
 
-Measured on a ~600-token enterprise document context:
+Measured on a 738-token multi-turn prompt with unique cold session nonce ([`docs/campaign/final_prefix_caching.json`](docs/campaign/final_prefix_caching.json), binary `81744e4f`):
 
-| Turn | Status | Prompt Size | Time-to-First-Token (TTFT) | Total Time | Speedup |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Turn 1** | Cold Prefill | ~600 tokens | **170.47 ms** | 291.53 ms | Baseline (1.0x) |
-| **Turn 2** | Radix Cache Hit | ~630 tokens (prefix cached) | **27.74 ms** | 125.90 ms | **6.15x Faster TTFT** |
+| Turn | Status | Prompt Size | Cached Tokens | Time-to-First-Token (TTFT) | Total Time | Speedup |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Turn 1** | Cold Prefill | 738 tokens | 0 | **118.5 ms** | 163.6 ms | Baseline (1.0x) |
+| **Turn 2** | Radix Cache Hit | 768 tokens | 736 | **18.5 ms** | 50.5 ms | **6.40x Faster TTFT** |
 
 `--page-size` and precision selection are engine startup policies. They are not
 request-level overrides.
 
 ### Production Defaults & Empirical Gating Matrix
 
-All runtime defaults are frozen according to empirical ABBA benchmarking across 5 diverse prompt languages (English, Vietnamese, French, German, and Rust programming) on the target RTX 5060 Laptop GPU.
+All runtime defaults are frozen according to empirical ABBA benchmarking across diverse prompt languages on the target RTX 5060 Laptop GPU.
 
 | Optimization / Flag | Production Default | Environment Variable | CLI Flag | Empirical Gate Verdict |
 |---|:---:|---|---|---|
 | **Selective FP8 E4M3** | **ON** | Auto-detected from `docs/benchmarks/fp8/` | `--fp8-policy <path>` | **ACCEPT**: +0.226% NLL delta, 1.221x TPOT speedup |
 | **Tensor Core FlashAttention** | **ON** | Built-in | Built-in | **ACCEPT**: 2.513x TTFT speedup, zero padding overhead |
 | **Atomic Greedy Argmax** | **ON** ($B \le 16$) | Built-in | Built-in | **ACCEPT**: 2.0–2.54x kernel speedup, 100% top-1 agreement |
-| **Radix Tree Prefix Caching** | **ON** | Built-in | Built-in | **ACCEPT**: 6.20x TTFT speedup on multi-turn conversations |
-| **Bounded CUDA Graphs** | **ON** | `LFM25_CUDA_GRAPHS=1` | Built-in | **ACCEPT**: 9.3x CPU launch overhead reduction |
-| **Speculative Decoding** | **OFF** (`0`) | `LFM25_SPECULATIVE_DRAFT=0` | `--speculative-draft <N>` | **REJECT AS DEFAULT**: 80% non-deterministic parity failure (LFM SSM rollback). Opt-in only. |
+| **M19 GQA-4 BF16 Paged Decode Attention** | **ON** | Built-in | Built-in | **ACCEPT**: `1.66–2.36x` isolated ragged kernel & `14.57x` `attn_xqa` / `2.14x` E2E CLI step gain at `C=15,743`, `100%` exact greedy parity |
+| **M20/M28 FP8 E4M3 KV Cache (Fused QK Write)** | **OFF** (opt-in) | `LFM25_KV_FP8=1` | `--kv-fp8` | **ACCEPT AS OPT-IN**: `1.882x` aggregate KV page capacity (`13,527 -> 25,463` pages), `1.68–1.78x` isolated cold-DRAM kernel speedup (`B=8..32`), `-3.4%` CLI step at `B=1, 16K`, `+0.287%` PPL across 10 domains / 710 tok, `5/9 == 5/9` BF16/FP8 needle parity |
+| **Radix Tree Prefix Caching** | **ON** | `LFM25_DISABLE_PREFIX_CACHE=0`, `LFM25_TENANT_KEYS` | Built-in | **ACCEPT**: Bounded leaf-LRU eviction, fail-closed bearer-bound cache confidentiality, `6.40x` multi-turn TTFT speedup |
+| **Bounded Multi-Batch & Logits CUDA Graphs** | **ON** ($B \le 16$) | `LFM25_CUDA_GRAPHS=1`, `LFM25_EXPANDED_CUDA_GRAPHS=1` | Built-in | **ACCEPT**: 48-entry LRU cache (`MokOneKernel`/`Unsplit`/`Split4`/`Split8`/`Split16`/`Split32`, greedy + `logits_only`, `kv_fp8`), `+10.6%` warm HTTP `C=16` TPS (`2,442.7 tok/s`), `0` bit diffs vs eager |
+| **Speculative Decoding** | **OFF** (`0`) | `LFM25_SPECULATIVE_DRAFT=0` | `--speculative-draft <N>` | **REJECT AS DEFAULT**: Layer-0 `cuBLASLt` `M=4` vs `M=1` 1-ULP accumulation compounds to `0.094–0.125` logit delta on BF16, plus CLI FP8 `M=4 > maximum_fp8_batch=1` fallback. Opt-in only. |
 | **Fused Residual RMSNorm** | **OFF** (`false`) | `LFM25_FUSED_RMS_FP8=0` | `--fused-rms-fp8` | **REJECT AS DEFAULT**: +0.55% speedup fails $\ge 1.0\%$ threshold. Opt-in only. |
 | **Fused SwiGLU $\to$ FP8** | **OFF** (`false`) | `LFM25_FUSED_SWIGLU_FP8=0` | `--fused-swiglu-fp8` | **REJECT AS DEFAULT**: +0.05%–0.13% incremental benefit is pure noise. Opt-in only. |
 | **Metadata Scratchpad** | **OFF** (`false`) | `LFM25_METADATA_SCRATCH=0` | `--metadata-scratch` | **REJECT**: -0.17% throughput regression. |
@@ -460,7 +483,7 @@ LLM_CUDA_ARCH=compute_120 cargo run --release -- \
   --model models/LFM2.5-1.2B-Instruct \
   --fp8-policy docs/benchmarks/fp8/selected-policy.json \
   --benchmark-load docs/serving/ps16-load.json \
-  --hardware-profile docs/serving/fp8-splitk-hardware-ps16.cost-model.json \
+  --hardware-profile docs/serving/m19-gqa4-hardware-ps16.cost-model.json \
   --page-size 16
 ```
 
@@ -556,17 +579,19 @@ The main directories are:
 src/        Rust runtime, model, engine, serving, and CUDA integration
 kernels/    CUDA kernel sources
 models/     local model checkpoints (not expected to be committed)
-docs/       commands, benchmark evidence, research decisions, and roadmap
-research/   isolated experimental implementations and harnesses
-scripts/    benchmark and research automation
+docs/       commands, campaign reports, benchmark evidence, and architecture
+scripts/    architecture boundary checks, serving tests, and benchmark automation
 ```
 
 ## Documentation
 
 Start with these files:
 
-- [`docs/final_release_report.md`](docs/final_release_report.md) — consolidated
-  validated milestone and final results.
+- [`docs/campaign/campaign_report.md`](docs/campaign/campaign_report.md) — consolidated engineering campaign report, finding register, verification results, and optimization decisions.
+- [`docs/campaign/architecture.md`](docs/campaign/architecture.md) — module boundaries, dependency direction, and ownership model.
+- [`docs/campaign/invariants_and_lifecycle.md`](docs/campaign/invariants_and_lifecycle.md) — request lifecycle, allocator, radix eviction, and VRAM budget invariants.
+- [`docs/campaign/capability_matrix.md`](docs/campaign/capability_matrix.md) — supported vs. unsupported API, sampling, structured output, and deployment capabilities.
+- [`docs/final_release_report.md`](docs/final_release_report.md) — historical pre-campaign release report.
 - [`docs/command.md`](docs/command.md) — runnable correctness, benchmark,
   profiling, serving, and FP8 commands.
 - [`docs/optimization.md`](docs/optimization.md) — historical implemented
@@ -587,10 +612,10 @@ Start with these files:
 - The runtime is currently specialized for `LFM2.5-1.2B-Instruct`.
 - The published performance evidence is specific to the measured RTX 5060
   Laptop GPU / SM120 environment.
-- The validated E4M3 policy targets selected M=1 decode GEMMs.
+- The validated E4M3 policy accelerates selective decode GEMMs (up to $B \le 64$ in `DecodeExecutor` serving; CLI single-prompt uses $B = 1$).
 - BF16 weights remain resident alongside persistent selected FP8 copies.
 - Prefill remains BF16.
-- KV cache remains BF16.
+- KV cache defaults to BF16; validated opt-in per-(token, KV-head) FP8 E4M3 KV cache (`--kv-fp8` / `LFM25_KV_FP8=1`) with fused 1-kernel QK Norm + RoPE + FP8 KV write provides `1.882×` aggregate resident KV page capacity across all active and cached slots (`13,527` pages / `216,432` tokens BF16 -> `25,463` pages / `407,408` tokens FP8; distinct from the `2,048`-token interactive prompt admission limit and `32,768`-token architectural max), `1.68–1.78×` isolated cold-DRAM high-batch attention kernel speedup, and `-3.4%` CLI step latency at `B=1, 16K` (`+0.287%` PPL across 10 domains / 710 tokens) while keeping BF16 as the exact reference default.
 - Long-context decode receives less benefit from weight-only FP8 because
   attention and KV traffic become a larger fraction of TPOT.
 - Research branches may contain rejected or experimental code that is not part

@@ -3,7 +3,7 @@ use half::bf16;
 
 use crate::{
     cuda::{CudaRuntime, Fp8LinearConfig, Fp8ScaleMode},
-    model::quantization::ScalarScale,
+    precision::ScalarScale,
     tensor::{Shape, Tensor},
 };
 

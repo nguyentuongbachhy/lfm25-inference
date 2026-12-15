@@ -306,6 +306,8 @@ pub(crate) struct Fp8MatmulPlan {
     b_layout: MatrixLayout,
     c_layout: MatrixLayout,
     algo: sys::cublasLtMatmulAlgo_t,
+    candidates: Vec<sys::cublasLtMatmulAlgo_t>,
+    tuned: bool,
     _scales: ScaleStorage,
 }
 
@@ -324,8 +326,16 @@ impl Fp8MatmulPlan {
         let (a_scale_ptr, b_scale_ptr) = scales.device_pointers(stream);
         desc.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
         let preference = MatmulPreference::new(workspace_size)?;
-        let heuristic = unsafe {
-            result::get_matmul_algo_heuristic(
+        let mut results = [sys::cublasLtMatmulHeuristicResult_t {
+            algo: sys::cublasLtMatmulAlgo_t { data: [0; 8] },
+            workspaceSize: 0,
+            state: sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED,
+            wavesCount: 0.0,
+            reserved: [0; 4],
+        }; super::plan::MAX_HEURISTIC_CANDIDATES];
+        let mut returned = 0i32;
+        let status = unsafe {
+            sys::cublasLtMatmulAlgoGetHeuristic(
                 handle,
                 desc.raw(),
                 a_layout.raw(),
@@ -333,21 +343,43 @@ impl Fp8MatmulPlan {
                 c_layout.raw(),
                 c_layout.raw(),
                 preference.raw,
+                super::plan::MAX_HEURISTIC_CANDIDATES as i32,
+                results.as_mut_ptr(),
+                &mut returned,
             )
-        }
-        .context("cuBLASLt failed to select FP8 matmul algorithm")?;
+        };
         ensure!(
-            heuristic.workspaceSize <= workspace_size,
-            "cuBLASLt FP8 algorithm requires {} bytes, workspace has {} bytes",
-            heuristic.workspaceSize,
-            workspace_size
+            status == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && returned > 0,
+            "cuBLASLt failed to select FP8 matmul algorithm (status={status:?}, returned={returned})"
         );
+        let candidates: Vec<sys::cublasLtMatmulAlgo_t> = results
+            .iter()
+            .take(returned as usize)
+            .filter(|entry| {
+                entry.state == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                    && entry.workspaceSize <= workspace_size
+            })
+            .map(|entry| entry.algo)
+            .collect();
+        ensure!(
+            !candidates.is_empty(),
+            "cuBLASLt returned no valid FP8 matmul algorithm within {workspace_size} byte workspace"
+        );
+        let algo = candidates[0];
+        // Restrict inline FP8 autotuning to large-weight M=64 shapes (>= 64 MiB,
+        // cold DRAM) where cuBLASLt heuristic #0 exhibits a verified 2.6x collapse
+        // (e.g. lm_head M=64: 992 -> 380 us), avoiding any live-serving TTFT stall
+        // on interactive batch sizes M <= 63.
+        let weight_bytes = key.n.saturating_mul(key.k);
+        let tuned = candidates.len() <= 1 || key.m != 64 || weight_bytes < 64 * 1024 * 1024;
         Ok(Self {
             desc,
             a_layout,
             b_layout,
             c_layout,
-            algo: heuristic.algo,
+            algo,
+            candidates,
+            tuned,
             _scales: scales,
         })
     }
@@ -366,6 +398,16 @@ impl Fp8MatmulPlan {
     }
     pub(crate) fn algo(&self) -> &sys::cublasLtMatmulAlgo_t {
         &self.algo
+    }
+    pub(crate) fn is_tuned(&self) -> bool {
+        self.tuned
+    }
+    pub(crate) fn candidates(&self) -> &[sys::cublasLtMatmulAlgo_t] {
+        &self.candidates
+    }
+    pub(crate) fn set_tuned_algo(&mut self, algo: sys::cublasLtMatmulAlgo_t) {
+        self.algo = algo;
+        self.tuned = true;
     }
 }
 

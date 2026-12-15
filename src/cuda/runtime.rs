@@ -1,4 +1,9 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 use anyhow::{Context as _, Result, ensure};
 use cudarc::driver::{
@@ -26,6 +31,7 @@ fn cuda_graphs_enabled_from_env() -> bool {
 }
 
 pub struct CudaRuntime {
+    id: u64,
     _context: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     kernels: Kernels,
@@ -66,6 +72,7 @@ impl CudaRuntime {
         let blaslt = BlasLt::new(stream.clone())?;
 
         Ok(Self {
+            id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             _context: context,
             stream,
             kernels,
@@ -82,6 +89,10 @@ impl CudaRuntime {
         &self._context
     }
 
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn graph_capture_compatible(&self) -> bool {
         self.graph_capture_compatible
     }
@@ -94,6 +105,12 @@ impl CudaRuntime {
         self._context
             .name()
             .context("failed to query CUDA device name")
+    }
+
+    pub(crate) fn compute_capability(&self) -> Result<(i32, i32)> {
+        self._context
+            .compute_capability()
+            .context("failed to query CUDA compute capability")
     }
 
     pub(crate) fn memory_info(&self) -> Result<(usize, usize)> {
@@ -349,15 +366,25 @@ impl CudaRuntime {
         self.fp8_pool.stats()
     }
 
-    pub(crate) fn record_timing_event(&self) -> Result<TimingEvent> {
+    pub(crate) fn create_timing_event(&self) -> Result<TimingEvent> {
         let event = self
             ._context
             .new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
             .context("failed to create CUDA timing event")?;
-        event
-            .record(&self.stream)
-            .context("failed to record CUDA timing event")?;
         Ok(TimingEvent { event })
+    }
+
+    pub(crate) fn record_into_timing_event(&self, timing: &TimingEvent) -> Result<()> {
+        timing
+            .event
+            .record(&self.stream)
+            .context("failed to record CUDA timing event")
+    }
+
+    pub(crate) fn record_timing_event(&self) -> Result<TimingEvent> {
+        let timing = self.create_timing_event()?;
+        self.record_into_timing_event(&timing)?;
+        Ok(timing)
     }
 
     pub(crate) fn elapsed_ms(&self, start: &TimingEvent, end: &TimingEvent) -> Result<f64> {

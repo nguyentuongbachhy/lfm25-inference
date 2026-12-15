@@ -5,7 +5,7 @@ use half::bf16;
 
 use crate::{
     cache::PagedKvArena,
-    cuda::{CudaRuntime, HybridAttentionLaunch},
+    cuda::{CudaRuntime, HybridAttentionFp8Launch, HybridAttentionLaunch},
     tensor::{Shape, Tensor},
 };
 #[cfg(test)]
@@ -216,30 +216,60 @@ pub(crate) fn hybrid_ragged_attention_lfm2_bf16(
     ensure!(segment_offsets.numel() >= 2, "hybrid segments are empty");
     let num_segments = segment_offsets.numel() - 1;
     let mut output = runtime.alloc_bf16(Shape::new([num_tokens, 32, 64]))?;
-    unsafe {
-        runtime
-            .kernels()
-            .attention()
-            .launch_hybrid_ragged_lfm2_bf16(
-                runtime.stream(),
-                HybridAttentionLaunch {
-                    page_size: arena.page_size().value(),
-                    query: query.storage(),
-                    current_key: current_key.storage(),
-                    current_value: current_value.storage(),
-                    key_cache: arena.key().storage(),
-                    value_cache: arena.value().storage(),
-                    block_tables: block_tables.storage(),
-                    request_slots: request_slots.storage(),
-                    position_ids: position_ids.storage(),
-                    segment_offsets: segment_offsets.storage(),
-                    output: output.storage_mut(),
-                    num_tokens,
-                    num_pages: arena.num_pages(),
-                    block_table_stride,
-                    num_segments,
-                },
-            )?;
+    if let Some((k_fp8, v_fp8, k_scales, v_scales)) = arena.fp8_parts() {
+        unsafe {
+            runtime
+                .kernels()
+                .attention()
+                .launch_hybrid_ragged_lfm2_fp8_e4m3(
+                    runtime.stream(),
+                    HybridAttentionFp8Launch {
+                        page_size: arena.page_size().value(),
+                        query: query.storage(),
+                        current_key: current_key.storage(),
+                        current_value: current_value.storage(),
+                        key_cache: k_fp8.storage(),
+                        value_cache: v_fp8.storage(),
+                        key_scales: k_scales.storage(),
+                        value_scales: v_scales.storage(),
+                        block_tables: block_tables.storage(),
+                        request_slots: request_slots.storage(),
+                        position_ids: position_ids.storage(),
+                        segment_offsets: segment_offsets.storage(),
+                        output: output.storage_mut(),
+                        num_tokens,
+                        num_pages: arena.num_pages(),
+                        block_table_stride,
+                        num_segments,
+                    },
+                )?;
+        }
+    } else {
+        unsafe {
+            runtime
+                .kernels()
+                .attention()
+                .launch_hybrid_ragged_lfm2_bf16(
+                    runtime.stream(),
+                    HybridAttentionLaunch {
+                        page_size: arena.page_size().value(),
+                        query: query.storage(),
+                        current_key: current_key.storage(),
+                        current_value: current_value.storage(),
+                        key_cache: arena.key().storage(),
+                        value_cache: arena.value().storage(),
+                        block_tables: block_tables.storage(),
+                        request_slots: request_slots.storage(),
+                        position_ids: position_ids.storage(),
+                        segment_offsets: segment_offsets.storage(),
+                        output: output.storage_mut(),
+                        num_tokens,
+                        num_pages: arena.num_pages(),
+                        block_table_stride,
+                        num_segments,
+                    },
+                )?;
+        }
     }
     Ok(output)
 }

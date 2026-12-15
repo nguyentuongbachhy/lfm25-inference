@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cudarc::{
     cublaslt::{result, sys},
-    driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, sys::CUdevice_attribute},
+    driver::{
+        CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
+        sys::{CUdevice_attribute, CUevent_flags, CUstreamCaptureStatus, cuStreamIsCapturing},
+    },
 };
 use half::bf16;
 
@@ -32,8 +35,138 @@ pub(crate) struct BlasLt {
     stream: Arc<CudaStream>,
     workspace: CudaSlice<u8>,
     workspace_size: usize,
+    autotune_enabled: bool,
     plans: RwLock<HashMap<MatmulKey, MatmulPlan>>,
     fp8_plans: RwLock<HashMap<Fp8MatmulKey, Fp8MatmulPlan>>,
+}
+
+fn stream_is_capturing(stream: &CudaStream) -> bool {
+    let mut status = CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    let res = unsafe { cuStreamIsCapturing(stream.cu_stream(), &mut status) };
+    // Fail closed: treat driver query failure as capturing so autotuning never
+    // runs synchronous events/synchronization under an indeterminate stream state.
+    res != cudarc::driver::sys::cudaError_enum::CUDA_SUCCESS
+        || status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+}
+
+fn autotune_enabled_from_env() -> bool {
+    !matches!(
+        std::env::var("LFM25_BLASLT_AUTOTUNE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn benchmark_best_algo(
+    handle: sys::cublasLtHandle_t,
+    stream: &Arc<CudaStream>,
+    desc: sys::cublasLtMatmulDesc_t,
+    a_layout: sys::cublasLtMatrixLayout_t,
+    b_layout: sys::cublasLtMatrixLayout_t,
+    c_layout: sys::cublasLtMatrixLayout_t,
+    candidates: &[sys::cublasLtMatmulAlgo_t],
+    alpha: f32,
+    x_ptr: u64,
+    weight_ptr: u64,
+    out_ptr: u64,
+    workspace_ptr: u64,
+    workspace_size: usize,
+) -> Option<sys::cublasLtMatmulAlgo_t> {
+    let start = stream
+        .context()
+        .new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
+        .ok()?;
+    let end = stream
+        .context()
+        .new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
+        .ok()?;
+    let beta = 0.0f32;
+    let mut h0_ms: Option<f32> = None;
+    let mut best_ms = f32::INFINITY;
+    let mut best_algo: Option<sys::cublasLtMatmulAlgo_t> = None;
+
+    for (idx, algo) in candidates.iter().enumerate() {
+        // Warmup & validate candidate
+        let warm = unsafe {
+            result::matmul(
+                handle,
+                desc,
+                &alpha as *const f32 as *const c_void,
+                &beta as *const f32 as *const c_void,
+                x_ptr as *const c_void,
+                a_layout,
+                weight_ptr as *const c_void,
+                b_layout,
+                out_ptr as *const c_void,
+                c_layout,
+                out_ptr as *mut c_void,
+                c_layout,
+                algo as *const _,
+                workspace_ptr as *mut c_void,
+                workspace_size,
+                stream.cu_stream() as *mut _,
+            )
+        };
+        if warm.is_err() {
+            continue;
+        }
+        if start.record(stream).is_err() {
+            continue;
+        }
+        let mut ok = true;
+        for _ in 0..4 {
+            let run = unsafe {
+                result::matmul(
+                    handle,
+                    desc,
+                    &alpha as *const f32 as *const c_void,
+                    &beta as *const f32 as *const c_void,
+                    x_ptr as *const c_void,
+                    a_layout,
+                    weight_ptr as *const c_void,
+                    b_layout,
+                    out_ptr as *const c_void,
+                    c_layout,
+                    out_ptr as *mut c_void,
+                    c_layout,
+                    algo as *const _,
+                    workspace_ptr as *mut c_void,
+                    workspace_size,
+                    stream.cu_stream() as *mut _,
+                )
+            };
+            if run.is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || end.record(stream).is_err() || end.synchronize().is_err() {
+            continue;
+        }
+        if let Ok(ms) = start.elapsed_ms(&end)
+            && ms.is_finite()
+            && ms > 0.0
+        {
+            if idx == 0 {
+                h0_ms = Some(ms);
+            }
+            if ms < best_ms {
+                best_ms = ms;
+                best_algo = Some(*algo);
+            }
+        }
+    }
+    // Only override cuBLASLt heuristic #0 when an alternative candidate wins by
+    // >= 10% (or when heuristic #0 failed to execute) to avoid warm-L2 tuning
+    // noise while fixing genuine heuristic collapses (e.g., FP8 lm_head M=64).
+    match (h0_ms, best_algo) {
+        (Some(h0), Some(algo)) if best_ms < h0 * 0.90 => Some(algo),
+        (None, Some(algo)) => Some(algo),
+        _ => None,
+    }
 }
 
 impl BlasLt {
@@ -63,6 +196,7 @@ impl BlasLt {
             stream,
             workspace,
             workspace_size,
+            autotune_enabled: autotune_enabled_from_env(),
             plans: RwLock::new(HashMap::new()),
             fp8_plans: RwLock::new(HashMap::new()),
         })
@@ -143,14 +277,6 @@ impl BlasLt {
         );
 
         self.ensure_plan(key)?;
-        let plans = self
-            .plans
-            .read()
-            .map_err(|_| anyhow!("cuBLASLt plan cache poisoned"))?;
-        let plan = plans
-            .get(&key)
-            .ok_or_else(|| anyhow!("cuBLASLt plan missing after preparation"))?;
-
         self.stream
             .context()
             .bind_to_thread()
@@ -159,6 +285,53 @@ impl BlasLt {
         let (weight_ptr, _weight_record) = weight.device_ptr(&self.stream);
         let (out_ptr, _out_record) = out.device_ptr_mut(&self.stream);
         let (workspace_ptr, _workspace_record) = self.workspace.device_ptr(&self.stream);
+
+        if self.autotune_enabled && x_ptr != out_ptr && !stream_is_capturing(&self.stream) {
+            let needs_tune = {
+                let plans = self
+                    .plans
+                    .read()
+                    .map_err(|_| anyhow!("cuBLASLt plan cache poisoned"))?;
+                plans.get(&key).is_some_and(|plan| !plan.is_tuned())
+            };
+            if needs_tune {
+                let mut plans = self
+                    .plans
+                    .write()
+                    .map_err(|_| anyhow!("cuBLASLt plan cache poisoned"))?;
+                if let Some(plan) = plans.get_mut(&key)
+                    && !plan.is_tuned()
+                {
+                    let best = unsafe {
+                        benchmark_best_algo(
+                            self.handle,
+                            &self.stream,
+                            plan.desc(),
+                            plan.a_layout(),
+                            plan.b_layout(),
+                            plan.c_layout(),
+                            plan.candidates(),
+                            1.0f32,
+                            x_ptr,
+                            weight_ptr,
+                            out_ptr,
+                            workspace_ptr,
+                            self.workspace_size,
+                        )
+                    };
+                    let chosen = best.unwrap_or(*plan.algo());
+                    plan.set_tuned_algo(chosen);
+                }
+            }
+        }
+
+        let plans = self
+            .plans
+            .read()
+            .map_err(|_| anyhow!("cuBLASLt plan cache poisoned"))?;
+        let plan = plans
+            .get(&key)
+            .ok_or_else(|| anyhow!("cuBLASLt plan missing after preparation"))?;
         let alpha = 1.0f32;
         let beta = 0.0f32;
         unsafe {
@@ -255,14 +428,6 @@ impl BlasLt {
         );
 
         self.ensure_fp8_plan(key)?;
-        let plans = self
-            .fp8_plans
-            .read()
-            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
-        let plan = plans
-            .get(&key)
-            .ok_or_else(|| anyhow!("cuBLASLt FP8 plan missing after preparation"))?;
-
         self.stream
             .context()
             .bind_to_thread()
@@ -271,6 +436,53 @@ impl BlasLt {
         let (weight_ptr, _weight_record) = weight.device_ptr(&self.stream);
         let (out_ptr, _out_record) = out.device_ptr_mut(&self.stream);
         let (workspace_ptr, _workspace_record) = self.workspace.device_ptr(&self.stream);
+
+        if self.autotune_enabled && x_ptr != out_ptr && !stream_is_capturing(&self.stream) {
+            let needs_tune = {
+                let plans = self
+                    .fp8_plans
+                    .read()
+                    .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+                plans.get(&key).is_some_and(|plan| !plan.is_tuned())
+            };
+            if needs_tune {
+                let mut plans = self
+                    .fp8_plans
+                    .write()
+                    .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+                if let Some(plan) = plans.get_mut(&key)
+                    && !plan.is_tuned()
+                {
+                    let best = unsafe {
+                        benchmark_best_algo(
+                            self.handle,
+                            &self.stream,
+                            plan.desc(),
+                            plan.a_layout(),
+                            plan.b_layout(),
+                            plan.c_layout(),
+                            plan.candidates(),
+                            output_scale,
+                            x_ptr,
+                            weight_ptr,
+                            out_ptr,
+                            workspace_ptr,
+                            self.workspace_size,
+                        )
+                    };
+                    let chosen = best.unwrap_or(*plan.algo());
+                    plan.set_tuned_algo(chosen);
+                }
+            }
+        }
+
+        let plans = self
+            .fp8_plans
+            .read()
+            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+        let plan = plans
+            .get(&key)
+            .ok_or_else(|| anyhow!("cuBLASLt FP8 plan missing after preparation"))?;
         let alpha = output_scale;
         let beta = 0.0f32;
         unsafe {

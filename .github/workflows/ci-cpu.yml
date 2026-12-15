@@ -1,0 +1,23 @@
+name: CPU CI (No CUDA Required)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (CPU-only, no NVCC/CUDA)
+        run: cargo clippy --locked --no-default-features --lib --tests -- -D warnings
+      - name: CPU unit, invariant, and property tests
+        run: cargo test --locked --no-default-features --lib
+      - name: Architectural boundary & DAG check
+        run: python3 scripts/check_architecture_boundaries.py

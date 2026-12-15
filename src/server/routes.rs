@@ -233,6 +233,22 @@ pub(crate) struct ChatCompletionRequest {
     pub format: Option<serde_json::Value>,
     #[serde(default)]
     pub options: Option<serde_json::Value>,
+    // Explicitly captured unsupported OpenAI parameters so we reject them with 400
+    // rather than silently ignoring them.
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub logprobs: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tools: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub logit_bias: Option<serde_json::Value>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -275,6 +291,8 @@ impl CompletionPrompt {
             Self::Multiple(mut list) => {
                 if list.is_empty() {
                     Err("prompt array must not be empty")
+                } else if list.len() > 1 {
+                    Err("batched prompt arrays with more than 1 prompt are not supported")
                 } else {
                     Ok(list.remove(0))
                 }
@@ -308,6 +326,22 @@ pub(crate) struct CompletionRequest {
     pub stop: Option<StopCondition>,
     #[serde(default)]
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub format: Option<serde_json::Value>,
+    #[serde(default)]
+    pub options: Option<serde_json::Value>,
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub best_of: Option<usize>,
+    #[serde(default)]
+    pub logprobs: Option<serde_json::Value>,
+    #[serde(default)]
+    pub logit_bias: Option<serde_json::Value>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -331,10 +365,19 @@ struct Choice {
 }
 
 #[derive(Serialize, Clone, Copy)]
+pub(crate) struct PromptTokensDetails {
+    pub cached_tokens: usize,
+}
+
+#[derive(Serialize, Clone, Copy)]
 pub(crate) struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
 }
 
 #[derive(Serialize)]
@@ -455,7 +498,13 @@ pub(crate) fn ollama_show(body: &[u8], model_name: &str) -> RouteResponse {
     let requested = req
         .and_then(|r| r.name.or(r.model))
         .unwrap_or_else(|| model_name.to_string());
-    if !requested.starts_with(model_name) && requested != "default" && !requested.is_empty() {
+    let is_valid_model = requested.is_empty()
+        || requested == "default"
+        || requested == model_name
+        || requested
+            .strip_prefix(model_name)
+            .is_some_and(|suffix| suffix.starts_with(':'));
+    if !is_valid_model {
         return error_response(
             "404 Not Found",
             &format!("model '{requested}' not found"),
@@ -503,7 +552,7 @@ fn build_model_object(model_name: &str) -> ModelObject {
             created,
             allow_create_engine: false,
             allow_sampling: true,
-            allow_logprobs: true,
+            allow_logprobs: false,
             allow_search_indices: false,
             allow_view: true,
             allow_fine_tuning: false,
@@ -521,6 +570,35 @@ pub(crate) struct ParsedChatRequest {
     pub stop: Option<StopCondition>,
     pub stream: bool,
     pub is_structured_json: bool,
+    pub json_schema: Option<serde_json::Value>,
+}
+
+fn validate_requested_model(
+    requested: Option<String>,
+    default_model: &str,
+) -> Result<String, RouteResponse> {
+    let Some(requested) = requested else {
+        return Ok(default_model.to_string());
+    };
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        return Ok(default_model.to_string());
+    }
+    let valid = trimmed == default_model
+        || trimmed
+            .strip_prefix(default_model)
+            .is_some_and(|suffix| suffix.starts_with(':'));
+    if valid {
+        Ok(trimmed.to_string())
+    } else {
+        Err(error_response(
+            "404 Not Found",
+            &format!("model '{trimmed}' not found"),
+            "not_found",
+            404,
+            Some("model"),
+        ))
+    }
 }
 
 pub(crate) fn parse_chat_completion(
@@ -603,25 +681,111 @@ pub(crate) fn parse_chat_completion(
             .and_then(|opt| opt.get("seed"))
             .and_then(|t| t.as_u64())
     });
-    let sampling =
-        match build_sampling_config(temperature, top_p, top_k, request.repetition_penalty, seed) {
-            Ok(cfg) => cfg,
-            Err(msg) => {
-                return Err(error_response(
-                    "400 Bad Request",
-                    &msg,
-                    "invalid_request_error",
-                    400,
-                    None,
-                ));
-            }
-        };
-    let model = request.model.unwrap_or_else(|| default_model.to_string());
+    if let Some(n) = request.n
+        && n != 1
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'n': only n=1 is supported",
+            "invalid_request_error",
+            400,
+            Some("n"),
+        ));
+    }
+    if request
+        .logprobs
+        .as_ref()
+        .is_some_and(|v| !v.is_null() && v != &serde_json::Value::Bool(false))
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'logprobs'",
+            "invalid_request_error",
+            400,
+            Some("logprobs"),
+        ));
+    }
+    if request.tools.as_ref().is_some_and(|v| !v.is_null())
+        || request.tool_choice.as_ref().is_some_and(|v| !v.is_null())
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'tools' / 'tool_choice'",
+            "invalid_request_error",
+            400,
+            Some("tools"),
+        ));
+    }
+    if request
+        .logit_bias
+        .as_ref()
+        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'logit_bias'",
+            "invalid_request_error",
+            400,
+            Some("logit_bias"),
+        ));
+    }
+    if request
+        .presence_penalty
+        .is_some_and(|p| p != 0.0 || !p.is_finite())
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'presence_penalty' (only 0.0 is supported)",
+            "invalid_request_error",
+            400,
+            Some("presence_penalty"),
+        ));
+    }
+    if request
+        .frequency_penalty
+        .is_some_and(|p| p != 0.0 || !p.is_finite())
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'frequency_penalty' (only 0.0 is supported)",
+            "invalid_request_error",
+            400,
+            Some("frequency_penalty"),
+        ));
+    }
+
+    let repetition_penalty = request.repetition_penalty.or_else(|| {
+        request
+            .options
+            .as_ref()
+            .and_then(|opt| {
+                opt.get("repetition_penalty")
+                    .or_else(|| opt.get("repeat_penalty"))
+            })
+            .and_then(|t| t.as_f64())
+            .map(|t| t as f32)
+    });
+    let sampling = match build_sampling_config(temperature, top_p, top_k, repetition_penalty, seed)
+    {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            return Err(error_response(
+                "400 Bad Request",
+                &msg,
+                "invalid_request_error",
+                400,
+                None,
+            ));
+        }
+    };
+    let model = validate_requested_model(request.model, default_model)?;
     let constraint =
-        extract_schema_constraint(request.response_format.as_ref(), request.format.as_ref());
+        extract_schema_constraint(request.response_format.as_ref(), request.format.as_ref())?;
     let is_structured_json = constraint.is_some();
+    let mut json_schema = None;
     let mut messages = request.messages;
-    if let Some(schema_prompt) = constraint {
+    if let Some((schema_prompt, schema)) = constraint {
+        json_schema = schema;
         if let Some(first) = messages.first_mut() {
             if first.role == "system" {
                 let mut content = first.text();
@@ -648,6 +812,7 @@ pub(crate) fn parse_chat_completion(
         stop: request.stop,
         stream: request.stream.unwrap_or(false),
         is_structured_json,
+        json_schema,
     })
 }
 
@@ -657,6 +822,8 @@ pub(crate) struct ParsedCompletionRequest {
     pub model: String,
     pub stop: Option<StopCondition>,
     pub stream: bool,
+    pub is_structured_json: bool,
+    pub json_schema: Option<serde_json::Value>,
 }
 
 pub(crate) fn parse_completion(
@@ -675,7 +842,77 @@ pub(crate) fn parse_completion(
             ));
         }
     };
-    let prompt = match request.prompt.into_first() {
+    if let Some(n) = request.n
+        && n != 1
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'n': only n=1 is supported",
+            "invalid_request_error",
+            400,
+            Some("n"),
+        ));
+    }
+    if let Some(best_of) = request.best_of
+        && best_of != 1
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'best_of': only best_of=1 is supported",
+            "invalid_request_error",
+            400,
+            Some("best_of"),
+        ));
+    }
+    if request.logprobs.as_ref().is_some_and(|v| {
+        !v.is_null() && v != &serde_json::Value::Bool(false) && v.as_u64() != Some(0)
+    }) {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'logprobs'",
+            "invalid_request_error",
+            400,
+            Some("logprobs"),
+        ));
+    }
+    if request
+        .logit_bias
+        .as_ref()
+        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'logit_bias'",
+            "invalid_request_error",
+            400,
+            Some("logit_bias"),
+        ));
+    }
+    if request
+        .presence_penalty
+        .is_some_and(|p| p != 0.0 || !p.is_finite())
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'presence_penalty' (only 0.0 is supported)",
+            "invalid_request_error",
+            400,
+            Some("presence_penalty"),
+        ));
+    }
+    if request
+        .frequency_penalty
+        .is_some_and(|p| p != 0.0 || !p.is_finite())
+    {
+        return Err(error_response(
+            "400 Bad Request",
+            "unsupported parameter 'frequency_penalty' (only 0.0 is supported)",
+            "invalid_request_error",
+            400,
+            Some("frequency_penalty"),
+        ));
+    }
+    let mut prompt = match request.prompt.into_first() {
         Ok(p) => p,
         Err(err_msg) => {
             return Err(error_response(
@@ -687,11 +924,17 @@ pub(crate) fn parse_completion(
             ));
         }
     };
+    let options_num_predict = request
+        .options
+        .as_ref()
+        .and_then(|opt| opt.get("num_predict"))
+        .and_then(|np| np.as_u64())
+        .map(|np| np as usize);
     let max_tokens = match extract_max_tokens(
         request.max_tokens,
         request.max_completion_tokens,
         request.max_new_tokens,
-        None,
+        options_num_predict,
     ) {
         Ok(val) => val,
         Err(msg) => {
@@ -704,13 +947,50 @@ pub(crate) fn parse_completion(
             ));
         }
     };
-    let sampling = match build_sampling_config(
-        request.temperature,
-        request.top_p,
-        request.top_k,
-        request.repetition_penalty,
-        request.seed,
-    ) {
+    let temperature = request.temperature.or_else(|| {
+        request
+            .options
+            .as_ref()
+            .and_then(|opt| opt.get("temperature"))
+            .and_then(|t| t.as_f64())
+            .map(|t| t as f32)
+    });
+    let top_p = request.top_p.or_else(|| {
+        request
+            .options
+            .as_ref()
+            .and_then(|opt| opt.get("top_p"))
+            .and_then(|t| t.as_f64())
+            .map(|t| t as f32)
+    });
+    let top_k = request.top_k.or_else(|| {
+        request
+            .options
+            .as_ref()
+            .and_then(|opt| opt.get("top_k"))
+            .and_then(|t| t.as_u64())
+            .map(|t| t as usize)
+    });
+    let repetition_penalty = request.repetition_penalty.or_else(|| {
+        request
+            .options
+            .as_ref()
+            .and_then(|opt| {
+                opt.get("repetition_penalty")
+                    .or_else(|| opt.get("repeat_penalty"))
+            })
+            .and_then(|t| t.as_f64())
+            .map(|t| t as f32)
+    });
+    let seed = request.seed.or_else(|| {
+        request
+            .options
+            .as_ref()
+            .and_then(|opt| opt.get("seed"))
+            .and_then(|t| t.as_u64())
+    });
+    let sampling = match build_sampling_config(temperature, top_p, top_k, repetition_penalty, seed)
+    {
         Ok(cfg) => cfg,
         Err(msg) => {
             return Err(error_response(
@@ -722,7 +1002,14 @@ pub(crate) fn parse_completion(
             ));
         }
     };
-    let model = request.model.unwrap_or_else(|| default_model.to_string());
+    let model = validate_requested_model(request.model, default_model)?;
+    let constraint = extract_schema_constraint(None, request.format.as_ref())?;
+    let is_structured_json = constraint.is_some();
+    let mut json_schema = None;
+    if let Some((schema_prompt, schema)) = constraint {
+        json_schema = schema;
+        prompt.push_str(&schema_prompt);
+    }
     Ok(ParsedCompletionRequest {
         prompt,
         options: GenerationOptions {
@@ -733,6 +1020,8 @@ pub(crate) fn parse_completion(
         model,
         stop: request.stop,
         stream: request.stream.unwrap_or(false),
+        is_structured_json,
+        json_schema,
     })
 }
 
@@ -760,6 +1049,47 @@ pub(crate) fn parse_ollama_generate(
     Ok(parsed)
 }
 
+fn validate_structured_content(
+    content: &str,
+    finish_reason: &str,
+    json_schema: Option<&serde_json::Value>,
+) -> Result<String, RouteResponse> {
+    if finish_reason == "length" {
+        return Err(error_response(
+            "422 Unprocessable Entity",
+            "structured output generation hit max_tokens before producing a complete JSON value",
+            "structured_output_error",
+            422,
+            Some("max_tokens"),
+        ));
+    }
+    let cleaned = clean_structured_output(content);
+    let parsed: serde_json::Value = match serde_json::from_str(&cleaned) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(error_response(
+                "422 Unprocessable Entity",
+                &format!("model output failed JSON parsing: {err}"),
+                "structured_output_error",
+                422,
+                Some("response_format"),
+            ));
+        }
+    };
+    if let Some(schema) = json_schema
+        && let Err(reason) = crate::generation::validate_json_against_schema(&parsed, schema)
+    {
+        return Err(error_response(
+            "422 Unprocessable Entity",
+            &format!("model output failed JSON schema validation: {reason}"),
+            "structured_output_error",
+            422,
+            Some("response_format"),
+        ));
+    }
+    Ok(cleaned)
+}
+
 pub(crate) fn chat_completion_response(
     request_id: u64,
     model: String,
@@ -767,11 +1097,15 @@ pub(crate) fn chat_completion_response(
     text: String,
     stop: Option<&StopCondition>,
     is_structured_json: bool,
+    json_schema: Option<&serde_json::Value>,
 ) -> RouteResponse {
     let (cleaned_text, finish_reason) =
         apply_stop_conditions(&text, stop, completion.finish_reason);
     let final_content = if is_structured_json {
-        clean_structured_output(&cleaned_text)
+        match validate_structured_content(&cleaned_text, finish_reason, json_schema) {
+            Ok(valid) => valid,
+            Err(resp) => return resp,
+        }
     } else {
         cleaned_text
     };
@@ -795,21 +1129,36 @@ pub(crate) fn chat_completion_response(
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            generated_tokens: Some(completion.generated_tokens),
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: completion.cached_prefix_tokens,
+            }),
         },
         metrics: Some(completion.metrics),
     };
     json_response("200 OK", &response)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_response(
     request_id: u64,
     model: String,
     completion: ServingCompletion,
     text: String,
     stop: Option<&StopCondition>,
+    is_structured_json: bool,
+    json_schema: Option<&serde_json::Value>,
 ) -> RouteResponse {
     let (cleaned_text, finish_reason) =
         apply_stop_conditions(&text, stop, completion.finish_reason);
+    let final_text = if is_structured_json {
+        match validate_structured_content(&cleaned_text, finish_reason, json_schema) {
+            Ok(valid) => valid,
+            Err(resp) => return resp,
+        }
+    } else {
+        cleaned_text
+    };
     let prompt_tokens = completion.prompt_tokens;
     let completion_tokens = completion.token_ids.len();
     let response = CompletionResponse {
@@ -818,7 +1167,7 @@ pub(crate) fn completion_response(
         created: current_timestamp(),
         model,
         choices: vec![Choice {
-            text: cleaned_text,
+            text: final_text,
             index: 0,
             logprobs: None,
             finish_reason,
@@ -827,6 +1176,10 @@ pub(crate) fn completion_response(
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            generated_tokens: Some(completion.generated_tokens),
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: completion.cached_prefix_tokens,
+            }),
         },
         metrics: Some(completion.metrics),
     };
@@ -840,10 +1193,14 @@ pub(crate) fn chat_completion_sse_stream(
     text: &str,
     stop: Option<&StopCondition>,
     is_structured_json: bool,
+    json_schema: Option<&serde_json::Value>,
 ) -> RouteResponse {
     let (cleaned_text, finish_reason) = apply_stop_conditions(text, stop, completion.finish_reason);
     let final_content = if is_structured_json {
-        clean_structured_output(&cleaned_text)
+        match validate_structured_content(&cleaned_text, finish_reason, json_schema) {
+            Ok(valid) => valid,
+            Err(resp) => return resp,
+        }
     } else {
         cleaned_text
     };
@@ -855,6 +1212,10 @@ pub(crate) fn chat_completion_sse_stream(
         prompt_tokens,
         completion_tokens,
         total_tokens: prompt_tokens + completion_tokens,
+        generated_tokens: Some(completion.generated_tokens),
+        prompt_tokens_details: Some(PromptTokensDetails {
+            cached_tokens: completion.cached_prefix_tokens,
+        }),
     };
 
     let mut body = String::new();
@@ -926,14 +1287,25 @@ pub(crate) fn chat_completion_sse_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_sse_stream(
     request_id: u64,
     model: &str,
     completion: &ServingCompletion,
     text: &str,
     stop: Option<&StopCondition>,
+    is_structured_json: bool,
+    json_schema: Option<&serde_json::Value>,
 ) -> RouteResponse {
     let (cleaned_text, finish_reason) = apply_stop_conditions(text, stop, completion.finish_reason);
+    let final_text = if is_structured_json {
+        match validate_structured_content(&cleaned_text, finish_reason, json_schema) {
+            Ok(valid) => valid,
+            Err(resp) => return resp,
+        }
+    } else {
+        cleaned_text
+    };
     let id = format!("cmpl-{:016x}{:08x}", current_timestamp(), request_id);
     let created = current_timestamp();
     let prompt_tokens = completion.prompt_tokens;
@@ -942,6 +1314,10 @@ pub(crate) fn completion_sse_stream(
         prompt_tokens,
         completion_tokens,
         total_tokens: prompt_tokens + completion_tokens,
+        generated_tokens: Some(completion.generated_tokens),
+        prompt_tokens_details: Some(PromptTokensDetails {
+            cached_tokens: completion.cached_prefix_tokens,
+        }),
     };
 
     let mut body = String::new();
@@ -954,7 +1330,7 @@ pub(crate) fn completion_sse_stream(
         model: model.to_string(),
         choices: vec![TextChunkChoice {
             index: 0,
-            text: cleaned_text,
+            text: final_text,
             logprobs: None,
             finish_reason: None,
         }],
@@ -1117,11 +1493,23 @@ pub(crate) fn format_sse_event(value: &impl Serialize) -> String {
 
 pub(crate) fn iso8601_timestamp() -> String {
     let now = current_timestamp();
-    let secs = now % 86400;
+    let days_since_epoch = (now / 86_400) as i64;
+    let secs = now % 86_400;
     let hours = secs / 3600;
     let minutes = (secs % 3600) / 60;
     let seconds = secs % 60;
-    format!("2026-09-05T{hours:02}:{minutes:02}:{seconds:02}.000000Z")
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian UTC date).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hours:02}:{minutes:02}:{seconds:02}.000000Z")
 }
 
 pub(crate) fn format_ollama_chat_delta_chunk(model: &str, delta: &str) -> String {
@@ -1214,17 +1602,24 @@ pub(crate) fn format_ollama_generate_finish_chunk(
         .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ollama_chat_response(
     model: String,
     completion: ServingCompletion,
     text: String,
     stop: Option<&StopCondition>,
     is_structured_json: bool,
+    json_schema: Option<&serde_json::Value>,
+    stream: bool,
     total_duration_ns: u64,
 ) -> RouteResponse {
-    let (cleaned_text, _) = apply_stop_conditions(&text, stop, completion.finish_reason);
+    let (cleaned_text, finish_reason) =
+        apply_stop_conditions(&text, stop, completion.finish_reason);
     let final_content = if is_structured_json {
-        clean_structured_output(&cleaned_text)
+        match validate_structured_content(&cleaned_text, finish_reason, json_schema) {
+            Ok(valid) => valid,
+            Err(resp) => return resp,
+        }
     } else {
         cleaned_text
     };
@@ -1247,17 +1642,40 @@ pub(crate) fn ollama_chat_response(
         eval_count: Some(completion_tokens),
         eval_duration: Some(eval_ns),
     };
-    json_response("200 OK", &response)
+    if stream {
+        let mut body = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+        body.push('\n');
+        RouteResponse {
+            status: "200 OK",
+            content_type: "application/x-ndjson; charset=utf-8",
+            body,
+        }
+    } else {
+        json_response("200 OK", &response)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ollama_generate_response(
     model: String,
     completion: ServingCompletion,
     text: String,
     stop: Option<&StopCondition>,
+    is_structured_json: bool,
+    json_schema: Option<&serde_json::Value>,
+    stream: bool,
     total_duration_ns: u64,
 ) -> RouteResponse {
-    let (cleaned_text, _) = apply_stop_conditions(&text, stop, completion.finish_reason);
+    let (cleaned_text, finish_reason) =
+        apply_stop_conditions(&text, stop, completion.finish_reason);
+    let final_response = if is_structured_json {
+        match validate_structured_content(&cleaned_text, finish_reason, json_schema) {
+            Ok(valid) => valid,
+            Err(resp) => return resp,
+        }
+    } else {
+        cleaned_text
+    };
     let prompt_tokens = completion.prompt_tokens;
     let completion_tokens = completion.token_ids.len();
     let prompt_eval_ns = (completion.metrics.prefill_gpu_ms * 1_000_000.0) as u64;
@@ -1265,7 +1683,7 @@ pub(crate) fn ollama_generate_response(
     let response = OllamaGenerateChunk {
         model,
         created_at: iso8601_timestamp(),
-        response: cleaned_text,
+        response: final_response,
         done: true,
         total_duration: Some(total_duration_ns),
         load_duration: Some(1_000_000),
@@ -1274,9 +1692,20 @@ pub(crate) fn ollama_generate_response(
         eval_count: Some(completion_tokens),
         eval_duration: Some(eval_ns),
     };
-    json_response("200 OK", &response)
+    if stream {
+        let mut body = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+        body.push('\n');
+        RouteResponse {
+            status: "200 OK",
+            content_type: "application/x-ndjson; charset=utf-8",
+            body,
+        }
+    } else {
+        json_response("200 OK", &response)
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn check_stop_match(text: &str, stop_words: &[&str]) -> Option<usize> {
     let mut earliest = None;
     for &word in stop_words {
@@ -1294,6 +1723,7 @@ pub(crate) fn check_stop_match(text: &str, stop_words: &[&str]) -> Option<usize>
     earliest
 }
 
+#[cfg(test)]
 pub(crate) fn longest_stop_prefix_len(text: &str, stop_words: &[&str]) -> usize {
     let mut max_prefix = 0;
     for &word in stop_words {
@@ -1330,64 +1760,138 @@ fn extract_max_tokens(
     Ok(tokens)
 }
 
+fn schema_instruction(schema: &serde_json::Value) -> String {
+    let schema_str = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+    let root_is_object = crate::generation::JsonRootKind::from_schema(Some(schema))
+        == crate::generation::JsonRootKind::Object;
+    if root_is_object {
+        format!(
+            "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object whose top-level keys match the property names defined in the schema below (do not output 'properties' or 'required' as keys). Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON:\n{schema_str}"
+        )
+    } else {
+        format!(
+            "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON value conforming to the schema below. Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON:\n{schema_str}"
+        )
+    }
+}
+
 fn extract_schema_constraint(
     response_format: Option<&ResponseFormat>,
     format: Option<&serde_json::Value>,
-) -> Option<String> {
+) -> Result<Option<(String, Option<serde_json::Value>)>, RouteResponse> {
     if let Some(rf) = response_format {
         match rf {
             ResponseFormat::JsonSchema { r#type, json_schema } if r#type == "json_schema" => {
-                let schema_str = serde_json::to_string_pretty(&json_schema.schema)
-                    .unwrap_or_else(|_| json_schema.schema.to_string());
-                Some(format!(
-                    "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object whose top-level keys match the property names defined in the schema below (do not output 'properties' or 'required' as keys). Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON:\n{schema_str}"
-                ))
+                crate::generation::validate_schema_supported(&json_schema.schema).map_err(|msg| {
+                    error_response(
+                        "400 Bad Request",
+                        &msg,
+                        "invalid_request_error",
+                        400,
+                        Some("response_format"),
+                    )
+                })?;
+                Ok(Some((
+                    schema_instruction(&json_schema.schema),
+                    Some(json_schema.schema.clone()),
+                )))
             }
-            ResponseFormat::TypeOnly { r#type } if r#type == "json_object" => {
-                Some(
-                    "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object. Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON."
-                        .to_string(),
-                )
-            }
+            ResponseFormat::TypeOnly { r#type } if r#type == "json_object" => Ok(Some((
+                "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object. Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON."
+                    .to_string(),
+                Some(serde_json::json!({ "type": "object" })),
+            ))),
+            ResponseFormat::TypeOnly { r#type: kind } if kind == "text" => Ok(None),
+            ResponseFormat::TypeOnly { r#type: kind } => Err(error_response(
+                "400 Bad Request",
+                &format!("unsupported response_format type '{kind}'"),
+                "invalid_request_error",
+                400,
+                Some("response_format"),
+            )),
+            ResponseFormat::JsonSchema { r#type: kind, .. } => Err(error_response(
+                "400 Bad Request",
+                &format!("unsupported response_format type '{kind}'"),
+                "invalid_request_error",
+                400,
+                Some("response_format"),
+            )),
             ResponseFormat::RawSchema(val) => {
                 if let Some(s) = val.as_str() {
                     if s == "json" {
-                        return Some(
+                        return Ok(Some((
                             "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object. Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON."
                                 .to_string(),
-                        );
+                            Some(serde_json::json!({ "type": "object" })),
+                        )));
                     }
-                } else if val.is_object() {
-                    let schema_str = serde_json::to_string_pretty(val)
-                        .unwrap_or_else(|_| val.to_string());
-                    return Some(format!(
-                        "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object whose top-level keys match the property names defined in the schema below (do not output 'properties' or 'required' as keys). Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON:\n{schema_str}"
+                    return Err(error_response(
+                        "400 Bad Request",
+                        &format!("unsupported response_format '{s}'"),
+                        "invalid_request_error",
+                        400,
+                        Some("response_format"),
                     ));
+                } else if val.is_object() {
+                    crate::generation::validate_schema_supported(val).map_err(|msg| {
+                        error_response(
+                            "400 Bad Request",
+                            &msg,
+                            "invalid_request_error",
+                            400,
+                            Some("response_format"),
+                        )
+                    })?;
+                    return Ok(Some((schema_instruction(val), Some(val.clone()))));
                 }
-                None
+                Err(error_response(
+                    "400 Bad Request",
+                    "invalid response_format value",
+                    "invalid_request_error",
+                    400,
+                    Some("response_format"),
+                ))
             }
-            _ => None,
         }
     } else if let Some(fmt) = format {
         if let Some(s) = fmt.as_str() {
             if s == "json" {
-                Some(
+                Ok(Some((
                     "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object. Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON."
                         .to_string(),
-                )
+                    Some(serde_json::json!({ "type": "object" })),
+                )))
             } else {
-                None
+                Err(error_response(
+                    "400 Bad Request",
+                    &format!("unsupported Ollama format '{s}'"),
+                    "invalid_request_error",
+                    400,
+                    Some("format"),
+                ))
             }
         } else if fmt.is_object() {
-            let schema_str = serde_json::to_string_pretty(fmt).unwrap_or_else(|_| fmt.to_string());
-            Some(format!(
-                "\n\n[RESPONSE FORMAT INSTRUCTION]\nYou must respond strictly with a single valid JSON object whose top-level keys match the property names defined in the schema below (do not output 'properties' or 'required' as keys). Do not enclose the output in markdown code blocks or backticks, and do not include any commentary outside the JSON:\n{schema_str}"
-            ))
+            crate::generation::validate_schema_supported(fmt).map_err(|msg| {
+                error_response(
+                    "400 Bad Request",
+                    &msg,
+                    "invalid_request_error",
+                    400,
+                    Some("format"),
+                )
+            })?;
+            Ok(Some((schema_instruction(fmt), Some(fmt.clone()))))
         } else {
-            None
+            Err(error_response(
+                "400 Bad Request",
+                "invalid Ollama format value",
+                "invalid_request_error",
+                400,
+                Some("format"),
+            ))
         }
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -1433,20 +1937,16 @@ fn clean_structured_output(text: &str) -> String {
 
 fn build_sampling_config(
     temperature: Option<f32>,
-    _top_p: Option<f32>,
+    top_p: Option<f32>,
     top_k: Option<usize>,
     repetition_penalty: Option<f32>,
     seed: Option<u64>,
 ) -> Result<SamplingConfig, String> {
-    // Continuous GPU serving utilizes high-performance fused argmax decode kernels (greedy).
-    // Standard OpenAI clients (Cursor, OpenWebUI, Python openai SDK, LangChain) frequently
-    // send non-zero default temperatures (such as 0.7 or 1.0). To ensure total client
-    // compatibility without unexpected 500/400 errors, we safely clamp to greedy (0.0).
-    let _ = (temperature, repetition_penalty);
     let config = SamplingConfig {
-        temperature: 0.0,
+        temperature: temperature.unwrap_or(0.0),
         top_k: top_k.unwrap_or(50),
-        repetition_penalty: 1.0,
+        top_p: top_p.unwrap_or(1.0),
+        repetition_penalty: repetition_penalty.unwrap_or(1.0),
         seed: seed.unwrap_or(DEFAULT_SAMPLING_SEED),
     };
     config.validate().map_err(|err| err.to_string())
@@ -1557,11 +2057,11 @@ mod tests {
             "temperature": 0.5,
             "stop": ["\n"]
         }"#;
-        let parsed = parse_chat_completion(json.as_bytes(), "default-model").unwrap();
+        let parsed = parse_chat_completion(json.as_bytes(), "LFM2.5-1.2B-Instruct").unwrap();
         assert_eq!(parsed.model, "LFM2.5-1.2B-Instruct");
         assert_eq!(parsed.messages.len(), 2);
         assert_eq!(parsed.options.max_new_tokens, 128);
-        assert_eq!(parsed.options.sampling.temperature, 0.0);
+        assert_eq!(parsed.options.sampling.temperature, 0.5);
         assert_eq!(
             parsed.stop,
             Some(StopCondition::Multiple(vec!["\n".to_string()]))
@@ -1651,7 +2151,7 @@ mod tests {
                 }
             }
         }"#;
-        let parsed = parse_chat_completion(json.as_bytes(), "default-model").unwrap();
+        let parsed = parse_chat_completion(json.as_bytes(), "LFM2.5-1.2B-Instruct").unwrap();
         assert!(parsed.is_structured_json);
         assert_eq!(parsed.messages.len(), 2);
         assert_eq!(parsed.messages[0].role, "system");
@@ -1708,7 +2208,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed = parse_chat_completion(json.as_bytes(), "default-model").unwrap();
+        let parsed = parse_chat_completion(json.as_bytes(), "LFM2.5-1.2B-Instruct").unwrap();
         assert!(parsed.is_structured_json);
         assert_eq!(parsed.options.max_new_tokens, 128);
         assert_eq!(parsed.options.sampling.temperature, 0.0);
@@ -1767,6 +2267,8 @@ mod tests {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
+            generated_tokens: Some(6),
+            prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 0 }),
         };
         let finish_chunk =
             format_sse_chat_finish_chunk("chatcmpl-test", "test-model", created, "stop", usage);
@@ -1844,6 +2346,8 @@ mod tests {
             prompt_tokens: 12,
             completion_tokens: 8,
             total_tokens: 20,
+            generated_tokens: Some(8),
+            prompt_tokens_details: None,
         };
         let finish = format_ollama_chat_finish_chunk(
             "test-model",
@@ -1870,5 +2374,43 @@ mod tests {
         );
         assert!(gen_finish.contains("\"done\":true"));
         assert!(gen_finish.contains("\"eval_count\":8"));
+    }
+
+    #[test]
+    fn test_structured_output_validation_and_truncation_rejection() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "city": { "type": "string" },
+                "ok": { "type": "boolean" }
+            },
+            "required": ["city", "ok"],
+            "additionalProperties": false
+        });
+        assert!(
+            validate_structured_content(r#"{"city":"Hanoi","ok":true}"#, "stop", Some(&schema))
+                .is_ok()
+        );
+        let trunc =
+            validate_structured_content(r#"{"city":"Hanoi","ok":true}"#, "length", Some(&schema))
+                .unwrap_err();
+        assert_eq!(trunc.status, "422 Unprocessable Entity");
+        let missing =
+            validate_structured_content(r#"{"city":"Hanoi"}"#, "stop", Some(&schema)).unwrap_err();
+        assert_eq!(missing.status, "422 Unprocessable Entity");
+        let bad_req = br##"{
+            "messages": [{"role":"user","content":"hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "bad",
+                    "schema": {"type": "object", "$ref": "#/defs/a"}
+                }
+            }
+        }"##;
+        let err = parse_chat_completion(bad_req, "LFM2.5-1.2B-Instruct")
+            .err()
+            .expect("must reject $ref");
+        assert_eq!(err.status, "400 Bad Request");
     }
 }

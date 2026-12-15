@@ -7,6 +7,11 @@ use std::{
 const KERNEL_DIR: &str = "kernels";
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CUDA");
+    if env::var_os("CARGO_FEATURE_CUDA").is_none() {
+        return;
+    }
+
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"));
     let kernel_dir = manifest_dir.join(KERNEL_DIR);

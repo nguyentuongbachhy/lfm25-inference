@@ -3,8 +3,10 @@ use anyhow::{Result, ensure};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestPhase {
     Free,
+    Reserved,
     QueuedPrefill,
     Decoding,
+    Released,
 }
 
 pub struct RequestInit<'a> {
@@ -68,8 +70,18 @@ impl SequenceRequest {
         }
     }
 
-    pub fn initialize(&mut self, init: RequestInit<'_>) -> Result<()> {
+    pub(super) fn reserve(&mut self) -> Result<()> {
         ensure!(self.phase == RequestPhase::Free, "request slot is not free");
+        self.phase = RequestPhase::Reserved;
+        Ok(())
+    }
+
+    pub fn initialize(&mut self, init: RequestInit<'_>) -> Result<()> {
+        ensure!(
+            self.phase == RequestPhase::Reserved,
+            "request slot must be reserved before initialization (phase={:?})",
+            self.phase
+        );
         ensure!(!init.prompt.is_empty(), "request prompt is empty");
         ensure!(
             init.maximum_tokens >= init.prompt.len()
@@ -94,7 +106,47 @@ impl SequenceRequest {
         &self.tokens
     }
 
+    pub fn advance_prefill(&mut self, tokens: usize) -> Result<()> {
+        ensure!(
+            self.phase == RequestPhase::QueuedPrefill,
+            "cannot advance prefill in phase {:?}",
+            self.phase
+        );
+        let next = self
+            .prefilled
+            .checked_add(tokens)
+            .ok_or_else(|| anyhow::anyhow!("prefill progress overflow"))?;
+        ensure!(
+            next <= self.prompt_len,
+            "prefill progress {next} exceeds prompt length {}",
+            self.prompt_len
+        );
+        self.prefilled = next;
+        Ok(())
+    }
+
+    pub fn reduce_reservation(&mut self, released_pages: usize) -> Result<()> {
+        self.reserved_pages = self
+            .reserved_pages
+            .checked_sub(released_pages)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "request reservation underflow: reserved={}, released={released_pages}",
+                    self.reserved_pages
+                )
+            })?;
+        Ok(())
+    }
+
     pub fn push_token(&mut self, token: u32, now_us: u64, tpot_slo_us: u64) -> Result<()> {
+        ensure!(
+            matches!(
+                self.phase,
+                RequestPhase::QueuedPrefill | RequestPhase::Decoding
+            ),
+            "cannot push token in phase {:?}",
+            self.phase
+        );
         ensure!(
             self.tokens.len() < self.maximum_tokens,
             "request token capacity exhausted"
@@ -105,9 +157,27 @@ impl SequenceRequest {
         Ok(())
     }
 
+    pub(super) fn mark_released(&mut self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.phase,
+                RequestPhase::Reserved | RequestPhase::QueuedPrefill | RequestPhase::Decoding
+            ),
+            "cannot release request in phase {:?}",
+            self.phase
+        );
+        self.phase = RequestPhase::Released;
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         self.tokens.clear();
+        self.request_id = 0;
         self.phase = RequestPhase::Free;
+        self.arrival_us = 0;
+        self.first_token_deadline_us = 0;
+        self.next_token_deadline_us = 0;
+        self.prompt_len = 0;
         self.prefilled = 0;
         self.reserved_pages = 0;
     }

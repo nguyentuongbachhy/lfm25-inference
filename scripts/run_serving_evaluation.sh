@@ -44,7 +44,9 @@ else
   cleanup() {
     if [ "${SERVER_STARTED_BY_SCRIPT}" -eq 1 ]; then
       echo ""
-      echo "Stopping server (PID: ${SERVER_PID})..."
+      echo "Stopping server gracefully (PID: ${SERVER_PID})..."
+      kill -TERM "${SERVER_PID}" 2>/dev/null || true
+      sleep 1
       kill -9 "${SERVER_PID}" 2>/dev/null || true
     fi
   }

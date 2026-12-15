@@ -15,10 +15,25 @@ use crate::{
 pub(crate) struct ConvCheckpointPool {
     layers: Vec<Tensor<bf16>>,
     free_slots: Vec<u32>,
+    in_use: Vec<bool>,
     elements_per_state: usize,
 }
 
 impl ConvCheckpointPool {
+    pub(crate) fn required_bytes(
+        convolution_layers: usize,
+        capacity: usize,
+        hidden_size: usize,
+        state_width: usize,
+    ) -> Result<usize> {
+        convolution_layers
+            .checked_mul(capacity)
+            .and_then(|v| v.checked_mul(hidden_size))
+            .and_then(|v| v.checked_mul(state_width))
+            .and_then(|v| v.checked_mul(std::mem::size_of::<bf16>()))
+            .context("convolution checkpoint pool byte size overflow")
+    }
+
     pub(crate) fn new(
         runtime: &CudaRuntime,
         convolution_layers: usize,
@@ -50,16 +65,32 @@ impl ConvCheckpointPool {
         Ok(Self {
             layers,
             free_slots,
+            in_use: vec![false; capacity],
             elements_per_state,
         })
     }
 
     pub(crate) fn acquire(&mut self) -> Option<u32> {
-        self.free_slots.pop()
+        let slot = self.free_slots.pop()?;
+        let idx = slot as usize;
+        debug_assert!(!self.in_use[idx], "acquired checkpoint slot already in use");
+        self.in_use[idx] = true;
+        Some(slot)
     }
 
-    pub(crate) fn release(&mut self, slot: u32) {
+    pub(crate) fn release(&mut self, slot: u32) -> Result<()> {
+        let idx = slot as usize;
+        ensure!(
+            idx < self.in_use.len(),
+            "checkpoint slot {slot} out of range"
+        );
+        ensure!(
+            self.in_use[idx],
+            "checkpoint slot {slot} double release detected"
+        );
+        self.in_use[idx] = false;
         self.free_slots.push(slot);
+        Ok(())
     }
 
     pub(crate) fn capture_layer(

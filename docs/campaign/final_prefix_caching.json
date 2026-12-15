@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "seed": 1797272369,
+  "provenance": {
+    "git_commit": "2b6324eeac71b47eefc2d05e910bd95eb9d6d7cb",
+    "git_dirty": true,
+    "gpu_info": "NVIDIA GeForce RTX 5060 Laptop GPU, 12.0, 610.62, 49, 2332 MHz, 6090 MiB, 8151 MiB",
+    "cuda_version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Fri_Feb_21_20:23:50_PST_2025\nCuda compilation tools, release 12.8, V12.8.93\nBuild cuda_12.8.r12.8/compiler.35583870_0",
+    "model_config_sha256": "15d6157fb6df3f8272e2fe90e18f57727ccf02a125c94469198b0f3281510185",
+    "binary_path": "target/release/lfm25-inference",
+    "binary_sha256": "81744e4fcea57c7a927e3c5c0a828b41a7d044e73bfd0d0b22ef85fab5fff8e0",
+    "timestamp_utc": "2026-12-14T18:19:29Z"
+  },
+  "turn1_cold": {
+    "ttft_ms": 118.49705199711025,
+    "total_ms": 163.60030000214465,
+    "prompt_tokens": 738,
+    "cached_prefix_tokens": 0,
+    "generated_tokens": 9,
+    "sse_chunks": 8,
+    "text": "The hidden dimension is 2048."
+  },
+  "turn2_warm": {
+    "ttft_ms": 18.513558999984525,
+    "total_ms": 50.51607300993055,
+    "prompt_tokens": 768,
+    "cached_prefix_tokens": 736,
+    "generated_tokens": 7,
+    "sse_chunks": 6,
+    "text": "It has 16 layers."
+  },
+  "ttft_speedup": 6.400554966076987
+}

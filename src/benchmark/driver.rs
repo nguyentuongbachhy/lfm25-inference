@@ -263,10 +263,14 @@ fn submit(
         sampling: SamplingConfig {
             temperature: 0.0,
             top_k: 1,
+            top_p: 1.0,
             repetition_penalty: 1.0,
             seed: *request_id,
         },
+        structured_json: None,
+        cache_namespace: crate::cache::DEFAULT_CACHE_NAMESPACE,
         arrived: Instant::now(),
+        admitted: None,
         response,
         token_stream: None,
     };

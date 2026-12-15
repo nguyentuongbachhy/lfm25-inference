@@ -1,4 +1,5 @@
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <mma.h>
 
 #include <math.h>
@@ -610,6 +611,222 @@ void hybrid_ragged_gqa_lfm2_bf16_ps32(
         query, current_key, current_value, key_cache, value_cache, block_table,
         request_slots, position_ids, segment_offsets, output, num_tokens,
         num_pages, block_table_stride, num_segments
+    );
+}
+
+template <int PAGE_SIZE>
+__device__ __forceinline__ void hybrid_ragged_gqa_lfm2_fp8_e4m3_body(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ current_key,
+    const __nv_bfloat16* __restrict__ current_value,
+    const uint8_t* __restrict__ key_cache_fp8,
+    const uint8_t* __restrict__ value_cache_fp8,
+    const float* __restrict__ key_scales,
+    const float* __restrict__ value_scales,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_tokens,
+    size_t num_pages,
+    size_t block_table_stride,
+    size_t num_segments
+) {
+    const size_t token = blockIdx.x / LFM2_NUM_KV_HEADS;
+    const uint32_t kv_head = blockIdx.x % LFM2_NUM_KV_HEADS;
+    if (token >= num_tokens) {
+        return;
+    }
+
+    size_t segment_begin = 0;
+    for (size_t segment = 0; segment < num_segments; ++segment) {
+        const size_t begin = segment_offsets[segment];
+        const size_t end = segment_offsets[segment + 1];
+        if (token >= begin && token < end) {
+            segment_begin = begin;
+            break;
+        }
+    }
+    const uint32_t position = position_ids[token];
+    const size_t current_offset = token - segment_begin;
+    if (position < current_offset) {
+        return;
+    }
+    const size_t prefix_tokens = position - current_offset;
+    const size_t request_slot = request_slots[token];
+    const uint32_t* __restrict__ token_block_table =
+        block_table + request_slot * block_table_stride;
+
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t num_warps = blockDim.x >> 5;
+    __shared__ __nv_bfloat16 key_tile[PAGE_SIZE * LFM2_HEAD_DIM];
+    __shared__ __nv_bfloat16 value_tile[PAGE_SIZE * LFM2_HEAD_DIM];
+    const uint32_t q_waves = (LFM2_Q_PER_KV + num_warps - 1U) / num_warps;
+
+    for (uint32_t wave = 0U; wave < q_waves; ++wave) {
+        const uint32_t q_offset = wave * num_warps + warp;
+        const bool active = q_offset < LFM2_Q_PER_KV;
+        const uint32_t q_head = kv_head * LFM2_Q_PER_KV + q_offset;
+        const size_t query_base = (token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM;
+        const size_t dim0 = lane;
+        const size_t dim1 = lane + 32U;
+        const float q0 = active ? __bfloat162float(query[query_base + dim0]) : 0.0f;
+        const float q1 = active ? __bfloat162float(query[query_base + dim1]) : 0.0f;
+        float maximum = -INFINITY;
+        float denominator = 0.0f;
+        float accumulator0 = 0.0f;
+        float accumulator1 = 0.0f;
+
+        for (size_t page_start = 0; page_start < prefix_tokens; page_start += PAGE_SIZE) {
+            const size_t logical_page = page_start / PAGE_SIZE;
+            const size_t physical_page = token_block_table[logical_page];
+            if (physical_page >= num_pages) {
+                return;
+            }
+            const size_t remaining = prefix_tokens - page_start;
+            const size_t page_tokens = remaining < PAGE_SIZE ? remaining : PAGE_SIZE;
+            const size_t tile_elements = page_tokens * LFM2_HEAD_DIM;
+            for (size_t element = threadIdx.x; element < tile_elements; element += blockDim.x) {
+                const size_t offset = element / LFM2_HEAD_DIM;
+                const size_t dim = element % LFM2_HEAD_DIM;
+                const size_t vec_idx =
+                    (physical_page * LFM2_NUM_KV_HEADS + kv_head) * PAGE_SIZE + offset;
+                const size_t index = vec_idx * LFM2_HEAD_DIM + dim;
+                const float k_val = __half2float(
+                    __nv_cvt_fp8_to_halfraw(key_cache_fp8[index], __NV_E4M3)
+                ) * key_scales[vec_idx];
+                const float v_val = __half2float(
+                    __nv_cvt_fp8_to_halfraw(value_cache_fp8[index], __NV_E4M3)
+                ) * value_scales[vec_idx];
+                key_tile[element] = __float2bfloat16_rn(k_val);
+                value_tile[element] = __float2bfloat16_rn(v_val);
+            }
+            __syncthreads();
+            if (active) {
+                for (size_t key_offset = 0; key_offset < page_tokens; ++key_offset) {
+                    const size_t key_base = key_offset * LFM2_HEAD_DIM;
+                    float dot =
+                        q0 * __bfloat162float(key_tile[key_base + dim0])
+                        + q1 * __bfloat162float(key_tile[key_base + dim1]);
+                    for (uint32_t delta = 16U; delta > 0U; delta >>= 1U) {
+                        dot += __shfl_down_sync(0xffffffffU, dot, delta);
+                    }
+                    dot = __shfl_sync(0xffffffffU, dot, 0) * LFM2_ATTN_SCALE;
+                    const float next_maximum = fmaxf(maximum, dot);
+                    const float old_scale = expf(maximum - next_maximum);
+                    const float new_scale = expf(dot - next_maximum);
+                    accumulator0 = accumulator0 * old_scale
+                        + __bfloat162float(value_tile[key_base + dim0]) * new_scale;
+                    accumulator1 = accumulator1 * old_scale
+                        + __bfloat162float(value_tile[key_base + dim1]) * new_scale;
+                    denominator = denominator * old_scale + new_scale;
+                    maximum = next_maximum;
+                }
+            }
+            __syncthreads();
+        }
+
+        const size_t current_tokens = current_offset + 1;
+        for (size_t tile_start = 0; tile_start < current_tokens; tile_start += PAGE_SIZE) {
+            const size_t remaining = current_tokens - tile_start;
+            const size_t tile_tokens = remaining < PAGE_SIZE ? remaining : PAGE_SIZE;
+            const size_t tile_elements = tile_tokens * LFM2_HEAD_DIM;
+            for (size_t element = threadIdx.x; element < tile_elements; element += blockDim.x) {
+                const size_t offset = element / LFM2_HEAD_DIM;
+                const size_t dim = element % LFM2_HEAD_DIM;
+                const size_t key_token = segment_begin + tile_start + offset;
+                const size_t index =
+                    (key_token * LFM2_NUM_KV_HEADS + kv_head) * LFM2_HEAD_DIM + dim;
+                key_tile[element] = current_key[index];
+                value_tile[element] = current_value[index];
+            }
+            __syncthreads();
+            if (active) {
+                for (size_t key_offset = 0; key_offset < tile_tokens; ++key_offset) {
+                    const size_t key_base = key_offset * LFM2_HEAD_DIM;
+                    float dot =
+                        q0 * __bfloat162float(key_tile[key_base + dim0])
+                        + q1 * __bfloat162float(key_tile[key_base + dim1]);
+                    for (uint32_t delta = 16U; delta > 0U; delta >>= 1U) {
+                        dot += __shfl_down_sync(0xffffffffU, dot, delta);
+                    }
+                    dot = __shfl_sync(0xffffffffU, dot, 0) * LFM2_ATTN_SCALE;
+                    const float next_maximum = fmaxf(maximum, dot);
+                    const float old_scale = expf(maximum - next_maximum);
+                    const float new_scale = expf(dot - next_maximum);
+                    accumulator0 = accumulator0 * old_scale
+                        + __bfloat162float(value_tile[key_base + dim0]) * new_scale;
+                    accumulator1 = accumulator1 * old_scale
+                        + __bfloat162float(value_tile[key_base + dim1]) * new_scale;
+                    denominator = denominator * old_scale + new_scale;
+                    maximum = next_maximum;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (active) {
+            output[query_base + dim0] = __float2bfloat16_rn(accumulator0 / denominator);
+            output[query_base + dim1] = __float2bfloat16_rn(accumulator1 / denominator);
+        }
+    }
+}
+
+extern "C" __global__
+__launch_bounds__(ATTENTION_MAX_BLOCK_SIZE)
+void hybrid_ragged_gqa_lfm2_fp8_e4m3_ps16(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ current_key,
+    const __nv_bfloat16* __restrict__ current_value,
+    const uint8_t* __restrict__ key_cache_fp8,
+    const uint8_t* __restrict__ value_cache_fp8,
+    const float* __restrict__ key_scales,
+    const float* __restrict__ value_scales,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_tokens,
+    size_t num_pages,
+    size_t block_table_stride,
+    size_t num_segments
+) {
+    hybrid_ragged_gqa_lfm2_fp8_e4m3_body<16>(
+        query, current_key, current_value, key_cache_fp8, value_cache_fp8,
+        key_scales, value_scales, block_table, request_slots, position_ids,
+        segment_offsets, output, num_tokens, num_pages, block_table_stride,
+        num_segments
+    );
+}
+
+extern "C" __global__
+__launch_bounds__(ATTENTION_MAX_BLOCK_SIZE)
+void hybrid_ragged_gqa_lfm2_fp8_e4m3_ps32(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ current_key,
+    const __nv_bfloat16* __restrict__ current_value,
+    const uint8_t* __restrict__ key_cache_fp8,
+    const uint8_t* __restrict__ value_cache_fp8,
+    const float* __restrict__ key_scales,
+    const float* __restrict__ value_scales,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_tokens,
+    size_t num_pages,
+    size_t block_table_stride,
+    size_t num_segments
+) {
+    hybrid_ragged_gqa_lfm2_fp8_e4m3_body<32>(
+        query, current_key, current_value, key_cache_fp8, value_cache_fp8,
+        key_scales, value_scales, block_table, request_slots, position_ids,
+        segment_offsets, output, num_tokens, num_pages, block_table_stride,
+        num_segments
     );
 }
 

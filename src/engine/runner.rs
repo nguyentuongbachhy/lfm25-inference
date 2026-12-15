@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde::Serialize;
 
 use crate::{
-    cache::KvPageSize,
+    cache::{KvPageSize, KvPrecision},
     cuda::CudaRuntime,
     generation::{DEFAULT_SAMPLING_SEED, NgramDrafter, Sampler, SamplingConfig},
     model::{
@@ -44,6 +44,7 @@ impl Default for GenerationOptions {
 #[derive(Debug, Clone, Copy)]
 pub struct EngineConfig {
     pub kv_page_size: KvPageSize,
+    pub kv_precision: KvPrecision,
     pub decode_profile: DecodeProfileMode,
     pub decode_profile_warmup_steps: usize,
     pub decode_profile_steps: usize,
@@ -56,6 +57,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             kv_page_size: KvPageSize::P16,
+            kv_precision: KvPrecision::Bf16,
             decode_profile: DecodeProfileMode::Off,
             decode_profile_warmup_steps: 4,
             decode_profile_steps: 128,
@@ -204,6 +206,7 @@ pub struct ServingSkippedPoint {
     pub context_tokens: usize,
     pub required_kv_bytes: usize,
     pub free_vram_bytes: usize,
+    pub kv_vram_budget_bytes: usize,
     pub reason: &'static str,
 }
 
@@ -790,6 +793,15 @@ impl Engine {
         Ok(enabled)
     }
 
+    pub fn install_default_fp8_policy(&mut self, policy_path: &Path) -> Result<usize> {
+        let policy = load_fp8_policy(policy_path)?;
+        let enabled =
+            self.model
+                .install_fp8_policy_with_provenance_gate(&self.runtime, &policy, true)?;
+        ensure!(enabled > 0, "FP8 policy enables no runtime sites");
+        Ok(enabled)
+    }
+
     pub fn benchmark_continuous_decode(
         &self,
         batch_sizes: &[usize],
@@ -815,33 +827,51 @@ impl Engine {
             "serving benchmark exceeds model context"
         );
         let ragged_prefill_validation = self.validate_ragged_prefill(32, 4)?;
-        let maximum_sequence_tokens = maximum_context
-            .checked_add(warmup_steps)
-            .and_then(|value| value.checked_add(measured_steps))
-            .context("serving benchmark capacity overflow")?;
-        let maximum_pages = maximum_batch
-            .checked_mul(maximum_sequence_tokens.div_ceil(self.config.kv_page_size.value()))
-            .context("serving benchmark page count overflow")?;
-        let (free_vram_bytes, _) = self.runtime.memory_info()?;
-        let mut cache = self.model.new_batch_cache(
-            &self.runtime,
-            maximum_batch,
-            maximum_batch,
-            maximum_pages,
-            self.config.kv_page_size,
-        )?;
-        let kv_bytes_per_token = self
+        let attention_layers = self
             .model
             .config()
             .layer_types
             .iter()
             .filter(|kind| kind.as_str() == "full_attention")
-            .count()
-            .checked_mul(2)
-            .and_then(|value| value.checked_mul(self.model.config().num_key_value_heads))
-            .and_then(|value| value.checked_mul(self.model.config().head_dim()))
-            .and_then(|value| value.checked_mul(std::mem::size_of::<half::bf16>()))
-            .context("serving benchmark KV byte size overflow")?;
+            .count();
+        let page_bytes = self
+            .config
+            .kv_precision
+            .bytes_per_page(
+                attention_layers,
+                self.model.config().num_key_value_heads,
+                self.config.kv_page_size.value(),
+                self.model.config().head_dim(),
+            )
+            .context("serving benchmark KV page byte overflow")?;
+        let (free_vram_bytes, _) = self.runtime.memory_info()?;
+        // Reserve 512 MiB for scratch/activations/workspaces so the benchmark
+        // KV arena never spills into unified host memory over PCIe.
+        let kv_vram_budget = free_vram_bytes.saturating_sub(512 * 1024 * 1024);
+        let max_vram_pages = (kv_vram_budget / page_bytes.max(1)).max(1);
+        let requested_pages = contexts
+            .iter()
+            .flat_map(|&context| {
+                batch_sizes.iter().filter_map(move |&batch| {
+                    let capacity = context
+                        .checked_add(warmup_steps)?
+                        .checked_add(measured_steps)?;
+                    let pages =
+                        batch.checked_mul(capacity.div_ceil(self.config.kv_page_size.value()))?;
+                    (pages <= max_vram_pages).then_some(pages)
+                })
+            })
+            .max()
+            .unwrap_or(1);
+        let maximum_pages = requested_pages.min(max_vram_pages);
+        let mut cache = self.model.new_batch_cache_with_precision(
+            &self.runtime,
+            maximum_batch,
+            maximum_batch,
+            maximum_pages,
+            self.config.kv_page_size,
+            self.config.kv_precision,
+        )?;
         let mut points = Vec::new();
         let mut skipped_capacity_points = Vec::new();
         for &context in contexts {
@@ -850,16 +880,19 @@ impl Engine {
                     .checked_add(warmup_steps)
                     .and_then(|value| value.checked_add(measured_steps))
                     .context("serving decode capacity overflow")?;
-                let required_kv_bytes = batch
-                    .checked_mul(capacity)
-                    .and_then(|value| value.checked_mul(kv_bytes_per_token))
+                let required_pages = batch
+                    .checked_mul(capacity.div_ceil(self.config.kv_page_size.value()))
+                    .context("serving decode KV page requirement overflow")?;
+                let required_kv_bytes = required_pages
+                    .checked_mul(page_bytes)
                     .context("serving decode KV byte requirement overflow")?;
-                if required_kv_bytes > free_vram_bytes {
+                if required_pages > maximum_pages || required_kv_bytes > kv_vram_budget {
                     skipped_capacity_points.push(ServingSkippedPoint {
                         batch_size: batch,
                         context_tokens: context,
                         required_kv_bytes,
                         free_vram_bytes,
+                        kv_vram_budget_bytes: kv_vram_budget,
                         reason: "insufficient_free_vram_before_kv_allocation",
                     });
                     continue;
@@ -1461,7 +1494,8 @@ impl Engine {
             evaluation_token_sequences.len()
         );
 
-        let base_policy = Fp8PrecisionPolicy::from_local_errors(&gemm_error, "local_safe_all");
+        let base_policy =
+            crate::model::quantization::policy_from_local_errors(&gemm_error, "local_safe_all");
         let sensitivity = self.run_fp8_sensitivity(&base_policy, &evaluation_token_sequences)?;
         let policy_search =
             self.search_fp8_policy(&base_policy, &sensitivity, &evaluation_token_sequences)?;
@@ -1474,7 +1508,7 @@ impl Engine {
         ] {
             let mut policy = base_policy.clone();
             policy.name = name.to_string();
-            policy.retain_class(class);
+            crate::model::quantization::retain_policy_class(&mut policy, class);
             policies.push(policy);
         }
         let accepted_order: Vec<_> = policy_search
@@ -1912,6 +1946,7 @@ impl Engine {
             sampling: SamplingConfig {
                 temperature: 0.0,
                 top_k: 50,
+                top_p: 1.0,
                 repetition_penalty: 1.0,
                 seed: DEFAULT_SAMPLING_SEED,
             },
@@ -2012,9 +2047,12 @@ impl Engine {
         );
         let cache_gpu_started = self.runtime.record_timing_event()?;
         let cache_allocation_started = Instant::now();
-        let mut cache = self
-            .model
-            .new_cache(&self.runtime, capacity, self.config.kv_page_size)?;
+        let mut cache = self.model.new_cache_with_precision(
+            &self.runtime,
+            capacity,
+            self.config.kv_page_size,
+            self.config.kv_precision,
+        )?;
         let cache_allocation_cpu_ms = elapsed_ms(cache_allocation_started);
         let cache_gpu_finished = self.runtime.record_timing_event()?;
 

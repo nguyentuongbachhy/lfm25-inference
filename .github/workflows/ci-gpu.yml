@@ -1,0 +1,20 @@
+name: GPU Verification (Self-Hosted CUDA Runner)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  gpu-verify:
+    runs-on: [self-hosted, linux, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Full Clippy (CUDA enabled)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Release GPU & Integration Test Suite
+        run: cargo test --locked --release -- --test-threads=1
+      - name: Targeted Compute Sanitizer (Kernel Correctness)
+        run: |
+          BIN=$(cargo test --locked --release --no-run --message-format=json \
+            | python3 -c "import sys,json; bins=[j['executable'] for l in sys.stdin if l.startswith('{') for j in [json.loads(l)] if j.get('executable') and j.get('target',{}).get('kind')==['lib']]; print(bins[-1])")
+          compute-sanitizer --tool memcheck --error-exitcode=1 \
+            "$BIN" ops::sampling::tests:: --test-threads=1

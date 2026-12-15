@@ -1,8 +1,17 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "policy_frontier_16",
   "source": "real_checkpoint_teacher_forced_gemm_error",
   "decode_only": true,
+  "provenance": {
+    "model_sha256": "1ba63d9adb03ae43581db0e136e4416febe0441aff7296397bd455fb6017f73a",
+    "config_sha256": "15d6157fb6df3f8272e2fe90e18f57727ccf02a125c94469198b0f3281510185",
+    "tokenizer_sha256": "df1d8d5ec5d091b460562ffd545e4a5e91d17d4a0db7ebe733be34ed374377bd",
+    "gpu_compute_capability": "12.0",
+    "cuda_version": "12.8",
+    "engine_commit": "2b6324eeac71b47eefc2d05e910bd95eb9d6d7cb",
+    "runtime_version": "0.1.0"
+  },
   "sites": [
     {
       "site": "layers.0.mlp.gate_up",

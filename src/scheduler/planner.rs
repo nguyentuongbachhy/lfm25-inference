@@ -32,12 +32,43 @@ pub enum ScheduledWork {
     Prefill { slot: RequestSlotId, tokens: usize },
 }
 
+/// Physical decode execution regime for online EWMA latency calibration.
+/// Separating calibration across regimes prevents workload transitions (e.g.,
+/// short-context CUDA Graph bursts vs. long-context DRAM-bound batches) from
+/// cross-contaminating step-budget predictions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeRegime {
+    ShortInteractive = 0,
+    LongLowBatch = 1,
+    LongHighBatch = 2,
+    LargeBatchShort = 3,
+}
+
+impl DecodeRegime {
+    pub const COUNT: usize = 4;
+
+    pub fn classify(decode_count: usize, effective_context: usize) -> Self {
+        if effective_context < 1024 {
+            if decode_count <= 16 {
+                Self::ShortInteractive
+            } else {
+                Self::LargeBatchShort
+            }
+        } else if decode_count <= 8 {
+            Self::LongLowBatch
+        } else {
+            Self::LongHighBatch
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct BatchPlan {
     work: Vec<ScheduledWork>,
     pub predicted_ms: f64,
     pub decode_count: usize,
     pub prefill_tokens: usize,
+    pub decode_regime: DecodeRegime,
 }
 
 impl BatchPlan {
@@ -47,6 +78,7 @@ impl BatchPlan {
             predicted_ms: 0.0,
             decode_count: 0,
             prefill_tokens: 0,
+            decode_regime: DecodeRegime::ShortInteractive,
         }
     }
 
@@ -60,6 +92,9 @@ pub struct Scheduler {
     cost: HardwareCostModel,
     plan: BatchPlan,
     prefill_order: Vec<(u64, RequestSlotId)>,
+    regime_scales: [f64; DecodeRegime::COUNT],
+    regime_samples: [u64; DecodeRegime::COUNT],
+    regime_abs_err_ms: [f64; DecodeRegime::COUNT],
 }
 
 impl Scheduler {
@@ -74,7 +109,65 @@ impl Scheduler {
             cost,
             plan: BatchPlan::with_capacity(capacity.saturating_add(1)),
             prefill_order: Vec::with_capacity(capacity),
+            regime_scales: [1.0; DecodeRegime::COUNT],
+            regime_samples: [0; DecodeRegime::COUNT],
+            regime_abs_err_ms: [0.0; DecodeRegime::COUNT],
         })
+    }
+
+    /// Updates bounded online EWMA latency calibration for the active decode
+    /// execution regime using a multiplicative update
+    /// `scale' = scale * ((1 - alpha) + alpha * (observed / predicted))` so
+    /// that when `predicted = scale * base`, the fixed point is `observed / base`.
+    pub fn observe_step_latency(
+        &mut self,
+        regime: DecodeRegime,
+        predicted_ms: f64,
+        observed_gpu_ms: f64,
+    ) {
+        if !predicted_ms.is_finite()
+            || !observed_gpu_ms.is_finite()
+            || predicted_ms <= 0.1
+            || observed_gpu_ms <= 0.0
+        {
+            return;
+        }
+        let idx = regime as usize;
+        let ratio = (observed_gpu_ms / predicted_ms).clamp(0.5, 2.0);
+        const ALPHA: f64 = 0.1;
+        self.regime_scales[idx] =
+            (self.regime_scales[idx] * ((1.0 - ALPHA) + ALPHA * ratio)).clamp(0.5, 2.0);
+        self.regime_samples[idx] = self.regime_samples[idx].saturating_add(1);
+        self.regime_abs_err_ms[idx] += (predicted_ms - observed_gpu_ms).abs();
+    }
+
+    pub fn online_latency_scale(&self, regime: DecodeRegime) -> f64 {
+        self.regime_scales[regime as usize]
+    }
+
+    pub fn regime_samples(&self, regime: DecodeRegime) -> u64 {
+        self.regime_samples[regime as usize]
+    }
+
+    pub fn mean_prediction_error_ms(&self, regime: DecodeRegime) -> Option<f64> {
+        let idx = regime as usize;
+        (self.regime_samples[idx] > 0)
+            .then(|| self.regime_abs_err_ms[idx] / self.regime_samples[idx] as f64)
+    }
+
+    /// Computes effective context for heterogeneous decode batches (75% mean
+    /// attended context + 25% straggler max context; identical to `max_context`
+    /// for homogeneous batches).
+    pub fn effective_decode_context(
+        decode_count: usize,
+        total_attended_tokens: usize,
+        maximum_context: usize,
+    ) -> usize {
+        if decode_count <= 1 {
+            return maximum_context.max(1);
+        }
+        let mean_ctx = total_attended_tokens / decode_count;
+        ((mean_ctx.saturating_mul(3).saturating_add(maximum_context)) / 4).max(1)
     }
 
     pub fn schedule(&mut self, requests: &RequestSlots, now_us: u64) -> &BatchPlan {
@@ -85,12 +178,15 @@ impl Scheduler {
         self.prefill_order.clear();
 
         let mut maximum_context = 1usize;
+        let mut total_attended_tokens = 0usize;
         for (index, request) in requests.entries().iter().enumerate() {
             if request.phase == RequestPhase::Decoding {
                 self.plan.work.push(ScheduledWork::Decode {
                     slot: RequestSlotId(index as u32),
                 });
-                maximum_context = maximum_context.max(request.tokens().len());
+                let len = request.tokens().len();
+                maximum_context = maximum_context.max(len);
+                total_attended_tokens = total_attended_tokens.saturating_add(len);
             }
         }
         self.plan.work.sort_unstable_by_key(|work| match work {
@@ -101,14 +197,21 @@ impl Scheduler {
             ScheduledWork::Prefill { .. } => u64::MAX,
         });
         self.plan.decode_count = self.plan.work.len();
+        let effective_context = Self::effective_decode_context(
+            self.plan.decode_count,
+            total_attended_tokens,
+            maximum_context,
+        );
+        let regime = DecodeRegime::classify(self.plan.decode_count, effective_context);
+        self.plan.decode_regime = regime;
         let decode_ms = if self.plan.decode_count == 0 {
             0.0
         } else {
             self.cost.predict_decode_ms(
                 self.plan.decode_count,
-                maximum_context,
+                effective_context,
                 self.config.fp8_decode,
-            )
+            ) * self.regime_scales[regime as usize]
         };
         self.plan.predicted_ms = decode_ms;
 
@@ -164,11 +267,12 @@ impl Scheduler {
                     .saturating_add(singleton_count)
                     .saturating_add(1);
                 let projected_context = singleton_context.max(request.prefilled.saturating_add(1));
+                let projected_regime = DecodeRegime::classify(projected_count, projected_context);
                 let projected_ms = self.cost.predict_decode_ms(
                     projected_count,
                     projected_context,
                     self.config.fp8_decode,
-                );
+                ) * self.regime_scales[projected_regime as usize];
                 if projected_ms >= self.config.step_budget_ms
                     || projected_ms * 1000.0 >= self.config.tpot_slo_us as f64
                 {
@@ -434,6 +538,54 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(tail_prefills.len(), request_count);
         assert!(tail_prefills.iter().all(|tokens| *tokens == 16));
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_effective_context_and_online_ewma_calibration() -> Result<()> {
+        // Homogeneous batch: effective == max
+        assert_eq!(Scheduler::effective_decode_context(8, 8 * 1024, 1024), 1024);
+        // Heterogeneous batch (1x 2048 + 7x 64 = 2496 total, mean=312):
+        // effective = (3*312 + 2048)/4 = 746 (avoids 6.6x max-only overestimate)
+        let eff = Scheduler::effective_decode_context(8, 2048 + 7 * 64, 2048);
+        assert!(
+            eff > 312 && eff < 1000,
+            "unexpected effective context {eff}"
+        );
+
+        let mut scheduler = Scheduler::new(8, SchedulerConfig::default(), cost_model()?)?;
+        assert!(
+            (scheduler.online_latency_scale(DecodeRegime::ShortInteractive) - 1.0).abs() < 1e-9
+        );
+        assert!((scheduler.online_latency_scale(DecodeRegime::LongHighBatch) - 1.0).abs() < 1e-9);
+        // Simulate interleaved workload shifts across two distinct regimes:
+        // ShortInteractive runs at 0.80x base, LongHighBatch runs at 1.30x base.
+        // Regime separation must converge BOTH scales independently without cross-contamination.
+        let base_ms = 10.0;
+        for _ in 0..45 {
+            let p_short = base_ms * scheduler.online_latency_scale(DecodeRegime::ShortInteractive);
+            scheduler.observe_step_latency(DecodeRegime::ShortInteractive, p_short, 8.0);
+            let p_long = base_ms * scheduler.online_latency_scale(DecodeRegime::LongHighBatch);
+            scheduler.observe_step_latency(DecodeRegime::LongHighBatch, p_long, 13.0);
+        }
+        assert!(
+            (scheduler.online_latency_scale(DecodeRegime::ShortInteractive) - 0.8).abs() < 0.01,
+            "short regime did not converge to 0.80: {}",
+            scheduler.online_latency_scale(DecodeRegime::ShortInteractive)
+        );
+        assert!(
+            (scheduler.online_latency_scale(DecodeRegime::LongHighBatch) - 1.3).abs() < 0.01,
+            "long regime did not converge to 1.30: {}",
+            scheduler.online_latency_scale(DecodeRegime::LongHighBatch)
+        );
+        // Unobserved regime stays cleanly at 1.0
+        assert!((scheduler.online_latency_scale(DecodeRegime::LongLowBatch) - 1.0).abs() < 1e-9);
+        assert!(
+            scheduler
+                .mean_prediction_error_ms(DecodeRegime::ShortInteractive)
+                .unwrap()
+                > 0.0
+        );
         Ok(())
     }
 }
