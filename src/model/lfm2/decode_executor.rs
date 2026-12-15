@@ -7,7 +7,7 @@ use crate::{
     config::Lfm2Config,
     cuda::{CudaRuntime, Fp8ScaleMode},
     ops,
-    precision::ActiveFp8Bank,
+    precision::{ActivationQuantization, ActiveFp8Bank},
     tensor::{Shape, Tensor},
 };
 
@@ -404,6 +404,13 @@ impl DecodeExecutor {
                 }
             };
             let precision = model.resolve_step_precision(cache.execution_phase, num_tokens);
+            let fp8_bank = if precision.activation_quantization
+                == ActivationQuantization::StaticTensorwideE4M3
+            {
+                precision.fp8_bank
+            } else {
+                ActiveFp8Bank::None
+            };
             return Some(DecodeGraphKey {
                 runtime_id: runtime.id(),
                 model_id: model.id,
@@ -411,7 +418,7 @@ impl DecodeExecutor {
                 fp8_generation: model.fp8_generation,
                 batch: num_tokens,
                 bucket,
-                fp8_bank: precision.fp8_bank,
+                fp8_bank,
                 kv_fp8: cache.kv_precision().is_fp8(),
                 logits_only,
             });
@@ -435,6 +442,12 @@ impl DecodeExecutor {
             _ => return None,
         };
         let precision = model.resolve_step_precision(cache.execution_phase, num_tokens);
+        let fp8_bank =
+            if precision.activation_quantization == ActivationQuantization::StaticTensorwideE4M3 {
+                precision.fp8_bank
+            } else {
+                ActiveFp8Bank::None
+            };
         Some(DecodeGraphKey {
             runtime_id: runtime.id(),
             model_id: model.id,
@@ -442,7 +455,7 @@ impl DecodeExecutor {
             fp8_generation: model.fp8_generation,
             batch: 1,
             bucket,
-            fp8_bank: precision.fp8_bank,
+            fp8_bank,
             kv_fp8: cache.kv_precision().is_fp8(),
             logits_only: false,
         })
@@ -589,9 +602,15 @@ impl DecodeExecutor {
             num_tokens > 0 && num_tokens <= self.maximum_tokens,
             "decode executor token count exceeds workspace"
         );
-        let fp8_bank = model
-            .resolve_step_precision(*execution_phase, num_tokens)
-            .fp8_bank;
+        let precision = model.resolve_step_precision(*execution_phase, num_tokens);
+        // DecodeExecutor uses static calibrated tensorwide FP8 scales; fall back to exact BF16
+        // if a non-decode batch resolved DynamicTensorwideE4M3 or DynamicMxfp8Block32.
+        let fp8_bank =
+            if precision.activation_quantization == ActivationQuantization::StaticTensorwideE4M3 {
+                precision.fp8_bank
+            } else {
+                ActiveFp8Bank::None
+            };
         let splitk_attention_enabled = self.splitk_attention_enabled;
 
         let Self {
@@ -629,7 +648,14 @@ impl DecodeExecutor {
             let weights = &model.weights.layers[layer];
             match (&weights.operator, layer_cache) {
                 (OperatorWeights::Conv(conv), BatchLayerCache::Conv(states)) => {
-                    linear_decode_into(runtime, normalized, &conv.input, fp8_bank, fp8_input, wide)?;
+                    linear_decode_into(
+                        runtime,
+                        normalized,
+                        &conv.input,
+                        fp8_bank,
+                        fp8_input,
+                        wide,
+                    )?;
                     ops::short_conv_segmented_lfm2_bf16_into(
                         runtime,
                         wide,

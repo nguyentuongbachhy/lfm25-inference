@@ -256,7 +256,13 @@ fn measure_contiguous_ms(
     len: usize,
 ) -> Result<f64> {
     let toks: Vec<u32> = (0..len)
-        .map(|i| if i == 0 { bos } else { 100 + ((i * 17 + 7) % 5000) as u32 })
+        .map(|i| {
+            if i == 0 {
+                bos
+            } else {
+                100 + ((i * 17 + 7) % 5000) as u32
+            }
+        })
         .collect();
     let pos: Vec<u32> = (0..len as u32).collect();
     let slots = vec![0u32; len];
@@ -298,7 +304,8 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
     let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
     let mut model = Lfm2Model::load(&runtime, &model_dir())?;
     let bos = model.config().bos_token_id;
-    let decode_policy: Fp8PrecisionPolicy = serde_json::from_slice(&fs::read(decode_policy_path())?)?;
+    let decode_policy: Fp8PrecisionPolicy =
+        serde_json::from_slice(&fs::read(decode_policy_path())?)?;
     model.install_fp8_policy_with_provenance_gate(&runtime, &decode_policy, true)?;
     model.prepare_batched_fp8(&runtime, 64)?;
     let base_weight_bytes = model.resident_weight_bytes();
@@ -649,10 +656,22 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
     {
         let m = 512usize;
         let site_weights: Vec<(&str, &Tensor<bf16>)> = vec![
-            ("layers.0.mlp.gate_up", &model.weights.layers[0].feed_forward.gate_up.bf16),
-            ("layers.0.mlp.down", &model.weights.layers[0].feed_forward.down.bf16),
-            ("layers.8.mlp.gate_up", &model.weights.layers[8].feed_forward.gate_up.bf16),
-            ("layers.15.mlp.down", &model.weights.layers[15].feed_forward.down.bf16),
+            (
+                "layers.0.mlp.gate_up",
+                &model.weights.layers[0].feed_forward.gate_up.bf16,
+            ),
+            (
+                "layers.0.mlp.down",
+                &model.weights.layers[0].feed_forward.down.bf16,
+            ),
+            (
+                "layers.8.mlp.gate_up",
+                &model.weights.layers[8].feed_forward.gate_up.bf16,
+            ),
+            (
+                "layers.15.mlp.down",
+                &model.weights.layers[15].feed_forward.down.bf16,
+            ),
         ];
         for (site_name, w) in site_weights {
             let n = w.dims()[0];
@@ -779,7 +798,8 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
         }
         ids.truncate(256);
         let mut seq_cache = model.new_cache(&runtime, ids.len() + 16, KvPageSize::P16)?;
-        let _ = model.forward_logits_calibrated(&runtime, &mut seq_cache, &ids, &mut cal_collector)?;
+        let _ =
+            model.forward_logits_calibrated(&runtime, &mut seq_cache, &ids, &mut cal_collector)?;
     }
     let valid_sites_all = model.config().valid_fp8_site_names();
     let mut act_amax_by_site: HashMap<String, f32> = HashMap::new();
@@ -826,59 +846,60 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
     let model_sha_clone = model.model_sha256.clone();
     let cfg_sha_clone = model.config().config_sha256.clone();
     let tok_sha_clone = model.tokenizer_sha256.clone();
-    let make_prefill_policy =
-        |name: &str,
-         act_mode: ActivationQuantization,
-         include_fn: fn(&str) -> bool|
-         -> Fp8PrecisionPolicy {
-            let sites = valid_sites_all
-                .iter()
-                .cloned()
-                .map(|site| {
-                    let enabled = include_fn(&site);
-                    let a_amax = act_amax_by_site.get(&site).copied().unwrap_or(1.0).max(1e-4);
-                    // Reuse exact decode weight scale when present so Arc<Tensor<u8>> weight sharing triggers!
-                    let w_scale = decode_sites
-                        .get(site.as_str())
-                        .map(|s| s.weight_scale)
-                        .unwrap_or_else(|| {
-                            let w_amax =
-                                wt_amax_by_site.get(&site).copied().unwrap_or(1.0).max(1e-4);
-                            tensorwide_e4m3_scale_candidates(w_amax, w_amax, w_amax, w_amax).max
-                        });
-                    let a_scale =
-                        tensorwide_e4m3_scale_candidates(a_amax, a_amax, a_amax, a_amax).max;
-                    Fp8SitePolicy {
-                        site,
-                        enabled,
-                        activation_strategy: ScaleStrategy::Amax,
-                        weight_strategy: ScaleStrategy::Amax,
-                        activation_scale: a_scale,
-                        weight_scale: w_scale,
-                        local_nrmse: 0.0,
-                        local_cosine: 1.0,
-                        expected_decode_saving_us: 0.0,
-                    }
-                })
-                .collect();
-            Fp8PrecisionPolicy {
-                schema_version: 2,
-                name: name.to_string(),
-                source: "m33_prefill_calibrated".to_string(),
-                decode_only: false,
-                execution_domain: Some(Fp8ExecutionDomain::PrefillAndMixed),
-                activation_quantization: act_mode,
-                provenance: Some(Fp8PolicyProvenance {
-                    model_sha256: Some(model_sha_clone.clone()),
-                    config_sha256: Some(cfg_sha_clone.clone()),
-                    tokenizer_sha256: tok_sha_clone.clone(),
-                    gpu_compute_capability: Some("12.0".to_string()),
-                    cuda_version: Some("12.8".to_string()),
-                    ..Default::default()
-                }),
-                sites,
-            }
-        };
+    let make_prefill_policy = |name: &str,
+                               act_mode: ActivationQuantization,
+                               include_fn: fn(&str) -> bool|
+     -> Fp8PrecisionPolicy {
+        let sites = valid_sites_all
+            .iter()
+            .cloned()
+            .map(|site| {
+                let enabled = include_fn(&site);
+                let a_amax = act_amax_by_site
+                    .get(&site)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(1e-4);
+                // Reuse exact decode weight scale when present so Arc<Tensor<u8>> weight sharing triggers!
+                let w_scale = decode_sites
+                    .get(site.as_str())
+                    .map(|s| s.weight_scale)
+                    .unwrap_or_else(|| {
+                        let w_amax = wt_amax_by_site.get(&site).copied().unwrap_or(1.0).max(1e-4);
+                        tensorwide_e4m3_scale_candidates(w_amax, w_amax, w_amax, w_amax).max
+                    });
+                let a_scale = tensorwide_e4m3_scale_candidates(a_amax, a_amax, a_amax, a_amax).max;
+                Fp8SitePolicy {
+                    site,
+                    enabled,
+                    activation_strategy: ScaleStrategy::Amax,
+                    weight_strategy: ScaleStrategy::Amax,
+                    activation_scale: a_scale,
+                    weight_scale: w_scale,
+                    local_nrmse: 0.0,
+                    local_cosine: 1.0,
+                    expected_decode_saving_us: 0.0,
+                }
+            })
+            .collect();
+        Fp8PrecisionPolicy {
+            schema_version: 2,
+            name: name.to_string(),
+            source: "m33_prefill_calibrated".to_string(),
+            decode_only: false,
+            execution_domain: Some(Fp8ExecutionDomain::PrefillAndMixed),
+            activation_quantization: act_mode,
+            provenance: Some(Fp8PolicyProvenance {
+                model_sha256: Some(model_sha_clone.clone()),
+                config_sha256: Some(cfg_sha_clone.clone()),
+                tokenizer_sha256: tok_sha_clone.clone(),
+                gpu_compute_capability: Some("12.0".to_string()),
+                cuda_version: Some("12.8".to_string()),
+                ..Default::default()
+            }),
+            sites,
+        }
+    };
 
     // =========================================================================
     // PART C: M33.3 Held-Out Numerical Quality Gate + E2E Prefill Latency
@@ -1026,14 +1047,46 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
     let is_all_linear: fn(&str) -> bool = |s| s != "lm_head";
 
     let candidate_specs: Vec<(&str, ActivationQuantization, fn(&str) -> bool)> = vec![
-        ("static_mlp_32", ActivationQuantization::StaticTensorwideE4M3, is_mlp),
-        ("static_mlp_convin_42", ActivationQuantization::StaticTensorwideE4M3, is_mlp_convin),
-        ("static_mlp_conv_52", ActivationQuantization::StaticTensorwideE4M3, is_mlp_conv),
-        ("static_all_linear_76", ActivationQuantization::StaticTensorwideE4M3, is_all_linear),
-        ("dynamic_mlp_32", ActivationQuantization::DynamicTensorwideE4M3, is_mlp),
-        ("dynamic_mlp_convin_42", ActivationQuantization::DynamicTensorwideE4M3, is_mlp_convin),
-        ("dynamic_mlp_conv_52", ActivationQuantization::DynamicTensorwideE4M3, is_mlp_conv),
-        ("dynamic_all_linear_76", ActivationQuantization::DynamicTensorwideE4M3, is_all_linear),
+        (
+            "static_mlp_32",
+            ActivationQuantization::StaticTensorwideE4M3,
+            is_mlp,
+        ),
+        (
+            "static_mlp_convin_42",
+            ActivationQuantization::StaticTensorwideE4M3,
+            is_mlp_convin,
+        ),
+        (
+            "static_mlp_conv_52",
+            ActivationQuantization::StaticTensorwideE4M3,
+            is_mlp_conv,
+        ),
+        (
+            "static_all_linear_76",
+            ActivationQuantization::StaticTensorwideE4M3,
+            is_all_linear,
+        ),
+        (
+            "dynamic_mlp_32",
+            ActivationQuantization::DynamicTensorwideE4M3,
+            is_mlp,
+        ),
+        (
+            "dynamic_mlp_convin_42",
+            ActivationQuantization::DynamicTensorwideE4M3,
+            is_mlp_convin,
+        ),
+        (
+            "dynamic_mlp_conv_52",
+            ActivationQuantization::DynamicTensorwideE4M3,
+            is_mlp_conv,
+        ),
+        (
+            "dynamic_all_linear_76",
+            ActivationQuantization::DynamicTensorwideE4M3,
+            is_all_linear,
+        ),
     ];
 
     let mut summaries = Vec::new();
@@ -1042,8 +1095,10 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
     for (name, act_mode, pred) in candidate_specs {
         let pol = make_prefill_policy(name, act_mode, pred);
         let enabled = model.install_prefill_fp8_policy(&runtime, &pol, true, 128, true)?;
-        let extra_mib =
-            model.resident_weight_bytes().saturating_sub(base_weight_bytes) as f64 / (1024.0 * 1024.0);
+        let extra_mib = model
+            .resident_weight_bytes()
+            .saturating_sub(base_weight_bytes) as f64
+            / (1024.0 * 1024.0);
 
         let (cand_rows, cand_n2048, cand_n4096, cand_ar) = run_eval_pass(&model)?;
         let mut sq_err = 0.0f64;
@@ -1096,10 +1151,10 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
         let top1_pct = 100.0 * top1_ok as f64 / n_rows;
         let top5_pct = 100.0 * top5_ok as f64 / n_rows;
 
-        let n2048_ok = cand_n2048.contains("ALPHA-7492-OMEGA")
-            == ref_n2048.contains("ALPHA-7492-OMEGA");
-        let n4096_ok = cand_n4096.contains("SIGMA-3819-DELTA")
-            == ref_n4096.contains("SIGMA-3819-DELTA");
+        let n2048_ok =
+            cand_n2048.contains("ALPHA-7492-OMEGA") == ref_n2048.contains("ALPHA-7492-OMEGA");
+        let n4096_ok =
+            cand_n4096.contains("SIGMA-3819-DELTA") == ref_n4096.contains("SIGMA-3819-DELTA");
         let mut ar_match = 0usize;
         let mut ar_total = 0usize;
         for (ra, ca) in ref_ar.iter().zip(cand_ar.iter()) {
@@ -1155,7 +1210,11 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
             if passes { "PASS" } else { "FAIL" }
         );
 
-        if passes && best_passing_policy.as_ref().is_none_or(|(best_sp, _)| sp512 > *best_sp) {
+        if passes
+            && best_passing_policy
+                .as_ref()
+                .is_none_or(|(best_sp, _)| sp512 > *best_sp)
+        {
             best_passing_policy = Some((sp512, pol));
         }
 
@@ -1201,7 +1260,9 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
 
     let report = M33Report {
         bf16_ref_nll: ref_nll,
-        bf16_ref_ms: [bf16_128, bf16_256, bf16_512, bf16_1024, bf16_1825, bf16_2048],
+        bf16_ref_ms: [
+            bf16_128, bf16_256, bf16_512, bf16_1024, bf16_1825, bf16_2048,
+        ],
         mxfp8_benchmarks: mxfp8_results,
         local_error_checks: local_errors,
         candidates: summaries,
@@ -1263,7 +1324,8 @@ fn m33_mxfp8_and_selective_fp8_full_model_gate() -> Result<()> {
     let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
     let mut model = Lfm2Model::load(&runtime, &model_dir())?;
     let bos = model.config().bos_token_id;
-    let decode_policy: Fp8PrecisionPolicy = serde_json::from_slice(&fs::read(decode_policy_path())?)?;
+    let decode_policy: Fp8PrecisionPolicy =
+        serde_json::from_slice(&fs::read(decode_policy_path())?)?;
     model.install_fp8_policy_with_provenance_gate(&runtime, &decode_policy, true)?;
     model.prepare_batched_fp8(&runtime, 64)?;
     model.set_decode_fp8_enabled(false)?;
@@ -1279,7 +1341,8 @@ fn m33_mxfp8_and_selective_fp8_full_model_gate() -> Result<()> {
             ids.insert(0, bos);
         }
         let mut seq_cache = model.new_cache(&runtime, ids.len() + 16, KvPageSize::P16)?;
-        let _ = model.forward_logits_calibrated(&runtime, &mut seq_cache, &ids, &mut cal_collector)?;
+        let _ =
+            model.forward_logits_calibrated(&runtime, &mut seq_cache, &ids, &mut cal_collector)?;
     }
     let valid_sites_all = model.config().valid_fp8_site_names();
     let mut act_amax_by_site: HashMap<String, f32> = HashMap::new();
@@ -1320,7 +1383,11 @@ fn m33_mxfp8_and_selective_fp8_full_model_gate() -> Result<()> {
             .cloned()
             .map(|site| {
                 let enabled = pred(&site);
-                let a_amax = act_amax_by_site.get(&site).copied().unwrap_or(1.0).max(1e-4);
+                let a_amax = act_amax_by_site
+                    .get(&site)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(1e-4);
                 let w_scale = decode_sites_map
                     .get(&site)
                     .map(|s| s.weight_scale)
@@ -1395,7 +1462,8 @@ fn m33_mxfp8_and_selective_fp8_full_model_gate() -> Result<()> {
             let split = ids.len() - 24;
             let mut c = model.new_cache(&runtime, ids.len() + 64, KvPageSize::P16)?;
             let mut cap = HiddenCapture::default();
-            let prefill_logits = model.forward_logits_captured(&runtime, &mut c, &ids[..split], &mut cap)?;
+            let prefill_logits =
+                model.forward_logits_captured(&runtime, &mut c, &ids[..split], &mut cap)?;
             if let Some(h) = cap.into_points().remove("final_rms_norm") {
                 final_hiddens.push(h);
             }
@@ -1513,7 +1581,11 @@ fn m33_mxfp8_and_selective_fp8_full_model_gate() -> Result<()> {
     }
 
     enum Spec {
-        Tensorwide(&'static str, ActivationQuantization, Box<dyn Fn(&str) -> bool>),
+        Tensorwide(
+            &'static str,
+            ActivationQuantization,
+            Box<dyn Fn(&str) -> bool>,
+        ),
         Mxfp8(&'static str, Box<dyn Fn(&str) -> bool>),
     }
 
@@ -1654,10 +1726,10 @@ fn m33_mxfp8_and_selective_fp8_full_model_gate() -> Result<()> {
         let top1_pct = 100.0 * top1_ok as f64 / n_rows;
         let top5_pct = 100.0 * top5_ok as f64 / n_rows;
 
-        let n2048_ok = cand_n2048.contains("ALPHA-7492-OMEGA")
-            == ref_n2048.contains("ALPHA-7492-OMEGA");
-        let n4096_ok = cand_n4096.contains("SIGMA-3819-DELTA")
-            == ref_n4096.contains("SIGMA-3819-DELTA");
+        let n2048_ok =
+            cand_n2048.contains("ALPHA-7492-OMEGA") == ref_n2048.contains("ALPHA-7492-OMEGA");
+        let n4096_ok =
+            cand_n4096.contains("SIGMA-3819-DELTA") == ref_n4096.contains("SIGMA-3819-DELTA");
         let mut ar_match = 0usize;
         let mut ar_total = 0usize;
         for (ra, ca) in ref_ar.iter().zip(cand_ar.iter()) {

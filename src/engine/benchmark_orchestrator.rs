@@ -174,7 +174,6 @@ pub struct BatchedFp8BenchmarkReport {
     pub promoted: bool,
 }
 
-
 impl Engine {
     pub fn benchmark_hardware_profile(&self) -> Result<HardwareProfileBenchmarkReport> {
         let gpu_name = self.runtime.device_name()?;
@@ -539,7 +538,6 @@ impl Engine {
         }
         Ok(points)
     }
-
 
     pub fn benchmark_continuous_decode(
         &self,
@@ -915,7 +913,6 @@ impl Engine {
         })
     }
 
-
     pub fn benchmark_installed_fp8(
         &mut self,
         requested_contexts: &[usize],
@@ -1058,7 +1055,6 @@ impl Engine {
             prompt = format!("{}{suffix}", unit.repeat(repetitions));
         }
     }
-
 }
 
 fn summarize_generation_metrics(samples: &[GenerationMetrics]) -> Result<Fp8BenchmarkSummary> {
@@ -1105,4 +1101,3 @@ fn summarize_generation_metrics(samples: &[GenerationMetrics]) -> Result<Fp8Benc
             .sum(),
     })
 }
-

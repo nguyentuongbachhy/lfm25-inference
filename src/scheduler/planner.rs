@@ -2,9 +2,7 @@ use anyhow::{Result, ensure};
 
 use crate::precision::PrefillPrecisionMode;
 
-use super::{
-    HardwareCostModel, PrefillStepFeatures, RequestPhase, RequestSlotId, RequestSlots,
-};
+use super::{HardwareCostModel, PrefillStepFeatures, RequestPhase, RequestSlotId, RequestSlots};
 
 const DECODE_TAIL_CONTEXT_THRESHOLD: usize = 1536;
 const DECODE_TAIL_QUEUE_THRESHOLD: usize = 24;
@@ -391,6 +389,9 @@ impl Scheduler {
         } else {
             self.config.step_budget_ms
         };
+        if decode_count > 0 && step_cap_ms <= decode_ms {
+            return &self.plan;
+        }
         let single_pure_prefill_cap_ms = if decode_count == 0 {
             self.config.step_budget_ms.max(55.0)
         } else {
@@ -416,11 +417,10 @@ impl Scheduler {
                             cur_max_seg: usize,
                             cur_emits: bool|
          -> f64 {
-            let new_pairs =
-                cur_pairs.saturating_add(PrefillStepFeatures::segment_attention_pairs(
-                    cand_prefix,
-                    cand_q,
-                ));
+            let new_pairs = cur_pairs.saturating_add(PrefillStepFeatures::segment_attention_pairs(
+                cand_prefix,
+                cand_q,
+            ));
             let features = PrefillStepFeatures {
                 total_new_tokens: decode_count
                     .saturating_add(cur_prefill)
@@ -433,7 +433,7 @@ impl Scheduler {
                 emits_logits: cur_emits || cand_emits,
                 precision: self.config.prefill_precision,
             };
-            self.cost.predict_prefill_step_ms(&features) * prefill_scale
+            (self.cost.predict_prefill_step_ms(&features) * prefill_scale).max(decode_ms)
         };
 
         for &(_, slot) in &self.prefill_order {
@@ -870,24 +870,22 @@ mod tests {
         rtx_cost.gpu_name = "NVIDIA GeForce RTX 5060 Laptop GPU".into();
         rtx_cost.decode_bf16 = rtx_decode.clone();
         rtx_cost.decode_fp8 = rtx_decode;
-        rtx_cost.prefill_model = Some(crate::scheduler::PrefillCostTable::rtx5060_laptop_m34_default());
+        rtx_cost.prefill_model =
+            Some(crate::scheduler::PrefillCostTable::rtx5060_laptop_m34_default());
 
         // 1. Non-pow2 final chunk: 289 remaining tokens runs in ONE step (not 256+32+1!).
         let mut slots = RequestSlots::new(16, 4096)?;
         let slot = slots.acquire().expect("slot");
         slots.get_mut(slot)?.initialize(RequestInit::new(
-            1,
-            &[7; 1825],
-            2048,
-            0,
-            400_000,
-            50_000,
-            128,
+            1, &[7; 1825], 2048, 0, 400_000, 50_000, 128,
         ))?;
         slots.get_mut(slot)?.prefilled = 1536;
         let mut scheduler = Scheduler::new(16, SchedulerConfig::default(), rtx_cost.clone())?;
         let plan = scheduler.schedule(&slots, 10_000);
-        assert_eq!(plan.prefill_tokens, 289, "expected exact 289-token final chunk");
+        assert_eq!(
+            plan.prefill_tokens, 289,
+            "expected exact 289-token final chunk"
+        );
         assert_eq!(plan.prefill_regime, Some(PrefillRegime::PurePrefill));
 
         // 2. Mixed wave-alignment: 8 active decodes + 1024-token queued prefill.
@@ -909,13 +907,7 @@ mod tests {
         }
         let p = mixed_slots.acquire().expect("prefill slot");
         mixed_slots.get_mut(p)?.initialize(RequestInit::new(
-            99,
-            &[5; 1024],
-            1152,
-            0,
-            400_000,
-            50_000,
-            72,
+            99, &[5; 1024], 1152, 0, 400_000, 50_000, 72,
         ))?;
         let mut mixed_sched = Scheduler::new(
             16,
@@ -927,7 +919,10 @@ mod tests {
         )?;
         let mixed_plan = mixed_sched.schedule(&mixed_slots, 10_000);
         assert_eq!(mixed_plan.decode_count, 8);
-        assert_eq!(mixed_plan.prefill_regime, Some(PrefillRegime::MixedPrefillDecode));
+        assert_eq!(
+            mixed_plan.prefill_regime,
+            Some(PrefillRegime::MixedPrefillDecode)
+        );
         // Must pick wave-aligned 496 (total 504 <= 512, page-aligned) instead of 512 (total 520 spill)!
         assert_eq!(
             mixed_plan.prefill_tokens, 496,
@@ -939,10 +934,11 @@ mod tests {
         // 3. Separate online EWMA calibration: prefill & mixed converge independently and
         // never perturb pure decode scales.
         for _ in 0..45 {
-            let p_pure = 40.0 * mixed_sched.online_prefill_latency_scale(PrefillRegime::PurePrefill);
+            let p_pure =
+                40.0 * mixed_sched.online_prefill_latency_scale(PrefillRegime::PurePrefill);
             mixed_sched.observe_prefill_step_latency(PrefillRegime::PurePrefill, p_pure, 48.0);
-            let p_mix = 25.0
-                * mixed_sched.online_prefill_latency_scale(PrefillRegime::MixedPrefillDecode);
+            let p_mix =
+                25.0 * mixed_sched.online_prefill_latency_scale(PrefillRegime::MixedPrefillDecode);
             mixed_sched.observe_prefill_step_latency(
                 PrefillRegime::MixedPrefillDecode,
                 p_mix,

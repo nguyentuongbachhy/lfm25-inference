@@ -122,6 +122,7 @@ pub struct Engine {
     pub(super) tokenizer: Lfm2Tokenizer,
     pub(super) config: EngineConfig,
     pub(super) model_dir: PathBuf,
+    pub(super) prefill_precision: crate::precision::PrefillPrecisionMode,
 }
 
 impl Engine {
@@ -142,6 +143,7 @@ impl Engine {
             tokenizer,
             config,
             model_dir: model_dir.to_path_buf(),
+            prefill_precision: crate::precision::PrefillPrecisionMode::Bf16,
         })
     }
 
@@ -167,39 +169,30 @@ impl Engine {
         mode: crate::precision::PrefillPrecisionMode,
     ) -> Result<usize> {
         use crate::precision::PrefillPrecisionMode;
-        match mode {
+        let enabled = match mode {
             PrefillPrecisionMode::Bf16 => {
                 self.model.clear_prefill_precision();
-                Ok(0)
+                0
             }
-            PrefillPrecisionMode::Fp8Frontier => {
-                self.model.enable_prefill_fp8_frontier_from_decode(32, true)
+            PrefillPrecisionMode::Fp8Frontier => self
+                .model
+                .enable_prefill_fp8_frontier_from_decode(32, true)?,
+            PrefillPrecisionMode::Mxfp8Mlp => {
+                self.model
+                    .install_prefill_mxfp8(&self.runtime, 32, true, |site| site.contains(".mlp."))?
             }
-            PrefillPrecisionMode::Mxfp8Mlp => self
-                .model
-                .install_prefill_mxfp8(&self.runtime, 32, true, |site| site.contains(".mlp.")),
-            PrefillPrecisionMode::Mxfp8All => self
-                .model
-                .install_prefill_mxfp8(&self.runtime, 32, true, |_| true),
-        }
+            PrefillPrecisionMode::Mxfp8All => {
+                self.model
+                    .install_prefill_mxfp8(&self.runtime, 32, true, |_| true)?
+            }
+        };
+        self.prefill_precision = mode;
+        Ok(enabled)
     }
 
     pub fn prefill_precision_mode(&self) -> crate::precision::PrefillPrecisionMode {
-        use crate::precision::{PrefillPrecisionMode, WeightPrecision};
-        let policy = self.model.execution_precision_policy();
-        match policy.prefill.weight_precision {
-            WeightPrecision::Bf16 => PrefillPrecisionMode::Bf16,
-            WeightPrecision::SelectiveFp8E4M3 => PrefillPrecisionMode::Fp8Frontier,
-            WeightPrecision::SelectiveMxfp8Block32 => {
-                if self.model.resident_weight_bytes() > 3_150_000_000 {
-                    PrefillPrecisionMode::Mxfp8All
-                } else {
-                    PrefillPrecisionMode::Mxfp8Mlp
-                }
-            }
-        }
+        self.prefill_precision
     }
-
 
     pub fn generate(&self, prompt: &str, options: GenerationOptions) -> Result<GenerationResult> {
         self.generate_impl(prompt, options, false)
@@ -549,7 +542,6 @@ impl Engine {
     }
 }
 
-
 pub(super) fn load_fp8_policy(path: &Path) -> Result<Fp8PrecisionPolicy> {
     let file = File::open(path)
         .with_context(|| format!("failed to open FP8 policy {}", path.display()))?;
@@ -586,11 +578,10 @@ pub(super) fn percentile(samples: &[f64], percentile: f64) -> Option<f64> {
     Some(sorted[index])
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::calibration_runner::calibration_text_from_line;
+    use super::*;
 
     #[test]
     fn distribution_metrics_handle_empty_and_ordered_samples() {

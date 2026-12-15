@@ -300,6 +300,46 @@ impl AttentionKernels {
         } = launch;
         ensure!(total_tokens > 0 && num_segments > 0 && max_segment_tokens > 0);
         ensure!(num_pages > 0 && block_table_stride > 0);
+        let q_expected = total_tokens
+            .checked_mul(32 * 64)
+            .context("paged hybrid flash query size overflow")?;
+        let kv_expected = num_pages
+            .checked_mul(8)
+            .and_then(|v| v.checked_mul(page_size))
+            .and_then(|v| v.checked_mul(64))
+            .context("paged hybrid flash KV arena size overflow")?;
+        ensure!(
+            query.len() >= q_expected,
+            "paged hybrid flash query buffer too small"
+        );
+        ensure!(
+            output.len() >= q_expected,
+            "paged hybrid flash output buffer too small"
+        );
+        ensure!(
+            key_cache.len() >= kv_expected,
+            "paged hybrid flash key cache buffer too small"
+        );
+        ensure!(
+            value_cache.len() >= kv_expected,
+            "paged hybrid flash value cache buffer too small"
+        );
+        ensure!(
+            block_tables.len() >= block_table_stride,
+            "paged hybrid flash block tables too small"
+        );
+        ensure!(
+            request_slots.len() >= total_tokens,
+            "paged hybrid flash request slots too small"
+        );
+        ensure!(
+            position_ids.len() >= total_tokens,
+            "paged hybrid flash position_ids too small"
+        );
+        ensure!(
+            segment_offsets.len() > num_segments,
+            "paged hybrid flash segment_offsets too small"
+        );
         let kernel = match page_size {
             16 => &self.paged_hybrid_flash_ps16,
             32 => &self.paged_hybrid_flash_ps32,
@@ -357,6 +397,56 @@ impl AttentionKernels {
         } = launch;
         ensure!(total_tokens > 0 && num_segments > 0 && max_segment_tokens > 0);
         ensure!(num_pages > 0 && block_table_stride > 0);
+        let q_expected = total_tokens
+            .checked_mul(32 * 64)
+            .context("paged hybrid flash FP8 query size overflow")?;
+        let scale_expected = num_pages
+            .checked_mul(8)
+            .and_then(|v| v.checked_mul(page_size))
+            .context("paged hybrid flash FP8 scale size overflow")?;
+        let kv_expected = scale_expected
+            .checked_mul(64)
+            .context("paged hybrid flash FP8 KV arena size overflow")?;
+        ensure!(
+            query.len() >= q_expected,
+            "paged hybrid flash FP8 query buffer too small"
+        );
+        ensure!(
+            output.len() >= q_expected,
+            "paged hybrid flash FP8 output buffer too small"
+        );
+        ensure!(
+            key_cache.len() >= kv_expected,
+            "paged hybrid flash FP8 key cache buffer too small"
+        );
+        ensure!(
+            value_cache.len() >= kv_expected,
+            "paged hybrid flash FP8 value cache buffer too small"
+        );
+        ensure!(
+            key_scales.len() >= scale_expected,
+            "paged hybrid flash FP8 key scales too small"
+        );
+        ensure!(
+            value_scales.len() >= scale_expected,
+            "paged hybrid flash FP8 value scales too small"
+        );
+        ensure!(
+            block_tables.len() >= block_table_stride,
+            "paged hybrid flash FP8 block tables too small"
+        );
+        ensure!(
+            request_slots.len() >= total_tokens,
+            "paged hybrid flash FP8 request slots too small"
+        );
+        ensure!(
+            position_ids.len() >= total_tokens,
+            "paged hybrid flash FP8 position_ids too small"
+        );
+        ensure!(
+            segment_offsets.len() > num_segments,
+            "paged hybrid flash FP8 segment_offsets too small"
+        );
         let kernel = match page_size {
             16 => &self.paged_hybrid_fp8_flash_ps16,
             32 => &self.paged_hybrid_fp8_flash_ps32,

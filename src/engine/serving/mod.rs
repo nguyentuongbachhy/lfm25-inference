@@ -189,8 +189,7 @@ impl AdmissionDiagnostics {
             let i = regime as usize;
             let samples = self.prefill_regime_samples[i].load(Ordering::Relaxed);
             let scale = f64::from_bits(self.prefill_regime_scale_bits[i].load(Ordering::Relaxed));
-            let err =
-                f64::from_bits(self.prefill_regime_mean_err_bits[i].load(Ordering::Relaxed));
+            let err = f64::from_bits(self.prefill_regime_mean_err_bits[i].load(Ordering::Relaxed));
             regime_calibration.push(RegimeCalibrationSnapshot {
                 regime: regime.name(),
                 scale,
@@ -839,7 +838,10 @@ mod tests {
     #[test]
     fn admission_diagnostics_default_initializes_unit_regime_scales() {
         let snap = AdmissionDiagnostics::default().snapshot();
-        assert_eq!(snap.regime_calibration.len(), 4);
+        assert_eq!(
+            snap.regime_calibration.len(),
+            crate::scheduler::DecodeRegime::COUNT + crate::scheduler::PrefillRegime::COUNT
+        );
         for entry in &snap.regime_calibration {
             assert_eq!(entry.scale, 1.0);
             assert_eq!(entry.samples, 0);

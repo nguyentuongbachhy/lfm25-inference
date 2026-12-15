@@ -1296,7 +1296,9 @@ __device__ __forceinline__ void paged_hybrid_ragged_gqa_lfm2_bf16_flash_body(
             if (sub_start < kv_len) {
                 const size_t logical_page = sub_start / PAGE_SIZE;
                 const size_t page_sub_offset = sub_start % PAGE_SIZE;
-                const size_t phys_page = static_cast<size_t>(token_block_table[logical_page]);
+                const size_t phys_page = (logical_page < block_table_stride)
+                    ? static_cast<size_t>(token_block_table[logical_page])
+                    : num_pages;
                 const size_t k_pos = sub_start + t_local;
                 if (phys_page < num_pages && k_pos < kv_len) {
                     const size_t base_elem = cache_index<PAGE_SIZE>(
@@ -1415,7 +1417,9 @@ __device__ __forceinline__ void paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_body
             if (sub_start < kv_len) {
                 const size_t logical_page = sub_start / PAGE_SIZE;
                 const size_t page_sub_offset = sub_start % PAGE_SIZE;
-                const size_t phys_page = static_cast<size_t>(token_block_table[logical_page]);
+                const size_t phys_page = (logical_page < block_table_stride)
+                    ? static_cast<size_t>(token_block_table[logical_page])
+                    : num_pages;
                 const size_t k_pos = sub_start + t_local;
                 if (phys_page < num_pages && k_pos < kv_len) {
                     const size_t vec_idx =

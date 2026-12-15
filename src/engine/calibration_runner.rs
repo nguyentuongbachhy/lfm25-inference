@@ -134,7 +134,6 @@ pub struct Fp8PolicySearchReport {
     pub selected_policy: Fp8PrecisionPolicy,
 }
 
-
 impl Engine {
     pub fn validate_fp8_policy(
         &mut self,
@@ -178,7 +177,6 @@ impl Engine {
             greedy,
         })
     }
-
 
     pub fn calibrate_fp8(
         &mut self,
@@ -818,7 +816,6 @@ impl Engine {
             diagnostics,
         })
     }
-
 }
 
 pub(super) fn calibration_sequences(
@@ -924,4 +921,3 @@ pub(super) fn calibration_text_from_line(line: &str) -> Result<Option<String>> {
 
     Ok(Some(trimmed.to_string()))
 }
-

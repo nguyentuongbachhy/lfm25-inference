@@ -249,7 +249,8 @@ impl Lfm2Weights {
 }
 
 fn scales_match(a: ScalarScale, b: ScalarScale) -> bool {
-    (a.quantize_multiplier - b.quantize_multiplier).abs() <= 1e-6 * a.quantize_multiplier.abs().max(1.0)
+    (a.quantize_multiplier - b.quantize_multiplier).abs()
+        <= 1e-6 * a.quantize_multiplier.abs().max(1.0)
         && (a.dequantize_multiplier - b.dequantize_multiplier).abs()
             <= 1e-6 * a.dequantize_multiplier.abs().max(1.0)
 }

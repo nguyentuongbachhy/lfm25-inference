@@ -365,11 +365,9 @@ pub(super) fn run_owner_radix(
 
         let mut fallback_sampled;
         let (submit_cpu_ms, gpu_ms, d2h_ms) = if !any_row_emits {
-            engine.model.forward_ragged_batch_no_logits(
-                &engine.runtime,
-                &mut cache,
-                input,
-            )?;
+            engine
+                .model
+                .forward_ragged_batch_no_logits(&engine.runtime, &mut cache, input)?;
             engine.runtime.record_into_timing_event(&gpu_finished_ev)?;
             let submit_cpu_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
             let gpu_ms = engine
@@ -397,25 +395,26 @@ pub(super) fn run_owner_radix(
                 }
             } else {
                 let mut fallback_logits;
-                let (logits_mut, sampled_mut) = match engine.model.try_forward_ragged_decode_logits(
-                    &engine.runtime,
-                    &mut cache,
-                    &mut decode_executor,
-                    &input,
-                )? {
-                    Some((logits, sampled)) => (logits, sampled),
-                    None => {
-                        fallback_logits = engine.model.forward_ragged_batch(
-                            &engine.runtime,
-                            &mut cache,
-                            input,
-                        )?;
-                        fallback_sampled = engine
-                            .runtime
-                            .alloc_u32(crate::tensor::Shape::new([work.len()]))?;
-                        (&mut fallback_logits, &mut fallback_sampled)
-                    }
-                };
+                let (logits_mut, sampled_mut) =
+                    match engine.model.try_forward_ragged_decode_logits(
+                        &engine.runtime,
+                        &mut cache,
+                        &mut decode_executor,
+                        &input,
+                    )? {
+                        Some((logits, sampled)) => (logits, sampled),
+                        None => {
+                            fallback_logits = engine.model.forward_ragged_batch(
+                                &engine.runtime,
+                                &mut cache,
+                                input,
+                            )?;
+                            fallback_sampled = engine
+                                .runtime
+                                .alloc_u32(crate::tensor::Shape::new([work.len()]))?;
+                            (&mut fallback_logits, &mut fallback_sampled)
+                        }
+                    };
 
                 if has_grammar_row {
                     let vocab = grammar_vocab
@@ -500,8 +499,9 @@ pub(super) fn run_owner_radix(
                             sampling_top_ps.push(1.0);
                             sampling_reps.push(1.0);
                             sampling_rngs.push(0);
-                            sampling_hist_offsets
-                                .push(u32::try_from(sampling_hist_tokens.len()).unwrap_or(u32::MAX));
+                            sampling_hist_offsets.push(
+                                u32::try_from(sampling_hist_tokens.len()).unwrap_or(u32::MAX),
+                            );
                             continue;
                         }
                         let state = &responses[slot.0 as usize];
@@ -567,9 +567,7 @@ pub(super) fn run_owner_radix(
         };
         if is_pure_decode_step {
             scheduler.observe_step_latency(decode_regime, predicted_step_ms, gpu_ms);
-        } else if !split_truncated
-            && let Some(p_regime) = prefill_regime
-        {
+        } else if !split_truncated && let Some(p_regime) = prefill_regime {
             scheduler.observe_prefill_step_latency(p_regime, predicted_step_ms, gpu_ms);
         }
         let sampled = if any_row_emits {
@@ -762,9 +760,7 @@ pub(super) fn run_owner_radix(
         ] {
             let idx = p_regime as usize;
             diag.prefill_regime_scale_bits[idx].store(
-                scheduler
-                    .online_prefill_latency_scale(p_regime)
-                    .to_bits(),
+                scheduler.online_prefill_latency_scale(p_regime).to_bits(),
                 Ordering::Relaxed,
             );
             diag.prefill_regime_samples[idx].store(
@@ -1199,8 +1195,15 @@ fn admit_request_radix(
     } else {
         crate::scheduler::PrefillRegime::PurePrefill
     };
-    let prefill_online_scale =
-        scheduler.online_prefill_latency_scale(prefill_regime_for_admission);
+    let prefill_online_scale = scheduler.online_prefill_latency_scale(prefill_regime_for_admission);
+    // Account for per-request non-GEMM serving overhead (reusable-boundary checkpoint tail +
+    // host/HTTP scheduling jitter) so admitted bursts do not narrowly breach the TTFT SLO.
+    let per_request_tail_overhead_ms =
+        if config.prefix_cache_enabled && remaining_prompt > page_size {
+            10.0
+        } else {
+            2.0
+        };
     let mut predicted_prefill_queue_ms = config.cost_model.predict_request_prefill_ms(
         prefix_tokens,
         remaining_prompt,
@@ -1208,10 +1211,16 @@ fn admit_request_radix(
         active_decodes_now,
         avg_active_decode_ctx,
         config.scheduler.prefill_precision,
-    ) * prefill_online_scale;
+    ) * prefill_online_scale
+        + per_request_tail_overhead_ms;
     for state in slots.entries() {
         if state.phase == RequestPhase::QueuedPrefill {
             let remaining = state.prompt_len.saturating_sub(state.prefilled);
+            let queued_tail = if config.prefix_cache_enabled && remaining > page_size {
+                10.0
+            } else {
+                2.0
+            };
             predicted_prefill_queue_ms += config.cost_model.predict_request_prefill_ms(
                 state.prefilled,
                 remaining,
@@ -1219,7 +1228,8 @@ fn admit_request_radix(
                 active_decodes_now,
                 avg_active_decode_ctx,
                 config.scheduler.prefill_precision,
-            ) * prefill_online_scale;
+            ) * prefill_online_scale
+                + queued_tail;
         }
     }
     let effective_context =

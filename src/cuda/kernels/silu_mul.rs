@@ -160,8 +160,11 @@ impl SiluMulKernels {
         let logical_warps = rows
             .checked_mul(intermediate_size / 32)
             .ok_or_else(|| anyhow::anyhow!("packed silu_mul MXFP8 warp overflow"))?;
-        let warps_per_block =
-            (self.silu_mul_packed_bf16_to_mxfp8_vec32.policy().block_size() as usize) / 32;
+        let warps_per_block = (self
+            .silu_mul_packed_bf16_to_mxfp8_vec32
+            .policy()
+            .block_size() as usize)
+            / 32;
         let blocks = logical_warps.div_ceil(warps_per_block);
         let config = self
             .silu_mul_packed_bf16_to_mxfp8_vec32

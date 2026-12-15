@@ -29,8 +29,8 @@ mod prefill_executor;
 mod prefix_cache;
 mod weights;
 
-pub use cache::{BatchModelCache, ModelCache, SpeculativeCheckpoint};
 pub(crate) use cache::RaggedBatchInput;
+pub use cache::{BatchModelCache, ModelCache, SpeculativeCheckpoint};
 pub(crate) use decode_executor::DecodeExecutor;
 pub(crate) use prefill_executor::PrefillWorkspace;
 
@@ -215,7 +215,7 @@ impl Lfm2Model {
                 weight_precision: WeightPrecision::SelectiveFp8E4M3,
                 activation_quantization: policy.effective_activation_quantization(),
                 min_batch_tokens: 1,
-                max_batch_tokens: Some(1),
+                max_batch_tokens: None,
                 gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
             }
         } else {
@@ -333,7 +333,8 @@ impl Lfm2Model {
         let cfg = if enabled > 0 {
             DomainPrecisionConfig {
                 weight_precision: WeightPrecision::SelectiveMxfp8Block32,
-                activation_quantization: crate::precision::ActivationQuantization::DynamicMxfp8Block32,
+                activation_quantization:
+                    crate::precision::ActivationQuantization::DynamicMxfp8Block32,
                 min_batch_tokens: min_prefill_tokens.max(1),
                 max_batch_tokens: None,
                 gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
@@ -394,7 +395,8 @@ impl Lfm2Model {
         self.weights.lm_head_prefill_fp8 = None;
         let cfg = DomainPrecisionConfig {
             weight_precision: WeightPrecision::SelectiveFp8E4M3,
-            activation_quantization: crate::precision::ActivationQuantization::DynamicTensorwideE4M3,
+            activation_quantization:
+                crate::precision::ActivationQuantization::DynamicTensorwideE4M3,
             min_batch_tokens: min_prefill_tokens.max(1),
             max_batch_tokens: None,
             gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
@@ -425,7 +427,12 @@ impl Lfm2Model {
                     conv.output.prefill_mxfp8 = None;
                 }
                 OperatorWeights::Attention(attn) => {
-                    for w in [&mut attn.query, &mut attn.key, &mut attn.value, &mut attn.output] {
+                    for w in [
+                        &mut attn.query,
+                        &mut attn.key,
+                        &mut attn.value,
+                        &mut attn.output,
+                    ] {
                         w.prefill_fp8 = None;
                         w.prefill_mxfp8 = None;
                     }
@@ -441,7 +448,10 @@ impl Lfm2Model {
     #[allow(dead_code)]
     pub(crate) fn set_prefill_fp8_enabled(&mut self, enabled: bool) -> Result<()> {
         ensure!(
-            !enabled || self.weights.has_fp8_weights_for_bank(ActiveFp8Bank::Prefill),
+            !enabled
+                || self
+                    .weights
+                    .has_fp8_weights_for_bank(ActiveFp8Bank::Prefill),
             "cannot enable FP8 prefill before installing a prefill FP8 policy"
         );
         self.precision_policy.prefill.weight_precision = if enabled {
@@ -455,7 +465,10 @@ impl Lfm2Model {
     #[allow(dead_code)]
     pub(crate) fn set_mixed_fp8_enabled(&mut self, enabled: bool) -> Result<()> {
         ensure!(
-            !enabled || self.weights.has_fp8_weights_for_bank(ActiveFp8Bank::Prefill),
+            !enabled
+                || self
+                    .weights
+                    .has_fp8_weights_for_bank(ActiveFp8Bank::Prefill),
             "cannot enable mixed FP8 before installing a prefill/mixed FP8 policy"
         );
         self.precision_policy.mixed.weight_precision = if enabled {
@@ -939,37 +952,41 @@ impl Lfm2Model {
             };
 
             let gate_up_fp8_opt = if self.fused_rms_fp8_enabled {
-                weights.feed_forward.gate_up.fp8_for_bank(precision.fp8_bank)
+                weights
+                    .feed_forward
+                    .gate_up
+                    .fp8_for_bank(precision.fp8_bank)
             } else {
                 None
             };
 
-            let (post_operator, ffn_input_bf16, ffn_input_fp8) = if let Some(gate_up_fp8) = gate_up_fp8_opt {
-                let mut post_operator = runtime.alloc_bf16(hidden.shape().clone())?;
-                let mut ffn_input_fp8 = runtime.alloc_fp8(hidden.shape().clone())?;
-                ops::residual_rms_norm_bf16_to_e4m3_into(
-                    runtime,
-                    ops::FusedResidualRmsNormFp8Args {
-                        residual: &hidden,
-                        update: &operator_output,
-                        weight: &weights.ffn_norm,
-                        eps: self.config.norm_eps,
-                        quant_scale: gate_up_fp8.activation_scale.quantize_multiplier,
-                        residual_out: &mut post_operator,
-                        normalized_fp8_out: &mut ffn_input_fp8,
-                    },
-                )?;
-                (post_operator, None, Some(ffn_input_fp8))
-            } else {
-                let (post_operator, ffn_input) = ops::residual_rms_norm_bf16(
-                    runtime,
-                    &hidden,
-                    &operator_output,
-                    &weights.ffn_norm,
-                    self.config.norm_eps,
-                )?;
-                (post_operator, Some(ffn_input), None)
-            };
+            let (post_operator, ffn_input_bf16, ffn_input_fp8) =
+                if let Some(gate_up_fp8) = gate_up_fp8_opt {
+                    let mut post_operator = runtime.alloc_bf16(hidden.shape().clone())?;
+                    let mut ffn_input_fp8 = runtime.alloc_fp8(hidden.shape().clone())?;
+                    ops::residual_rms_norm_bf16_to_e4m3_into(
+                        runtime,
+                        ops::FusedResidualRmsNormFp8Args {
+                            residual: &hidden,
+                            update: &operator_output,
+                            weight: &weights.ffn_norm,
+                            eps: self.config.norm_eps,
+                            quant_scale: gate_up_fp8.activation_scale.quantize_multiplier,
+                            residual_out: &mut post_operator,
+                            normalized_fp8_out: &mut ffn_input_fp8,
+                        },
+                    )?;
+                    (post_operator, None, Some(ffn_input_fp8))
+                } else {
+                    let (post_operator, ffn_input) = ops::residual_rms_norm_bf16(
+                        runtime,
+                        &hidden,
+                        &operator_output,
+                        &weights.ffn_norm,
+                        self.config.norm_eps,
+                    )?;
+                    (post_operator, Some(ffn_input), None)
+                };
 
             let ffn_output = self.feed_forward(
                 runtime,
@@ -1459,55 +1476,57 @@ impl Lfm2Model {
                 _ => anyhow::bail!("model/cache layer type mismatch at layer {layer}"),
             };
 
-            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled
-                && calibration.is_none()
-                && capture.is_none()
-            {
-                weights.feed_forward.gate_up.fp8_for_bank(precision.fp8_bank)
-            } else {
-                None
-            };
+            let gate_up_fp8_opt =
+                if self.fused_rms_fp8_enabled && calibration.is_none() && capture.is_none() {
+                    weights
+                        .feed_forward
+                        .gate_up
+                        .fp8_for_bank(precision.fp8_bank)
+                } else {
+                    None
+                };
 
-            let (post_operator, ffn_input_bf16, ffn_input_fp8) = if let Some(gate_up_fp8) = gate_up_fp8_opt {
-                let mut post_operator = runtime.alloc_bf16(hidden.shape().clone())?;
-                let mut ffn_input_fp8 = runtime.alloc_fp8(hidden.shape().clone())?;
-                profiled(
-                    runtime,
-                    profile.as_deref_mut(),
-                    ProfileRegion::ResidualNorm,
-                    || {
-                        ops::residual_rms_norm_bf16_to_e4m3_into(
-                            runtime,
-                            ops::FusedResidualRmsNormFp8Args {
-                                residual: &hidden,
-                                update: &operator_output,
-                                weight: &weights.ffn_norm,
-                                eps: self.config.norm_eps,
-                                quant_scale: gate_up_fp8.activation_scale.quantize_multiplier,
-                                residual_out: &mut post_operator,
-                                normalized_fp8_out: &mut ffn_input_fp8,
-                            },
-                        )
-                    },
-                )?;
-                (post_operator, None, Some(ffn_input_fp8))
-            } else {
-                let (post_operator, ffn_input) = profiled(
-                    runtime,
-                    profile.as_deref_mut(),
-                    ProfileRegion::ResidualNorm,
-                    || {
-                        ops::residual_rms_norm_bf16(
-                            runtime,
-                            &hidden,
-                            &operator_output,
-                            &weights.ffn_norm,
-                            self.config.norm_eps,
-                        )
-                    },
-                )?;
-                (post_operator, Some(ffn_input), None)
-            };
+            let (post_operator, ffn_input_bf16, ffn_input_fp8) =
+                if let Some(gate_up_fp8) = gate_up_fp8_opt {
+                    let mut post_operator = runtime.alloc_bf16(hidden.shape().clone())?;
+                    let mut ffn_input_fp8 = runtime.alloc_fp8(hidden.shape().clone())?;
+                    profiled(
+                        runtime,
+                        profile.as_deref_mut(),
+                        ProfileRegion::ResidualNorm,
+                        || {
+                            ops::residual_rms_norm_bf16_to_e4m3_into(
+                                runtime,
+                                ops::FusedResidualRmsNormFp8Args {
+                                    residual: &hidden,
+                                    update: &operator_output,
+                                    weight: &weights.ffn_norm,
+                                    eps: self.config.norm_eps,
+                                    quant_scale: gate_up_fp8.activation_scale.quantize_multiplier,
+                                    residual_out: &mut post_operator,
+                                    normalized_fp8_out: &mut ffn_input_fp8,
+                                },
+                            )
+                        },
+                    )?;
+                    (post_operator, None, Some(ffn_input_fp8))
+                } else {
+                    let (post_operator, ffn_input) = profiled(
+                        runtime,
+                        profile.as_deref_mut(),
+                        ProfileRegion::ResidualNorm,
+                        || {
+                            ops::residual_rms_norm_bf16(
+                                runtime,
+                                &hidden,
+                                &operator_output,
+                                &weights.ffn_norm,
+                                self.config.norm_eps,
+                            )
+                        },
+                    )?;
+                    (post_operator, Some(ffn_input), None)
+                };
 
             if let Some(capture) = capture.as_deref_mut() {
                 capture.observe_last_row(
@@ -1912,7 +1931,6 @@ impl Lfm2Model {
             linear_dispatch(runtime, &attended, &weights.output, precision)
         })
     }
-
 }
 
 #[cfg(test)]
@@ -1920,14 +1938,14 @@ mod cuda_graph_dispatch_tests;
 #[cfg(test)]
 mod cuda_graph_production_tests;
 #[cfg(test)]
-mod prefill_flash_production_tests;
-#[cfg(test)]
-mod ragged_flash_production_tests;
-#[cfg(test)]
-mod numerical_audit_tests;
-#[cfg(test)]
 mod m31_prefill_baseline_tests;
 #[cfg(test)]
 mod m33_prefill_precision_tests;
 #[cfg(test)]
 mod m34_persistent_prefill_tests;
+#[cfg(test)]
+mod numerical_audit_tests;
+#[cfg(test)]
+mod prefill_flash_production_tests;
+#[cfg(test)]
+mod ragged_flash_production_tests;

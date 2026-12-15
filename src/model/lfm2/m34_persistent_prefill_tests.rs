@@ -82,7 +82,8 @@ fn verify_paged_hybrid_flash_case(
         .max(1)
         + 4;
 
-    let mut arena = PagedKvArena::new_with_precision(runtime, total_pages, page_size, kv_precision)?;
+    let mut arena =
+        PagedKvArena::new_with_precision(runtime, total_pages, page_size, kv_precision)?;
     let mut block_tables_host = vec![0u32; num_slots * block_table_stride];
     let mut next_page = 0u32;
 
@@ -156,7 +157,10 @@ fn verify_paged_hybrid_flash_case(
     )?;
     let rslots_dev = runtime.upload(&request_slots_host, Shape::new([total_q]))?;
     let pos_dev = runtime.upload(&positions_host, Shape::new([total_q]))?;
-    let seg_dev = runtime.upload(&segment_offsets_host, Shape::new([segment_offsets_host.len()]))?;
+    let seg_dev = runtime.upload(
+        &segment_offsets_host,
+        Shape::new([segment_offsets_host.len()]),
+    )?;
 
     let ref_out = ops::hybrid_ragged_attention_lfm2_bf16(
         runtime,
@@ -305,7 +309,9 @@ fn m34_full_model_chunked_prefill_no_logits_and_zero_pool_misses() -> Result<()>
             "The paged attention kernel maps logical token positions to physical KV pages so prefix blocks can be shared across requests without copying memory. ",
         );
     }
-    prompt_text.push_str("\nQuestion: What is the capital of France? Answer in one word: The capital of France is");
+    prompt_text.push_str(
+        "\nQuestion: What is the capital of France? Answer in one word: The capital of France is",
+    );
     let mut prompt_tokens = tokenizer.encode_text(&prompt_text)?;
     prompt_tokens.truncate(1024);
     let prompt_len = prompt_tokens.len();
@@ -554,8 +560,10 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
         let _ = model.install_fp8_policy_with_provenance_gate(&runtime, &policy, true)?;
     }
 
-    let ws_576 = super::PrefillWorkspace::required_bytes(model.config(), 576)? as f64 / (1024.0 * 1024.0);
-    let ws_2048 = super::PrefillWorkspace::required_bytes(model.config(), 2048)? as f64 / (1024.0 * 1024.0);
+    let ws_576 =
+        super::PrefillWorkspace::required_bytes(model.config(), 576)? as f64 / (1024.0 * 1024.0);
+    let ws_2048 =
+        super::PrefillWorkspace::required_bytes(model.config(), 2048)? as f64 / (1024.0 * 1024.0);
 
     // 1. Attention kernel microbench: old scalar hybrid_ragged vs new paged_hybrid_ragged_flash
     let mut attention_microbench = Vec::new();
@@ -588,8 +596,13 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
         let num_slots = segs.len();
         let max_len = segs.iter().map(|(c, q)| c + q).max().unwrap_or(1);
         let stride = max_len.div_ceil(ps);
-        let pages: usize = segs.iter().map(|(c, q)| (c + q).div_ceil(ps)).sum::<usize>() + 2;
-        let mut arena = PagedKvArena::new_with_precision(&runtime, pages, KvPageSize::P16, KvPrecision::Bf16)?;
+        let pages: usize = segs
+            .iter()
+            .map(|(c, q)| (c + q).div_ceil(ps))
+            .sum::<usize>()
+            + 2;
+        let mut arena =
+            PagedKvArena::new_with_precision(&runtime, pages, KvPageSize::P16, KvPrecision::Bf16)?;
         let mut bt_host = vec![0u32; num_slots * stride];
         let mut next_p = 0u32;
         let mut rslots = Vec::new();
@@ -704,7 +717,13 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
             runtime.record_into_timing_event(&ev_s)?;
             for _ in 0..10 {
                 ops::short_conv_segmented_lfm2_bf16_into(
-                    &runtime, &proj, &w, &mut states, &seg_off, &seg_slots, &mut out,
+                    &runtime,
+                    &proj,
+                    &w,
+                    &mut states,
+                    &seg_off,
+                    &seg_slots,
+                    &mut out,
                 )?;
             }
             runtime.record_into_timing_event(&ev_e)?;
@@ -841,7 +860,10 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
             }),
         )
     };
-    let make_mixed = |prefill_n: usize, prefill_segs: usize, decode_n: usize| -> (String, usize, WorkloadFn<'_>) {
+    let make_mixed = |prefill_n: usize,
+                      prefill_segs: usize,
+                      decode_n: usize|
+     -> (String, usize, WorkloadFn<'_>) {
         let rt = &runtime;
         let total = prefill_n * prefill_segs + decode_n;
         (
@@ -955,14 +977,21 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
         // Divide by 7 iterations (steady state misses are 0 or 1 for output logits)
         pool_misses[i] = (after.misses - before.misses) / 7;
         pool_dropped[i] = (after.dropped_elements - before.dropped_elements) / 7;
-        eprintln!("M34 BF16         {name:<20}: {:7.2} ms (misses/step={})", bf16_ms[i], pool_misses[i]);
+        eprintln!(
+            "M34 BF16         {name:<20}: {:7.2} ms (misses/step={})",
+            bf16_ms[i], pool_misses[i]
+        );
     }
 
     // Pass 2: FP8 Frontier (+0 MiB)
     let _ = model.enable_prefill_fp8_frontier_from_decode(32, true)?;
     for (i, (name, _, f)) in suite.iter().enumerate() {
         fp8_ms[i] = f(&model, &mut cache)?;
-        eprintln!("M34 FP8-FRONTIER {name:<20}: {:7.2} ms ({:.2}x vs BF16)", fp8_ms[i], bf16_ms[i] / fp8_ms[i]);
+        eprintln!(
+            "M34 FP8-FRONTIER {name:<20}: {:7.2} ms ({:.2}x vs BF16)",
+            fp8_ms[i],
+            bf16_ms[i] / fp8_ms[i]
+        );
     }
 
     // Pass 3: MXFP8 MLP
@@ -970,7 +999,11 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
     let mxfp8_mlp_resident_mib = model.resident_weight_bytes() as f64 / (1024.0 * 1024.0);
     for (i, (name, _, f)) in suite.iter().enumerate() {
         mx_mlp_ms[i] = f(&model, &mut cache)?;
-        eprintln!("M34 MXFP8-MLP    {name:<20}: {:7.2} ms ({:.2}x vs BF16)", mx_mlp_ms[i], bf16_ms[i] / mx_mlp_ms[i]);
+        eprintln!(
+            "M34 MXFP8-MLP    {name:<20}: {:7.2} ms ({:.2}x vs BF16)",
+            mx_mlp_ms[i],
+            bf16_ms[i] / mx_mlp_ms[i]
+        );
     }
 
     // Pass 4: MXFP8 All
@@ -978,7 +1011,11 @@ fn m34_run_persistent_prefill_benchmark() -> Result<()> {
     let mxfp8_all_resident_mib = model.resident_weight_bytes() as f64 / (1024.0 * 1024.0);
     for (i, (name, _, f)) in suite.iter().enumerate() {
         mx_all_ms[i] = f(&model, &mut cache)?;
-        eprintln!("M34 MXFP8-ALL    {name:<20}: {:7.2} ms ({:.2}x vs BF16)", mx_all_ms[i], bf16_ms[i] / mx_all_ms[i]);
+        eprintln!(
+            "M34 MXFP8-ALL    {name:<20}: {:7.2} ms ({:.2}x vs BF16)",
+            mx_all_ms[i],
+            bf16_ms[i] / mx_all_ms[i]
+        );
     }
 
     let mut workloads = Vec::new();

@@ -112,7 +112,11 @@ pub(crate) fn quantize_weight_mxfp8_block32(
     ensure!(weight.rank() == 2, "MXFP8 weight must have rank 2");
     let n = weight.dims()[0];
     let k = weight.dims()[1];
-    ensure!(n > 0 && k > 0 && k.is_multiple_of(32), "invalid MXFP8 weight shape {:?}", weight.dims());
+    ensure!(
+        n > 0 && k > 0 && k.is_multiple_of(32),
+        "invalid MXFP8 weight shape {:?}",
+        weight.dims()
+    );
     let scale_len = crate::cuda::mxfp8_scale_storage_len(n, k)?;
     let mut data = runtime.alloc_uninit::<u8>(weight.shape().clone())?;
     let mut scales = runtime.zeros::<u8>(Shape::new([scale_len]))?;
@@ -142,7 +146,10 @@ pub(crate) fn linear_mxfp8_prequantized_into(
         quantized_input.rank() >= 1,
         "MXFP8 linear input must have rank >= 1"
     );
-    ensure!(weight_data.rank() == 2, "MXFP8 linear weight must have rank 2");
+    ensure!(
+        weight_data.rank() == 2,
+        "MXFP8 linear weight must have rank 2"
+    );
     let k = quantized_input.dims()[quantized_input.rank() - 1];
     let n = weight_data.dims()[0];
     ensure!(weight_data.dims()[1] == k, "MXFP8 linear K mismatch");
@@ -179,7 +186,10 @@ pub(crate) fn linear_mxfp8_block32_into(
     output: &mut Tensor<bf16>,
 ) -> Result<()> {
     ensure!(x.rank() >= 1, "MXFP8 linear input must have rank >= 1");
-    ensure!(weight_data.rank() == 2, "MXFP8 linear weight must have rank 2");
+    ensure!(
+        weight_data.rank() == 2,
+        "MXFP8 linear weight must have rank 2"
+    );
     let k = x.dims()[x.rank() - 1];
     ensure!(weight_data.dims()[1] == k, "MXFP8 linear K mismatch");
     ensure!(k.is_multiple_of(32), "MXFP8 K must be divisible by 32");
@@ -221,7 +231,10 @@ pub(crate) fn linear_mxfp8_block32(
     weight_scales: &Tensor<u8>,
 ) -> Result<Tensor<bf16>> {
     ensure!(x.rank() >= 1, "MXFP8 linear input must have rank >= 1");
-    ensure!(weight_data.rank() == 2, "MXFP8 linear weight must have rank 2");
+    ensure!(
+        weight_data.rank() == 2,
+        "MXFP8 linear weight must have rank 2"
+    );
     let k = x.dims()[x.rank() - 1];
     let n = weight_data.dims()[0];
     let m = x.numel() / k;
@@ -255,8 +268,14 @@ pub(crate) fn linear_fp8_e4m3_dynamic_into(
     act_dequant_scale: &mut Tensor<f32>,
     output: &mut Tensor<bf16>,
 ) -> Result<()> {
-    ensure!(x.rank() >= 1, "dynamic FP8 linear input must have rank >= 1");
-    ensure!(weight.rank() == 2, "dynamic FP8 linear weight must have rank 2");
+    ensure!(
+        x.rank() >= 1,
+        "dynamic FP8 linear input must have rank >= 1"
+    );
+    ensure!(
+        weight.rank() == 2,
+        "dynamic FP8 linear weight must have rank 2"
+    );
     ensure!(
         x.numel() > 0 && weight.numel() > 0,
         "dynamic FP8 linear does not support empty tensors"
@@ -302,8 +321,14 @@ pub(crate) fn linear_fp8_e4m3_dynamic(
     weight: &Tensor<u8>,
     weight_scale: ScalarScale,
 ) -> Result<Tensor<bf16>> {
-    ensure!(x.rank() >= 1, "dynamic FP8 linear input must have rank >= 1");
-    ensure!(weight.rank() == 2, "dynamic FP8 linear weight must have rank 2");
+    ensure!(
+        x.rank() >= 1,
+        "dynamic FP8 linear input must have rank >= 1"
+    );
+    ensure!(
+        weight.rank() == 2,
+        "dynamic FP8 linear weight must have rank 2"
+    );
     let n = weight.dims()[0];
     let mut output_dims = x.dims().to_vec();
     let last = output_dims.len() - 1;

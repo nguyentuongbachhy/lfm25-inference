@@ -28,11 +28,11 @@ pub(crate) use kernels::{
     FusedDecodeLaunch, FusedRaggedDecodeLaunch, GatherLaunch, HybridAttentionFp8Launch,
     HybridAttentionLaunch, KvCacheWriteFp8Launch, KvCacheWriteLaunch, PagedAttentionFp8Launch,
     PagedAttentionLaunch, PagedHybridFlashFp8Launch, PagedHybridFlashLaunch,
-    QkPostprocessFp8Launch, QkPostprocessLaunch, ResidualRmsNormFp8Launch,
-    ResidualRmsNormLaunch, RmsNormLaunch, RopeLaunch, ScatterMetadataLaunch,
-    SegmentedFlashPrefillLaunch, SegmentedShortConvLaunch, ShortConvLaunch,
-    ShortConvWithHistoryLaunch, SplitKPagedAttentionFp8Launch, SplitKPagedAttentionLaunch,
-    SplitKRaggedAttentionFp8Launch, SplitKRaggedAttentionLaunch, mxfp8_scale_storage_len,
+    QkPostprocessFp8Launch, QkPostprocessLaunch, ResidualRmsNormFp8Launch, ResidualRmsNormLaunch,
+    RmsNormLaunch, RopeLaunch, ScatterMetadataLaunch, SegmentedFlashPrefillLaunch,
+    SegmentedShortConvLaunch, ShortConvLaunch, ShortConvWithHistoryLaunch,
+    SplitKPagedAttentionFp8Launch, SplitKPagedAttentionLaunch, SplitKRaggedAttentionFp8Launch,
+    SplitKRaggedAttentionLaunch, mxfp8_scale_storage_len,
 };
 #[cfg(test)]
 pub(crate) use kernels::{RaggedAttentionLaunch, RaggedShortConvLaunch};

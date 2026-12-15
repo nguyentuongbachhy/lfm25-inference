@@ -235,8 +235,11 @@ fn run_attributed_forward_prepared(
     let precision = model.resolve_step_precision(cache.execution_phase, token_count);
     let metadata = &cache.gpu_batch;
 
-    let mut spans: Vec<(&'static str, crate::cuda::TimingEvent, crate::cuda::TimingEvent)> =
-        Vec::with_capacity(256);
+    let mut spans: Vec<(
+        &'static str,
+        crate::cuda::TimingEvent,
+        crate::cuda::TimingEvent,
+    )> = Vec::with_capacity(256);
     spans.push(("metadata_prepare", meta_s, meta_e));
 
     macro_rules! timed {
@@ -281,7 +284,12 @@ fn run_attributed_forward_prepared(
                 });
                 query = timed!(
                     "attn_qk_norm_rope",
-                    ops::rms_norm_bf16(runtime, &query, &operator.query_norm, model.config.norm_eps)?
+                    ops::rms_norm_bf16(
+                        runtime,
+                        &query,
+                        &operator.query_norm,
+                        model.config.norm_eps
+                    )?
                 );
                 key = timed!(
                     "attn_qk_norm_rope",
@@ -307,7 +315,8 @@ fn run_attributed_forward_prepared(
                         "attn_core",
                         ops::prefill_attention_lfm2_bf16(runtime, &query, &key, &value)?
                     )
-                } else if cache.is_segmented_prefill && ops::prefill_dispatch::flash_prefill_enabled()
+                } else if cache.is_segmented_prefill
+                    && ops::prefill_dispatch::flash_prefill_enabled()
                 {
                     attn_path_label = "segmented_flash".to_string();
                     timed!(
@@ -384,7 +393,12 @@ fn run_attributed_forward_prepared(
         );
         let gate_up = timed!(
             "mlp_gate_up_gemm",
-            linear_dispatch(runtime, &ffn_input, &weights.feed_forward.gate_up, precision)?
+            linear_dispatch(
+                runtime,
+                &ffn_input,
+                &weights.feed_forward.gate_up,
+                precision
+            )?
         );
         let activated = timed!("mlp_swiglu", ops::silu_mul_packed_bf16(runtime, &gate_up)?);
         let ffn_output = timed!(
@@ -439,7 +453,14 @@ fn run_attributed_forward_prepared(
     let sum_components_ms: f64 = components_ms.values().sum();
     let mut components_pct: BTreeMap<String, f64> = BTreeMap::new();
     for (k, v) in &components_ms {
-        components_pct.insert(k.clone(), if total_gpu_ms > 0.0 { v * 100.0 / total_gpu_ms } else { 0.0 });
+        components_pct.insert(
+            k.clone(),
+            if total_gpu_ms > 0.0 {
+                v * 100.0 / total_gpu_ms
+            } else {
+                0.0
+            },
+        );
     }
 
     Ok(AttributionResult {
@@ -459,7 +480,8 @@ fn run_attributed_forward_prepared(
             .saturating_sub(before_pool.dropped_elements),
         bf16_pool_frag_mib: after_pool
             .internal_fragment_elements
-            .saturating_sub(before_pool.internal_fragment_elements) as f64
+            .saturating_sub(before_pool.internal_fragment_elements)
+            as f64
             * 2.0
             / (1024.0 * 1024.0),
         components_ms,
@@ -515,10 +537,7 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
             }
             // Prime decode slots 1..9 with 32 tokens if mixed
             if segs.len() > 1 {
-                let prime = build_segments(
-                    bos,
-                    &(1..=8).map(|s| (s, 0, 32)).collect::<Vec<_>>(),
-                );
+                let prime = build_segments(bos, &(1..=8).map(|s| (s, 0, 32)).collect::<Vec<_>>());
                 let _ = model.forward_ragged_batch(&runtime, &mut cache, prime.as_input())?;
                 runtime.synchronize()?;
             }
@@ -533,10 +552,7 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
                 cache.reserve(s, 128)?;
             }
             if segs.len() > 1 {
-                let prime = build_segments(
-                    bos,
-                    &(1..=8).map(|s| (s, 0, 32)).collect::<Vec<_>>(),
-                );
+                let prime = build_segments(bos, &(1..=8).map(|s| (s, 0, 32)).collect::<Vec<_>>());
                 model.set_decode_fp8_enabled(false)?;
                 let _ = model.forward_ragged_batch(&runtime, &mut cache, prime.as_input())?;
                 runtime.synchronize()?;
@@ -737,7 +753,10 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
 
     // D. Chunked prefill full prompt latency comparison (multi-step)
     for (name, chunks) in [
-        ("chunked_1825_sched_pow2_6step", vec![512usize, 512, 512, 256, 32, 1]),
+        (
+            "chunked_1825_sched_pow2_6step",
+            vec![512usize, 512, 512, 256, 32, 1],
+        ),
         ("chunked_1825_exact_4step", vec![512, 512, 512, 289]),
         ("chunked_1825_2step_1024", vec![1024, 801]),
         ("chunked_2048_4x512", vec![512, 512, 512, 512]),
@@ -819,7 +838,13 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
 
     // E. Mixed prefill/decode
     for &(name, pref_c, pref_q, dec_b, dec_ctx) in &[
-        ("mixed_1x512_cold_plus_8d_512", 0usize, 512usize, 8usize, 512usize),
+        (
+            "mixed_1x512_cold_plus_8d_512",
+            0usize,
+            512usize,
+            8usize,
+            512usize,
+        ),
         ("mixed_1x512_c512_plus_8d_512", 512, 512, 8, 512),
         ("mixed_1x256_cold_plus_16d_512", 0, 256, 16, 512),
         ("mixed_1x512_cold_plus_8d_1825", 0, 512, 8, 1825),
@@ -930,7 +955,12 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
     // 3. M31.2 Fine-grained bottleneck attribution
     // ------------------------------------------------------------------------
     let mut attributions = Vec::new();
-    type AttrCase<'a> = (&'a str, Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>, usize);
+    type AttrCase<'a> = (
+        &'a str,
+        Vec<(usize, usize, usize)>,
+        Vec<(usize, usize, usize)>,
+        usize,
+    );
     let attr_cases: Vec<AttrCase<'_>> = vec![
         ("contiguous_32", vec![], vec![(0, 0, 32)], 64),
         ("contiguous_128", vec![], vec![(0, 0, 128)], 256),
@@ -938,7 +968,12 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
         ("contiguous_1024", vec![], vec![(0, 0, 1024)], 1152),
         ("contiguous_2048", vec![], vec![(0, 0, 2048)], 2176),
         ("contiguous_4096", vec![], vec![(0, 0, 4096)], 4224),
-        ("chunked_c1024_q512", vec![(0, 0, 1024)], vec![(0, 1024, 512)], 1600),
+        (
+            "chunked_c1024_q512",
+            vec![(0, 0, 1024)],
+            vec![(0, 1024, 512)],
+            1600,
+        ),
         (
             "mixed_1x512_plus_8d_512",
             (1..=8).map(|s| (s, 0, 512)).collect(),
@@ -1188,6 +1223,9 @@ fn m31_run_all_baseline_measurements() -> Result<()> {
 
     let out_path = Path::new(&out_dir).join("m31_baseline_measurements.json");
     fs::write(&out_path, serde_json::to_string_pretty(&bundle)?)?;
-    println!("[M31] Wrote complete baseline evidence to {}", out_path.display());
+    println!(
+        "[M31] Wrote complete baseline evidence to {}",
+        out_path.display()
+    );
     Ok(())
 }

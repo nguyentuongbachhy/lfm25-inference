@@ -66,8 +66,7 @@ impl PrefillWorkspace {
             operator_output: runtime
                 .alloc_uninit::<bf16>(Shape::new([capacity_tokens, hidden_size]))?,
             wide: runtime.alloc_uninit::<bf16>(Shape::new([capacity_tokens, wide_width]))?,
-            activated: runtime
-                .alloc_uninit::<bf16>(Shape::new([capacity_tokens, max_linear_k]))?,
+            activated: runtime.alloc_uninit::<bf16>(Shape::new([capacity_tokens, max_linear_k]))?,
             query: runtime.alloc_uninit::<bf16>(Shape::new([capacity_tokens, q_width]))?,
             key: runtime.alloc_uninit::<bf16>(Shape::new([capacity_tokens, kv_width]))?,
             value: runtime.alloc_uninit::<bf16>(Shape::new([capacity_tokens, kv_width]))?,
@@ -448,9 +447,11 @@ impl Lfm2Model {
                 &mut ws.value,
             )?;
         }
-        ws.query.set_logical_shape(Shape::new([num_tokens, 32, 64]))?;
+        ws.query
+            .set_logical_shape(Shape::new([num_tokens, 32, 64]))?;
         ws.key.set_logical_shape(Shape::new([num_tokens, 8, 64]))?;
-        ws.value.set_logical_shape(Shape::new([num_tokens, 8, 64]))?;
+        ws.value
+            .set_logical_shape(Shape::new([num_tokens, 8, 64]))?;
 
         let decode_shaped = topology == KernelTopology::DecodeSingleTokenPerSeq;
         let one_kernel_decode = decode_shaped
@@ -559,8 +560,12 @@ impl Lfm2Model {
                 &mut ws.activated,
             )?;
         } else {
-            let mut query =
-                ops::rms_norm_bf16(runtime, &ws.query, &weights.query_norm, self.config.norm_eps)?;
+            let mut query = ops::rms_norm_bf16(
+                runtime,
+                &ws.query,
+                &weights.query_norm,
+                self.config.norm_eps,
+            )?;
             let mut key =
                 ops::rms_norm_bf16(runtime, &ws.key, &weights.key_norm, self.config.norm_eps)?;
             ops::rope_qk_bf16_inplace(

@@ -483,7 +483,6 @@ impl BlasLt {
         let plan = plans
             .get(&key)
             .ok_or_else(|| anyhow!("cuBLASLt FP8 plan missing after preparation"))?;
-        plan.restore_default_scales(&self.stream)?;
         let alpha = output_scale;
         let beta = 0.0f32;
         unsafe {
@@ -544,12 +543,12 @@ impl BlasLt {
         let (out_ptr, _o_rec) = out.device_ptr_mut(&self.stream);
         let (workspace_ptr, _ws_rec) = self.workspace.device_ptr(&self.stream);
 
-        let plans = self
+        let mut plans = self
             .fp8_plans
-            .read()
+            .write()
             .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
         let plan = plans
-            .get(&key)
+            .get_mut(&key)
             .ok_or_else(|| anyhow!("cuBLASLt FP8 plan missing after preparation"))?;
         let b_scale_ptr = plan.unit_b_scale_ptr(&self.stream);
         plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
@@ -598,7 +597,6 @@ impl BlasLt {
         X: DevicePtr<u8>,
     {
         let key = Fp8MatmulKey::new(m, n, k, Fp8ScaleMode::Block32)?;
-        self.ensure_fp8_plan(key)?;
         self.stream
             .context()
             .bind_to_thread()
@@ -610,45 +608,55 @@ impl BlasLt {
         let (out_ptr, _o_rec) = out.device_ptr_mut(&self.stream);
         let (workspace_ptr, _ws_rec) = self.workspace.device_ptr(&self.stream);
 
-        if autotune && x_ptr != out_ptr && !stream_is_capturing(&self.stream) {
-            let mut plans = self
-                .fp8_plans
-                .write()
-                .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
-            if let Some(plan) = plans.get_mut(&key)
-                && !plan.is_tuned()
-            {
-                plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
-                let best = unsafe {
-                    benchmark_best_algo(
-                        self.handle,
-                        &self.stream,
-                        plan.desc(),
-                        plan.a_layout(),
-                        plan.b_layout(),
-                        plan.c_layout(),
-                        plan.candidates(),
-                        1.0f32,
-                        x_ptr,
-                        weight_ptr,
-                        out_ptr,
-                        workspace_ptr,
-                        self.workspace_size,
-                    )
-                };
-                let chosen = best.unwrap_or(*plan.algo());
-                plan.set_tuned_algo(chosen);
-                let _ = plan.restore_default_scales(&self.stream);
-            }
+        let mut plans = self
+            .fp8_plans
+            .write()
+            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+        if let std::collections::hash_map::Entry::Vacant(entry) = plans.entry(key) {
+            let plan = Fp8MatmulPlan::new_external_scales(
+                self.handle,
+                key,
+                self.workspace_size,
+                a_scale_ptr,
+                b_scale_ptr,
+            )?;
+            entry.insert(plan);
+        }
+        let plan = plans
+            .get_mut(&key)
+            .ok_or_else(|| anyhow!("cuBLASLt MXFP8 plan missing after preparation"))?;
+
+        // Only run inline autotuning when enabled AND for standard 128-row-aligned tile shapes
+        // so live serving non-pow2 / mixed chunks never suffer synchronous autotune stalls.
+        if autotune
+            && self.autotune_enabled
+            && m.is_multiple_of(128)
+            && !plan.is_tuned()
+            && x_ptr != out_ptr
+            && !stream_is_capturing(&self.stream)
+        {
+            plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
+            let best = unsafe {
+                benchmark_best_algo(
+                    self.handle,
+                    &self.stream,
+                    plan.desc(),
+                    plan.a_layout(),
+                    plan.b_layout(),
+                    plan.c_layout(),
+                    plan.candidates(),
+                    1.0f32,
+                    x_ptr,
+                    weight_ptr,
+                    out_ptr,
+                    workspace_ptr,
+                    self.workspace_size,
+                )
+            };
+            let chosen = best.unwrap_or(*plan.algo());
+            plan.set_tuned_algo(chosen);
         }
 
-        let plans = self
-            .fp8_plans
-            .read()
-            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
-        let plan = plans
-            .get(&key)
-            .ok_or_else(|| anyhow!("cuBLASLt MXFP8 plan missing after preparation"))?;
         let num_candidates = plan.candidates().len();
         plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
         let alpha = 1.0f32;

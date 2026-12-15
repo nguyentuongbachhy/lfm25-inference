@@ -53,8 +53,8 @@ pub(super) fn linear_dispatch_input(
         && precision.activation_quantization == ActivationQuantization::DynamicMxfp8Block32
         && let Some(mx) = weight.prefill_mxfp8.as_ref()
     {
-        let input = input_bf16
-            .context("linear_dispatch requires BF16 input for MXFP8 Block32 GEMM")?;
+        let input =
+            input_bf16.context("linear_dispatch requires BF16 input for MXFP8 Block32 GEMM")?;
         return ops::linear_mxfp8_block32(runtime, input, &mx.data, &mx.scales);
     }
     match (weight.fp8_for_bank(precision.fp8_bank), input_fp8) {

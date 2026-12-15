@@ -388,12 +388,22 @@ impl HardwareCostModel {
     /// `emits_logits`, and `precision`).
     pub fn predict_prefill_step_ms(&self, features: &PrefillStepFeatures) -> f64 {
         if let Some(table) = self.effective_prefill_table() {
-            return table.for_precision(features.precision).predict_ms(features);
+            // Opt-in approximate prefill modes have `min_batch_tokens = 32` and fall back
+            // to exact BF16 below 32 tokens; mirror that exact execution boundary here so
+            // small-M steps (e.g. 1-token prefix-checkpoint tails) do not bias online EWMA.
+            let eff_precision = if features.total_new_tokens < 32 {
+                PrefillPrecisionMode::Bf16
+            } else {
+                features.precision
+            };
+            return table.for_precision(eff_precision).predict_ms(features);
         }
         // Fallback for synthetic/uncalibrated curves (e.g. pure-CPU unit tests).
-        let base_prefill = self
-            .prefill_bf16
-            .predict(1, features.total_new_tokens.max(1), features.total_new_tokens.max(1));
+        let base_prefill = self.prefill_bf16.predict(
+            1,
+            features.total_new_tokens.max(1),
+            features.total_new_tokens.max(1),
+        );
         if features.decode_count == 0 {
             base_prefill
         } else {
@@ -537,7 +547,10 @@ mod tests {
     #[test]
     fn m35_attention_pairs_and_prefill_cost_model_accuracy() -> Result<()> {
         // Exact causal pair count: q*c + q*(q+1)/2
-        assert_eq!(PrefillStepFeatures::segment_attention_pairs(0, 512), 512 * 513 / 2);
+        assert_eq!(
+            PrefillStepFeatures::segment_attention_pairs(0, 512),
+            512 * 513 / 2
+        );
         assert_eq!(
             PrefillStepFeatures::segment_attention_pairs(1024, 512),
             512 * 1024 + 512 * 513 / 2
@@ -573,7 +586,8 @@ mod tests {
         };
 
         // Context-aware: extending c=1024 with q=512 must cost more than cold c=0 with q=512.
-        let cold_512 = model.predict_request_prefill_ms(0, 512, 512, 0, 0, PrefillPrecisionMode::Bf16);
+        let cold_512 =
+            model.predict_request_prefill_ms(0, 512, 512, 0, 0, PrefillPrecisionMode::Bf16);
         let ext_c1024 =
             model.predict_request_prefill_ms(1024, 512, 512, 0, 0, PrefillPrecisionMode::Bf16);
         assert!(

@@ -1,0 +1,37 @@
+{
+  "checks": {
+    "security_and_models_metadata": "PASS",
+    "unsupported_openai_params_rejected": "PASS",
+    "ollama_generate_options_and_utc_date": "PASS",
+    "structured_output_utf8_and_strict_allowlist": {
+      "status": "PASS",
+      "vn_sample": {
+        "city": "H\u00e0 N\u1ed9i",
+        "country": "Vi\u1ec7t Nam"
+      }
+    },
+    "namespace_isolation": {
+      "status": "PASS",
+      "beta_cached_tokens": 0,
+      "alpha_cached_tokens": 416
+    },
+    "slow_reader_isolation": {
+      "status": "PASS",
+      "unrelated_fast_ms": 20.82
+    }
+  },
+  "soak": {
+    "waves": 15,
+    "concurrency": 6,
+    "requests_ok": 90,
+    "requests_err": 0,
+    "mean_latency_ms": 112.99,
+    "max_latency_ms": 199.64,
+    "vram_start_mib": 6041,
+    "vram_end_mib": 6043,
+    "vram_delta_mib": 2,
+    "rss_start_kb": 709116,
+    "rss_end_kb": 717980,
+    "rss_delta_kb": 8864
+  }
+}

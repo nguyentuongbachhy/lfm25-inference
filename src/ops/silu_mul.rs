@@ -65,7 +65,10 @@ pub(crate) fn silu_mul_packed_bf16_to_mxfp8_vec32_into(
     out: &mut Tensor<u8>,
     scales: &mut Tensor<u8>,
 ) -> Result<()> {
-    ensure!(packed.rank() >= 2, "packed silu_mul MXFP8 expects rank >= 2");
+    ensure!(
+        packed.rank() >= 2,
+        "packed silu_mul MXFP8 expects rank >= 2"
+    );
     let packed_width = packed.dims()[packed.rank() - 1];
     ensure!(
         packed_width > 0 && packed_width.is_multiple_of(64),

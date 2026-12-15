@@ -216,6 +216,8 @@ enum ScaleStorage {
         a: CudaSlice<u8>,
         b: CudaSlice<u8>,
     },
+    /// Zero-VRAM sentinel for MXFP8 plans where caller always binds explicit scale tensors.
+    External,
 }
 
 impl ScaleStorage {
@@ -232,18 +234,19 @@ impl ScaleStorage {
         }
     }
 
-    fn device_pointers(&self, stream: &Arc<CudaStream>) -> (u64, u64) {
+    fn device_pointers(&self, stream: &Arc<CudaStream>) -> Option<(u64, u64)> {
         match self {
             Self::Tensorwide { a, b } => {
                 let (a_ptr, _) = a.device_ptr(stream);
                 let (b_ptr, _) = b.device_ptr(stream);
-                (a_ptr, b_ptr)
+                Some((a_ptr, b_ptr))
             }
             Self::Block32 { a, b } => {
                 let (a_ptr, _) = a.device_ptr(stream);
                 let (b_ptr, _) = b.device_ptr(stream);
-                (a_ptr, b_ptr)
+                Some((a_ptr, b_ptr))
             }
+            Self::External => None,
         }
     }
 }
@@ -318,13 +321,41 @@ impl Fp8MatmulPlan {
         key: Fp8MatmulKey,
         workspace_size: usize,
     ) -> Result<Self> {
+        let scales = ScaleStorage::new(stream, key)?;
+        let ptrs = scales.device_pointers(stream);
+        Self::build(handle, key, workspace_size, scales, ptrs)
+    }
+
+    pub(crate) fn new_external_scales(
+        handle: sys::cublasLtHandle_t,
+        key: Fp8MatmulKey,
+        workspace_size: usize,
+        a_scale_ptr: u64,
+        b_scale_ptr: u64,
+    ) -> Result<Self> {
+        Self::build(
+            handle,
+            key,
+            workspace_size,
+            ScaleStorage::External,
+            Some((a_scale_ptr, b_scale_ptr)),
+        )
+    }
+
+    fn build(
+        handle: sys::cublasLtHandle_t,
+        key: Fp8MatmulKey,
+        workspace_size: usize,
+        scales: ScaleStorage,
+        initial_scale_ptrs: Option<(u64, u64)>,
+    ) -> Result<Self> {
         let a_layout = MatrixLayout::row_major(sys::cudaDataType_t::CUDA_R_8F_E4M3, key.m, key.k)?;
         let b_layout = MatrixLayout::row_major(sys::cudaDataType_t::CUDA_R_8F_E4M3, key.n, key.k)?;
         let c_layout = MatrixLayout::row_major(sys::cudaDataType_t::CUDA_R_16BF, key.m, key.n)?;
         let desc = MatmulDesc::linear_fp8(key.scale_mode)?;
-        let scales = ScaleStorage::new(stream, key)?;
-        let (a_scale_ptr, b_scale_ptr) = scales.device_pointers(stream);
-        desc.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
+        if let Some((a_scale_ptr, b_scale_ptr)) = initial_scale_ptrs {
+            desc.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
+        }
         let preference = MatmulPreference::new(workspace_size)?;
         let mut results = [sys::cublasLtMatmulHeuristicResult_t {
             algo: sys::cublasLtMatmulAlgo_t { data: [0; 8] },
@@ -386,17 +417,19 @@ impl Fp8MatmulPlan {
         })
     }
 
-    pub(crate) fn set_scale_pointers(&self, a: u64, b: u64) -> Result<()> {
+    pub(crate) fn set_scale_pointers(&mut self, a: u64, b: u64) -> Result<()> {
         self.desc.set_scale_pointers(a, b)
     }
 
-    pub(crate) fn restore_default_scales(&self, stream: &Arc<CudaStream>) -> Result<()> {
-        let (a, b) = self._scales.device_pointers(stream);
-        self.desc.set_scale_pointers(a, b)
+    pub(crate) fn restore_default_scales(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
+        if let Some((a, b)) = self._scales.device_pointers(stream) {
+            self.desc.set_scale_pointers(a, b)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn unit_b_scale_ptr(&self, stream: &Arc<CudaStream>) -> u64 {
-        self._scales.device_pointers(stream).1
+        self._scales.device_pointers(stream).map_or(0, |(_, b)| b)
     }
 
     pub(crate) fn desc(&self) -> sys::cublasLtMatmulDesc_t {
