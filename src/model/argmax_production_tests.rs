@@ -105,7 +105,7 @@ fn prefill_cache(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
-        },
+         execution_phase: crate::precision::ExecutionPhase::PurePrefill, },
     )?;
     Ok(cache)
 }
@@ -165,7 +165,7 @@ fn run_decode_pass(
                         segment_offsets: &segment_offsets,
                         segment_slots: &segment_slots,
                         output_rows: &output_rows,
-                    },
+                     execution_phase: crate::precision::ExecutionPhase::PureDecode, },
                 )?
                 .context("decode executor rejected atomic argmax warmup input")?;
             sampled_trace.push(runtime.download(sampled)?);
@@ -190,7 +190,7 @@ fn run_decode_pass(
                         segment_offsets: &segment_offsets,
                         segment_slots: &segment_slots,
                         output_rows: &output_rows,
-                    },
+                     execution_phase: crate::precision::ExecutionPhase::PureDecode, },
                 )?
                 .context("decode executor rejected atomic argmax benchmark input")?;
             let finished = runtime.record_timing_event()?;

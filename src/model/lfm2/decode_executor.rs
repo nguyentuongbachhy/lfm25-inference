@@ -7,6 +7,7 @@ use crate::{
     config::Lfm2Config,
     cuda::{CudaRuntime, Fp8ScaleMode},
     ops,
+    precision::ActiveFp8Bank,
     tensor::{Shape, Tensor},
 };
 
@@ -39,7 +40,7 @@ struct DecodeGraphKey {
     fp8_generation: u64,
     batch: usize,
     bucket: DecodeGraphBucket,
-    fp8: bool,
+    fp8_bank: ActiveFp8Bank,
     kv_fp8: bool,
     logits_only: bool,
 }
@@ -224,11 +225,11 @@ fn linear_decode_into(
     runtime: &CudaRuntime,
     input: &Tensor<bf16>,
     weight: &LinearWeight,
-    use_fp8: bool,
+    fp8_bank: ActiveFp8Bank,
     fp8_input: &mut Tensor<u8>,
     output: &mut Tensor<bf16>,
 ) -> Result<()> {
-    let Some(fp8) = weight.fp8.as_ref().filter(|_| use_fp8) else {
+    let Some(fp8) = weight.fp8_for_bank(fp8_bank) else {
         return ops::linear_bf16_into(runtime, input, &weight.bf16, output);
     };
 
@@ -402,6 +403,7 @@ impl DecodeExecutor {
                     _ => return None,
                 }
             };
+            let precision = model.resolve_step_precision(cache.execution_phase, num_tokens);
             return Some(DecodeGraphKey {
                 runtime_id: runtime.id(),
                 model_id: model.id,
@@ -409,7 +411,7 @@ impl DecodeExecutor {
                 fp8_generation: model.fp8_generation,
                 batch: num_tokens,
                 bucket,
-                fp8: model.decode_fp8_enabled,
+                fp8_bank: precision.fp8_bank,
                 kv_fp8: cache.kv_precision().is_fp8(),
                 logits_only,
             });
@@ -432,6 +434,7 @@ impl DecodeExecutor {
             32 => DecodeGraphBucket::Split32,
             _ => return None,
         };
+        let precision = model.resolve_step_precision(cache.execution_phase, num_tokens);
         Some(DecodeGraphKey {
             runtime_id: runtime.id(),
             model_id: model.id,
@@ -439,7 +442,7 @@ impl DecodeExecutor {
             fp8_generation: model.fp8_generation,
             batch: 1,
             bucket,
-            fp8: model.decode_fp8_enabled,
+            fp8_bank: precision.fp8_bank,
             kv_fp8: cache.kv_precision().is_fp8(),
             logits_only: false,
         })
@@ -575,7 +578,10 @@ impl DecodeExecutor {
         cache: &mut BatchModelCache,
     ) -> Result<()> {
         let BatchModelCache {
-            layers, gpu_batch, ..
+            layers,
+            gpu_batch,
+            execution_phase,
+            ..
         } = cache;
         let metadata = &*gpu_batch;
         let num_tokens = metadata.token_ids().numel();
@@ -583,7 +589,9 @@ impl DecodeExecutor {
             num_tokens > 0 && num_tokens <= self.maximum_tokens,
             "decode executor token count exceeds workspace"
         );
-        let use_fp8 = model.decode_fp8_enabled;
+        let fp8_bank = model
+            .resolve_step_precision(*execution_phase, num_tokens)
+            .fp8_bank;
         let splitk_attention_enabled = self.splitk_attention_enabled;
 
         let Self {
@@ -621,7 +629,7 @@ impl DecodeExecutor {
             let weights = &model.weights.layers[layer];
             match (&weights.operator, layer_cache) {
                 (OperatorWeights::Conv(conv), BatchLayerCache::Conv(states)) => {
-                    linear_decode_into(runtime, normalized, &conv.input, use_fp8, fp8_input, wide)?;
+                    linear_decode_into(runtime, normalized, &conv.input, fp8_bank, fp8_input, wide)?;
                     ops::short_conv_segmented_lfm2_bf16_into(
                         runtime,
                         wide,
@@ -635,7 +643,7 @@ impl DecodeExecutor {
                         runtime,
                         post_operator,
                         &conv.output,
-                        use_fp8,
+                        fp8_bank,
                         fp8_input,
                         operator_output,
                     )?;
@@ -645,7 +653,7 @@ impl DecodeExecutor {
                         runtime,
                         normalized,
                         &attention.query,
-                        use_fp8,
+                        fp8_bank,
                         fp8_input,
                         query,
                     )?;
@@ -654,7 +662,7 @@ impl DecodeExecutor {
                         runtime,
                         normalized,
                         &attention.key,
-                        use_fp8,
+                        fp8_bank,
                         fp8_input,
                         key,
                     )?;
@@ -663,7 +671,7 @@ impl DecodeExecutor {
                         runtime,
                         normalized,
                         &attention.value,
-                        use_fp8,
+                        fp8_bank,
                         fp8_input,
                         value,
                     )?;
@@ -752,7 +760,7 @@ impl DecodeExecutor {
                         runtime,
                         post_operator,
                         &attention.output,
-                        use_fp8,
+                        fp8_bank,
                         fp8_input,
                         operator_output,
                     )?;
@@ -774,11 +782,11 @@ impl DecodeExecutor {
                 runtime,
                 normalized,
                 &weights.feed_forward.gate_up,
-                use_fp8,
+                fp8_bank,
                 fp8_input,
                 wide,
             )?;
-            if let Some(fp8) = weights.feed_forward.down.fp8.as_ref().filter(|_| use_fp8) {
+            if let Some(fp8) = weights.feed_forward.down.fp8_for_bank(fp8_bank) {
                 ops::silu_mul_packed_bf16_to_e4m3_into(
                     runtime,
                     wide,
@@ -814,7 +822,7 @@ impl DecodeExecutor {
 
         // Pure decode has exactly one output row per token, in row order, so
         // the gather stage used by ragged prefill is unnecessary here.
-        if let (true, Some(fp8)) = (use_fp8, model.weights.lm_head_fp8.as_ref()) {
+        if let Some(fp8) = model.weights.lm_head_fp8_for_bank(fp8_bank) {
             ensure!(
                 fp8.data.dims() == model.weights.embedding.dims(),
                 "FP8 LM head shape must match tied embedding"
@@ -851,7 +859,7 @@ impl Lfm2Model {
         for batch in 1..=maximum_batch {
             for layer in &self.weights.layers {
                 for weight in [&layer.feed_forward.gate_up, &layer.feed_forward.down] {
-                    if weight.fp8.is_some() {
+                    if weight.decode_fp8.is_some() {
                         runtime.blaslt().prepare_linear_fp8(
                             batch,
                             weight.bf16.dims()[0],
@@ -863,7 +871,7 @@ impl Lfm2Model {
                 match &layer.operator {
                     OperatorWeights::Conv(conv) => {
                         for weight in [&conv.input, &conv.output] {
-                            if weight.fp8.is_some() {
+                            if weight.decode_fp8.is_some() {
                                 runtime.blaslt().prepare_linear_fp8(
                                     batch,
                                     weight.bf16.dims()[0],
@@ -880,7 +888,7 @@ impl Lfm2Model {
                             &attention.value,
                             &attention.output,
                         ] {
-                            if weight.fp8.is_some() {
+                            if weight.decode_fp8.is_some() {
                                 runtime.blaslt().prepare_linear_fp8(
                                     batch,
                                     weight.bf16.dims()[0],
@@ -892,7 +900,7 @@ impl Lfm2Model {
                     }
                 }
             }
-            if self.weights.lm_head_fp8.is_some() {
+            if self.weights.lm_head_decode_fp8.is_some() {
                 runtime.blaslt().prepare_linear_fp8(
                     batch,
                     self.weights.embedding.dims()[0],

@@ -1,14 +1,16 @@
+use std::sync::Arc;
+
 use crate::tensor::Tensor;
 
 pub use crate::precision::{
-    Fp8PrecisionPolicy, Fp8SitePolicy, ScalarScale, ScaleStrategy, TensorwideE4m3ScaleCandidates,
-    tensorwide_e4m3_scale_candidates,
+    ActivationQuantization, Fp8ExecutionDomain, Fp8PrecisionPolicy, Fp8SitePolicy, ScalarScale,
+    ScaleStrategy, TensorwideE4m3ScaleCandidates, tensorwide_e4m3_scale_candidates,
 };
 
 use super::fp8_analysis::{Fp8GemmErrorReport, LocalPrecisionRecommendation};
 
 pub(crate) struct Fp8LinearWeight {
-    pub data: Tensor<u8>,
+    pub data: Arc<Tensor<u8>>,
     pub activation_scale: ScalarScale,
     pub weight_scale: ScalarScale,
 }
@@ -41,6 +43,8 @@ pub(crate) fn policy_from_local_errors(
         name: name.into(),
         source: "real_checkpoint_teacher_forced_gemm_error".to_string(),
         decode_only: true,
+        execution_domain: Some(Fp8ExecutionDomain::DecodeOnly),
+        activation_quantization: ActivationQuantization::StaticTensorwideE4M3,
         provenance: None,
         sites,
     }

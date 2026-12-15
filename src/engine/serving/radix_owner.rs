@@ -326,6 +326,17 @@ pub(super) fn run_owner_radix(
         let fp8_pool_started = engine.runtime.fp8_pool_stats();
         engine.runtime.record_into_timing_event(&gpu_started_ev)?;
         let submit_started = Instant::now();
+        let has_decode = work
+            .iter()
+            .any(|item| matches!(item, ScheduledWork::Decode { .. }));
+        let has_prefill = work
+            .iter()
+            .any(|item| matches!(item, ScheduledWork::Prefill { .. }));
+        let execution_phase = match (has_decode, has_prefill) {
+            (true, false) => crate::precision::ExecutionPhase::PureDecode,
+            (false, true) => crate::precision::ExecutionPhase::PurePrefill,
+            _ => crate::precision::ExecutionPhase::MixedPrefillDecode,
+        };
         let input = RaggedBatchInput {
             token_ids: &token_ids,
             positions: &positions,
@@ -333,6 +344,7 @@ pub(super) fn run_owner_radix(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase,
         };
 
         let mut fallback_sampled;

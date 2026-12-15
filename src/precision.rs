@@ -5,6 +5,224 @@ use serde::{Deserialize, Serialize};
 
 const E4M3_MAX_FINITE: f32 = 448.0;
 
+/// Logical execution phase of a forward step, independent of physical kernel topology.
+///
+/// Numerical precision policies are bound to `ExecutionPhase` rather than inferred
+/// from raw matrix row count (`M`), preventing decode-calibrated policies from
+/// silently affecting small pure-prefill batches, 1-token prefill tails, or mixed steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPhase {
+    PurePrefill,
+    PureDecode,
+    MixedPrefillDecode,
+    SpeculativeVerify,
+}
+
+/// Physical kernel topology of a prepared batch (orthogonal to logical `ExecutionPhase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelTopology {
+    /// Every segment has length 1 (decode-shaped kernels / CUDA Graphs eligible).
+    DecodeSingleTokenPerSeq,
+    /// Single segment starting at position 0 with `len > 1`.
+    ContiguousPrefill,
+    /// Multiple segments all starting at position 0.
+    SegmentedColdPrefill,
+    /// General ragged batch (chunked continuations, cached-prefix extensions, or mixed).
+    HybridRagged,
+}
+
+/// Weight storage representation for linear projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightPrecision {
+    #[default]
+    Bf16,
+    SelectiveFp8E4M3,
+}
+
+/// Activation quantization representation for linear projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationQuantization {
+    #[default]
+    Bf16,
+    StaticTensorwideE4M3,
+    DynamicTensorwideE4M3,
+}
+
+/// cuBLASLt GEMM algorithm selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GemmAlgorithmPolicy {
+    #[default]
+    DefaultHeuristic,
+    AutotunedWithHysteresis,
+}
+
+/// Execution domain to which a calibrated `Fp8PrecisionPolicy` is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fp8ExecutionDomain {
+    #[default]
+    DecodeOnly,
+    PrefillOnly,
+    PrefillAndMixed,
+    AllDomains,
+}
+
+/// Concrete FP8 weight bank selected for a resolved execution step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActiveFp8Bank {
+    None,
+    Decode,
+    Prefill,
+}
+
+/// Resolved precision configuration for a single forward execution step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResolvedStepPrecision {
+    pub phase: ExecutionPhase,
+    pub fp8_bank: ActiveFp8Bank,
+    pub activation_quantization: ActivationQuantization,
+    pub gemm_algorithm: GemmAlgorithmPolicy,
+}
+
+impl ResolvedStepPrecision {
+    #[inline]
+    pub const fn bf16(phase: ExecutionPhase) -> Self {
+        Self {
+            phase,
+            fp8_bank: ActiveFp8Bank::None,
+            activation_quantization: ActivationQuantization::Bf16,
+            gemm_algorithm: GemmAlgorithmPolicy::DefaultHeuristic,
+        }
+    }
+
+    #[inline]
+    pub const fn uses_fp8(self) -> bool {
+        !matches!(self.fp8_bank, ActiveFp8Bank::None)
+    }
+}
+
+/// Per-domain precision configuration separating weights, activations, batch bounds,
+/// and GEMM algorithm selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainPrecisionConfig {
+    pub weight_precision: WeightPrecision,
+    pub activation_quantization: ActivationQuantization,
+    pub min_batch_tokens: usize,
+    pub max_batch_tokens: Option<usize>,
+    pub gemm_algorithm: GemmAlgorithmPolicy,
+}
+
+impl DomainPrecisionConfig {
+    pub const fn bf16_reference() -> Self {
+        Self {
+            weight_precision: WeightPrecision::Bf16,
+            activation_quantization: ActivationQuantization::Bf16,
+            min_batch_tokens: 1,
+            max_batch_tokens: None,
+            gemm_algorithm: GemmAlgorithmPolicy::DefaultHeuristic,
+        }
+    }
+
+    #[inline]
+    pub fn fp8_active_for(&self, token_count: usize) -> bool {
+        self.weight_precision == WeightPrecision::SelectiveFp8E4M3
+            && self.activation_quantization != ActivationQuantization::Bf16
+            && token_count >= self.min_batch_tokens
+            && self.max_batch_tokens.is_none_or(|max| token_count <= max)
+    }
+}
+
+/// Full execution-precision policy separating decode, prefill, mixed, speculative,
+/// and KV-cache precision domains with an explicit BF16 reference fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPrecisionPolicy {
+    pub decode: DomainPrecisionConfig,
+    pub prefill: DomainPrecisionConfig,
+    pub mixed: DomainPrecisionConfig,
+    pub speculative_verify: DomainPrecisionConfig,
+    pub kv_fp8_enabled: bool,
+}
+
+impl Default for ExecutionPrecisionPolicy {
+    fn default() -> Self {
+        Self::bf16_reference()
+    }
+}
+
+impl ExecutionPrecisionPolicy {
+    pub const fn bf16_reference() -> Self {
+        Self {
+            decode: DomainPrecisionConfig::bf16_reference(),
+            prefill: DomainPrecisionConfig::bf16_reference(),
+            mixed: DomainPrecisionConfig::bf16_reference(),
+            speculative_verify: DomainPrecisionConfig::bf16_reference(),
+            kv_fp8_enabled: false,
+        }
+    }
+
+    /// Resolves exact linear precision and FP8 weight bank for a step from its
+    /// explicit logical `ExecutionPhase` and token count. Decode policies never
+    /// bleed into `PurePrefill`, `MixedPrefillDecode`, or `SpeculativeVerify`.
+    #[inline]
+    pub fn resolve(&self, phase: ExecutionPhase, token_count: usize) -> ResolvedStepPrecision {
+        match phase {
+            ExecutionPhase::PureDecode => {
+                if self.decode.fp8_active_for(token_count) {
+                    ResolvedStepPrecision {
+                        phase,
+                        fp8_bank: ActiveFp8Bank::Decode,
+                        activation_quantization: self.decode.activation_quantization,
+                        gemm_algorithm: self.decode.gemm_algorithm,
+                    }
+                } else {
+                    ResolvedStepPrecision::bf16(phase)
+                }
+            }
+            ExecutionPhase::PurePrefill => {
+                if self.prefill.fp8_active_for(token_count) {
+                    ResolvedStepPrecision {
+                        phase,
+                        fp8_bank: ActiveFp8Bank::Prefill,
+                        activation_quantization: self.prefill.activation_quantization,
+                        gemm_algorithm: self.prefill.gemm_algorithm,
+                    }
+                } else {
+                    ResolvedStepPrecision::bf16(phase)
+                }
+            }
+            ExecutionPhase::MixedPrefillDecode => {
+                if self.mixed.fp8_active_for(token_count) {
+                    ResolvedStepPrecision {
+                        phase,
+                        fp8_bank: ActiveFp8Bank::Prefill,
+                        activation_quantization: self.mixed.activation_quantization,
+                        gemm_algorithm: self.mixed.gemm_algorithm,
+                    }
+                } else {
+                    ResolvedStepPrecision::bf16(phase)
+                }
+            }
+            ExecutionPhase::SpeculativeVerify => {
+                if self.speculative_verify.fp8_active_for(token_count) {
+                    ResolvedStepPrecision {
+                        phase,
+                        fp8_bank: ActiveFp8Bank::Decode,
+                        activation_quantization: self.speculative_verify.activation_quantization,
+                        gemm_algorithm: self.speculative_verify.gemm_algorithm,
+                    }
+                } else {
+                    ResolvedStepPrecision::bf16(phase)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleStrategy {
@@ -114,11 +332,77 @@ pub struct Fp8PrecisionPolicy {
     pub source: String,
     pub decode_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_domain: Option<Fp8ExecutionDomain>,
+    #[serde(default)]
+    pub activation_quantization: ActivationQuantization,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Fp8PolicyProvenance>,
     pub sites: Vec<Fp8SitePolicy>,
 }
 
 impl Fp8PrecisionPolicy {
+    /// Returns the explicit execution domain bound to this policy, preserving
+    /// backward compatibility with schema v1/v2 decode-only policies.
+    pub fn effective_execution_domain(&self) -> Fp8ExecutionDomain {
+        if let Some(domain) = self.execution_domain {
+            domain
+        } else if self.decode_only {
+            Fp8ExecutionDomain::DecodeOnly
+        } else {
+            Fp8ExecutionDomain::PrefillAndMixed
+        }
+    }
+
+    /// Returns the effective activation quantization mode for this policy.
+    /// Legacy v1/v2 decode policies omit `activation_quantization` and use
+    /// static calibrated tensorwide E4M3 scaling.
+    pub fn effective_activation_quantization(&self) -> ActivationQuantization {
+        match self.activation_quantization {
+            ActivationQuantization::Bf16 => ActivationQuantization::StaticTensorwideE4M3,
+            other => other,
+        }
+    }
+
+    pub fn validate_for_domain(
+        &self,
+        expected_domain: Fp8ExecutionDomain,
+        valid_sites: &[String],
+        expected: Fp8ExpectedProvenance<'_>,
+        require_v2_provenance: bool,
+    ) -> Result<()> {
+        let actual = self.effective_execution_domain();
+        let compatible = match expected_domain {
+            Fp8ExecutionDomain::DecodeOnly => {
+                matches!(
+                    actual,
+                    Fp8ExecutionDomain::DecodeOnly | Fp8ExecutionDomain::AllDomains
+                )
+            }
+            Fp8ExecutionDomain::PrefillOnly => {
+                matches!(
+                    actual,
+                    Fp8ExecutionDomain::PrefillOnly
+                        | Fp8ExecutionDomain::PrefillAndMixed
+                        | Fp8ExecutionDomain::AllDomains
+                )
+            }
+            Fp8ExecutionDomain::PrefillAndMixed => {
+                matches!(
+                    actual,
+                    Fp8ExecutionDomain::PrefillAndMixed | Fp8ExecutionDomain::AllDomains
+                )
+            }
+            Fp8ExecutionDomain::AllDomains => actual == Fp8ExecutionDomain::AllDomains,
+        };
+        ensure!(
+            compatible,
+            "FP8 policy {:?} has execution_domain {:?}, incompatible with required domain {:?}",
+            self.name,
+            actual,
+            expected_domain
+        );
+        self.validate(valid_sites, expected, require_v2_provenance)
+    }
     /// Validates policy schema, site uniqueness, known site names, scale
     /// consistency, and model-weight/config/tokenizer/hardware provenance compatibility.
     pub fn validate(
@@ -272,6 +556,8 @@ mod tests {
             name: "test".to_string(),
             source: "unit".to_string(),
             decode_only: true,
+            execution_domain: Some(Fp8ExecutionDomain::DecodeOnly),
+            activation_quantization: ActivationQuantization::StaticTensorwideE4M3,
             provenance: Some(Fp8PolicyProvenance {
                 model_sha256: Some("weights123".to_string()),
                 config_sha256: Some("abc123".to_string()),
@@ -414,5 +700,125 @@ mod tests {
         v1.provenance = None;
         assert!(v1.validate(&valid_sites, ok_expected, true).is_err());
         assert!(v1.validate(&valid_sites, ok_expected, false).is_ok());
+    }
+
+    #[test]
+    fn execution_precision_policy_isolates_decode_prefill_mixed_and_speculative_domains() {
+        let mut policy = ExecutionPrecisionPolicy::bf16_reference();
+        policy.decode = DomainPrecisionConfig {
+            weight_precision: WeightPrecision::SelectiveFp8E4M3,
+            activation_quantization: ActivationQuantization::StaticTensorwideE4M3,
+            min_batch_tokens: 1,
+            max_batch_tokens: Some(64),
+            gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
+        };
+
+        // Pure decode <= 64 uses decode FP8; > 64 falls back to BF16.
+        let dec32 = policy.resolve(ExecutionPhase::PureDecode, 32);
+        assert_eq!(dec32.fp8_bank, ActiveFp8Bank::Decode);
+        assert!(dec32.uses_fp8());
+        assert_eq!(
+            policy.resolve(ExecutionPhase::PureDecode, 65).fp8_bank,
+            ActiveFp8Bank::None
+        );
+
+        // Pure prefill, mixed, and speculative NEVER inherit decode FP8 even when M <= 64!
+        for phase in [
+            ExecutionPhase::PurePrefill,
+            ExecutionPhase::MixedPrefillDecode,
+            ExecutionPhase::SpeculativeVerify,
+        ] {
+            for m in [1usize, 16, 32, 40, 64, 512] {
+                let r = policy.resolve(phase, m);
+                assert_eq!(
+                    r.fp8_bank,
+                    ActiveFp8Bank::None,
+                    "decode FP8 leaked into {phase:?} at M={m}"
+                );
+                assert!(!r.uses_fp8());
+            }
+        }
+
+        // Enabling a prefill policy with min_batch_tokens=128 activates ONLY for PurePrefill >= 128.
+        policy.prefill = DomainPrecisionConfig {
+            weight_precision: WeightPrecision::SelectiveFp8E4M3,
+            activation_quantization: ActivationQuantization::DynamicTensorwideE4M3,
+            min_batch_tokens: 128,
+            max_batch_tokens: None,
+            gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
+        };
+        assert_eq!(
+            policy.resolve(ExecutionPhase::PurePrefill, 64).fp8_bank,
+            ActiveFp8Bank::None
+        );
+        let pref512 = policy.resolve(ExecutionPhase::PurePrefill, 512);
+        assert_eq!(pref512.fp8_bank, ActiveFp8Bank::Prefill);
+        assert_eq!(
+            pref512.activation_quantization,
+            ActivationQuantization::DynamicTensorwideE4M3
+        );
+        // Mixed remains BF16 until explicitly configured.
+        assert_eq!(
+            policy
+                .resolve(ExecutionPhase::MixedPrefillDecode, 520)
+                .fp8_bank,
+            ActiveFp8Bank::None
+        );
+    }
+
+    #[test]
+    fn domain_validation_blocks_decode_policy_for_prefill_and_vice_versa() {
+        let valid_sites = vec!["lm_head".to_string()];
+        let expected = Fp8ExpectedProvenance {
+            model_sha256: Some("weights123"),
+            config_sha256: Some("abc123"),
+            tokenizer_sha256: Some("tok123"),
+            gpu_compute_capability: Some("12.0"),
+        };
+        let decode_pol = sample_policy();
+        assert!(
+            decode_pol
+                .validate_for_domain(Fp8ExecutionDomain::DecodeOnly, &valid_sites, expected, true)
+                .is_ok()
+        );
+        assert!(
+            decode_pol
+                .validate_for_domain(
+                    Fp8ExecutionDomain::PrefillOnly,
+                    &valid_sites,
+                    expected,
+                    true
+                )
+                .is_err()
+        );
+        assert!(
+            decode_pol
+                .validate_for_domain(
+                    Fp8ExecutionDomain::PrefillAndMixed,
+                    &valid_sites,
+                    expected,
+                    true
+                )
+                .is_err()
+        );
+
+        let mut prefill_pol = decode_pol;
+        prefill_pol.decode_only = false;
+        prefill_pol.execution_domain = Some(Fp8ExecutionDomain::PrefillOnly);
+        assert!(
+            prefill_pol
+                .validate_for_domain(
+                    Fp8ExecutionDomain::PrefillOnly,
+                    &valid_sites,
+                    expected,
+                    true
+                )
+                .is_ok()
+        );
+        assert!(
+            prefill_pol
+                .validate_for_domain(Fp8ExecutionDomain::DecodeOnly, &valid_sites, expected, true)
+                .is_err()
+        );
     }
 }

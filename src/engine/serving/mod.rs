@@ -617,6 +617,7 @@ fn warm_serving_path(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase: crate::precision::ExecutionPhase::MixedPrefillDecode,
         },
     )?;
     let sampled = ops::argmax_rows_bf16(&engine.runtime, &logits)?;

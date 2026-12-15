@@ -92,6 +92,7 @@ fn prefill_cache(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase: crate::precision::ExecutionPhase::PurePrefill,
         },
     )?;
     Ok(cache)
@@ -139,6 +140,7 @@ fn run_pass(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase: crate::precision::ExecutionPhase::PureDecode,
         };
 
         let gpu_started = runtime.record_timing_event()?;
@@ -282,6 +284,7 @@ fn expanded_multibatch_cuda_graphs_exact_parity() -> Result<()> {
                     segment_offsets: &segment_offsets,
                     segment_slots: &request_slots,
                     output_rows: &request_slots,
+                    execution_phase: crate::precision::ExecutionPhase::PureDecode,
                 };
                 let gpu_started = runtime.record_timing_event()?;
                 let submit_started = Instant::now();
@@ -349,6 +352,7 @@ fn expanded_multibatch_cuda_graphs_exact_parity() -> Result<()> {
                     segment_offsets: &segment_offsets,
                     segment_slots: &request_slots,
                     output_rows: &request_slots,
+                    execution_phase: crate::precision::ExecutionPhase::PureDecode,
                 };
                 let (logits, _) = model
                     .try_forward_ragged_decode_logits(&runtime, &mut cache, &mut executor, &input)?
