@@ -80,6 +80,9 @@ pub struct AdmissionDiagnostics {
     pub regime_scale_bits: [AtomicU64; crate::scheduler::DecodeRegime::COUNT],
     pub regime_samples: [AtomicU64; crate::scheduler::DecodeRegime::COUNT],
     pub regime_mean_err_bits: [AtomicU64; crate::scheduler::DecodeRegime::COUNT],
+    pub prefill_regime_scale_bits: [AtomicU64; crate::scheduler::PrefillRegime::COUNT],
+    pub prefill_regime_samples: [AtomicU64; crate::scheduler::PrefillRegime::COUNT],
+    pub prefill_regime_mean_err_bits: [AtomicU64; crate::scheduler::PrefillRegime::COUNT],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +146,9 @@ impl AdmissionDiagnostics {
             regime_scale_bits: std::array::from_fn(|_| AtomicU64::new(one_bits)),
             regime_samples: std::array::from_fn(|_| AtomicU64::new(0)),
             regime_mean_err_bits: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefill_regime_scale_bits: std::array::from_fn(|_| AtomicU64::new(one_bits)),
+            prefill_regime_samples: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefill_regime_mean_err_bits: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -163,13 +169,30 @@ impl AdmissionDiagnostics {
             "long_high_batch",
             "large_batch_short",
         ];
-        let mut regime_calibration = Vec::with_capacity(names.len());
+        let mut regime_calibration =
+            Vec::with_capacity(names.len() + crate::scheduler::PrefillRegime::COUNT);
         for (i, name) in names.iter().enumerate() {
             let samples = self.regime_samples[i].load(Ordering::Relaxed);
             let scale = f64::from_bits(self.regime_scale_bits[i].load(Ordering::Relaxed));
             let err = f64::from_bits(self.regime_mean_err_bits[i].load(Ordering::Relaxed));
             regime_calibration.push(RegimeCalibrationSnapshot {
                 regime: name,
+                scale,
+                samples,
+                mean_abs_err_ms: (samples > 0).then_some(err),
+            });
+        }
+        for regime in [
+            crate::scheduler::PrefillRegime::PurePrefill,
+            crate::scheduler::PrefillRegime::MixedPrefillDecode,
+        ] {
+            let i = regime as usize;
+            let samples = self.prefill_regime_samples[i].load(Ordering::Relaxed);
+            let scale = f64::from_bits(self.prefill_regime_scale_bits[i].load(Ordering::Relaxed));
+            let err =
+                f64::from_bits(self.prefill_regime_mean_err_bits[i].load(Ordering::Relaxed));
+            regime_calibration.push(RegimeCalibrationSnapshot {
+                regime: regime.name(),
                 scale,
                 samples,
                 mean_abs_err_ms: (samples > 0).then_some(err),
@@ -445,6 +468,7 @@ impl Engine {
         );
         let model_cfg = self.model.config();
         let mut config = ContinuousEngineConfig::from_cost_model(cost_model)?;
+        config.scheduler.prefill_precision = self.prefill_precision_mode();
         config.maximum_sequence_tokens = config
             .maximum_sequence_tokens
             .min(model_cfg.max_position_embeddings);

@@ -219,6 +219,7 @@ impl Engine {
             decode_bf16: CostCurve::new(decode_points.clone())?,
             decode_fp8: CostCurve::new(decode_points)?,
             prefill_bf16: CostCurve::new(prefill_points)?,
+            prefill_model: None,
             interactive_prompt_limit,
             ttft_slo_ms: 400.0,
             tpot_slo_ms: 50.0,

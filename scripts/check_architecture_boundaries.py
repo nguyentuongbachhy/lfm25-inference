@@ -25,7 +25,7 @@ ALLOWED_DEPS = {
     "cuda": {"tensor"},
     "weights": {"cuda", "tensor"},
     "cache": {"cuda", "tensor"},
-    "scheduler": {"cuda", "tensor"},
+    "scheduler": {"cuda", "precision", "tensor"},
     "ops": {"cache", "cuda", "precision", "tensor"},
     "generation": {"cuda", "ops", "tensor", "tokenizer"},
     "model": {"cache", "config", "cuda", "ops", "precision", "scheduler", "tensor", "weights"},

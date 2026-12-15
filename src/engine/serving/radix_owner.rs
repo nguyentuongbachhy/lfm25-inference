@@ -223,16 +223,25 @@ pub(super) fn run_owner_radix(
         let scheduler_started = Instant::now();
         let now_us = monotonic_us();
         work.clear();
-        let (predicted_step_ms, decode_regime, is_pure_decode_step) = {
+        let (predicted_step_ms, decode_regime, prefill_regime, is_pure_decode_step) = {
             let plan = scheduler.schedule(&slots, now_us);
             work.extend_from_slice(plan.work());
             (
                 plan.predicted_ms,
                 plan.decode_regime,
+                plan.prefill_regime,
                 plan.decode_count > 0 && plan.prefill_tokens == 0,
             )
         };
-        split_prefill_at_reusable_boundary(&mut work, &slots, engine.config.kv_page_size.value())?;
+        let split_truncated = if config.prefix_cache_enabled {
+            split_prefill_at_reusable_boundary(
+                &mut work,
+                &slots,
+                engine.config.kv_page_size.value(),
+            )?
+        } else {
+            false
+        };
         if work.is_empty() {
             thread::sleep(Duration::from_micros(100));
             continue;
@@ -558,6 +567,10 @@ pub(super) fn run_owner_radix(
         };
         if is_pure_decode_step {
             scheduler.observe_step_latency(decode_regime, predicted_step_ms, gpu_ms);
+        } else if !split_truncated
+            && let Some(p_regime) = prefill_regime
+        {
+            scheduler.observe_prefill_step_latency(p_regime, predicted_step_ms, gpu_ms);
         }
         let sampled = if any_row_emits {
             sampled_host
@@ -579,6 +592,7 @@ pub(super) fn run_owner_radix(
             .misses
             .saturating_sub(fp8_pool_started.misses);
         let token_ready = Instant::now();
+        let token_ready_us = monotonic_us();
         let step_ms = token_ready.duration_since(step_started).as_secs_f64() * 1000.0;
         if config.trace_steps
             && work
@@ -674,10 +688,10 @@ pub(super) fn run_owner_radix(
                 client_dropped = true;
             }
             if !eos && !length && !client_dropped {
-                request.push_token(token, now_us, config.scheduler.tpot_slo_us)?;
+                request.push_token(token, token_ready_us, config.scheduler.tpot_slo_us)?;
             } else {
                 if !eos {
-                    request.push_token(token, now_us, config.scheduler.tpot_slo_us)?;
+                    request.push_token(token, token_ready_us, config.scheduler.tpot_slo_us)?;
                 }
                 finished.push((
                     slot,
@@ -737,6 +751,29 @@ pub(super) fn run_owner_radix(
             diag.regime_mean_err_bits[idx].store(
                 scheduler
                     .mean_prediction_error_ms(regime)
+                    .unwrap_or(0.0)
+                    .to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+        for p_regime in [
+            crate::scheduler::PrefillRegime::PurePrefill,
+            crate::scheduler::PrefillRegime::MixedPrefillDecode,
+        ] {
+            let idx = p_regime as usize;
+            diag.prefill_regime_scale_bits[idx].store(
+                scheduler
+                    .online_prefill_latency_scale(p_regime)
+                    .to_bits(),
+                Ordering::Relaxed,
+            );
+            diag.prefill_regime_samples[idx].store(
+                scheduler.prefill_regime_samples(p_regime),
+                Ordering::Relaxed,
+            );
+            diag.prefill_regime_mean_err_bits[idx].store(
+                scheduler
+                    .mean_prefill_prediction_error_ms(p_regime)
                     .unwrap_or(0.0)
                     .to_bits(),
                 Ordering::Relaxed,
@@ -967,7 +1004,8 @@ fn split_prefill_at_reusable_boundary(
     work: &mut [ScheduledWork],
     slots: &RequestSlots,
     page_size: usize,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut truncated = false;
     for item in work {
         let ScheduledWork::Prefill { slot, tokens } = item else {
             continue;
@@ -985,9 +1023,10 @@ fn split_prefill_at_reusable_boundary(
         let scheduled_end = request.prefilled.saturating_add(*tokens);
         if scheduled_end > reusable_limit {
             *tokens = reusable_limit - request.prefilled;
+            truncated = true;
         }
     }
-    Ok(())
+    Ok(truncated)
 }
 
 fn reject_request(request: PreparedRequest, error: ServingError) {
@@ -1138,18 +1177,49 @@ fn admit_request_radix(
     let remaining_prompt = request.token_ids.len().saturating_sub(prefix_tokens);
 
     let mut decode_count = 1usize;
+    let mut active_decodes_now = 0usize;
+    let mut active_decode_ctx_sum = 0usize;
     let mut maximum_context = total;
     let mut total_attended_tokens = total;
-    let mut predicted_prefill_queue_ms = config.cost_model.predict_prefill_ms(remaining_prompt);
     for state in slots.entries() {
         if state.phase == RequestPhase::Decoding {
             let len = state.tokens().len();
             decode_count = decode_count.saturating_add(1);
+            active_decodes_now = active_decodes_now.saturating_add(1);
+            active_decode_ctx_sum = active_decode_ctx_sum.saturating_add(len);
             maximum_context = maximum_context.max(len);
             total_attended_tokens = total_attended_tokens.saturating_add(len);
-        } else if state.phase == RequestPhase::QueuedPrefill {
+        }
+    }
+    let avg_active_decode_ctx = active_decode_ctx_sum
+        .checked_div(active_decodes_now)
+        .unwrap_or(0);
+    let prefill_regime_for_admission = if active_decodes_now > 0 {
+        crate::scheduler::PrefillRegime::MixedPrefillDecode
+    } else {
+        crate::scheduler::PrefillRegime::PurePrefill
+    };
+    let prefill_online_scale =
+        scheduler.online_prefill_latency_scale(prefill_regime_for_admission);
+    let mut predicted_prefill_queue_ms = config.cost_model.predict_request_prefill_ms(
+        prefix_tokens,
+        remaining_prompt,
+        config.scheduler.maximum_prefill_tokens,
+        active_decodes_now,
+        avg_active_decode_ctx,
+        config.scheduler.prefill_precision,
+    ) * prefill_online_scale;
+    for state in slots.entries() {
+        if state.phase == RequestPhase::QueuedPrefill {
             let remaining = state.prompt_len.saturating_sub(state.prefilled);
-            predicted_prefill_queue_ms += config.cost_model.predict_prefill_ms(remaining);
+            predicted_prefill_queue_ms += config.cost_model.predict_request_prefill_ms(
+                state.prefilled,
+                remaining,
+                config.scheduler.maximum_prefill_tokens,
+                active_decodes_now,
+                avg_active_decode_ctx,
+                config.scheduler.prefill_precision,
+            ) * prefill_online_scale;
         }
     }
     let effective_context =
@@ -1353,6 +1423,7 @@ mod tests {
                 milliseconds: 20.0,
             }])
             .unwrap(),
+            prefill_model: None,
             interactive_prompt_limit: 2048,
             ttft_slo_ms: 10_000.0,
             tpot_slo_ms: 100.0,
@@ -1391,6 +1462,7 @@ mod tests {
                 ttft_slo_us: 10_000_000,
                 tpot_slo_us: 100_000,
                 fp8_decode: false,
+                prefill_precision: crate::precision::PrefillPrecisionMode::Bf16,
                 maximum_prefill_tokens: 64,
             },
             cost_model,
