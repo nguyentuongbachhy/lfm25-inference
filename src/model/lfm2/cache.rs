@@ -116,6 +116,9 @@ pub struct BatchModelCache {
     pub(super) is_contiguous_prefill: bool,
     pub(super) is_segmented_prefill: bool,
     pub(super) max_segment_tokens: usize,
+    pub(super) maximum_batch_tokens: usize,
+    pub(super) single_last_row_output: bool,
+    pub(super) prefill_workspace: Option<super::prefill_executor::PrefillWorkspace>,
 }
 
 impl BatchModelCache {
@@ -171,7 +174,34 @@ impl BatchModelCache {
             is_contiguous_prefill: false,
             is_segmented_prefill: false,
             max_segment_tokens: 0,
+            maximum_batch_tokens,
+            single_last_row_output: false,
+            prefill_workspace: None,
         })
+    }
+
+    pub(super) fn ensure_prefill_workspace(
+        &mut self,
+        runtime: &CudaRuntime,
+        config: &Lfm2Config,
+        needed_tokens: usize,
+    ) -> Result<()> {
+        let needs_alloc = match self.prefill_workspace.as_ref() {
+            Some(ws) => ws.capacity_tokens() < needed_tokens,
+            None => true,
+        };
+        if needs_alloc {
+            // Drop any smaller existing workspace first so peak VRAM never doubles.
+            self.prefill_workspace = None;
+            let default_floor = self.maximum_batch_tokens.min(576);
+            let target_tokens = needed_tokens.max(default_floor);
+            self.prefill_workspace = Some(super::prefill_executor::PrefillWorkspace::new(
+                runtime,
+                config,
+                target_tokens,
+            )?);
+        }
+        Ok(())
     }
 
     pub fn kv_precision(&self) -> KvPrecision {
@@ -278,6 +308,9 @@ impl BatchModelCache {
             "batch token/slot mismatch"
         );
         self.physical_slots_host.clear();
+        // Batch per-slot block-table uploads: track [first_dirty_page, end_dirty_page)
+        // per slot so a 2048-token prefill does 1 H2D copy instead of 128 tiny 4-byte copies.
+        let mut dirty_ranges: Vec<(usize, usize, usize)> = Vec::new();
         for (&position, &request_slot) in positions.iter().zip(request_slots) {
             let slot = usize::try_from(request_slot).context("request slot exceeds usize")?;
             ensure!(
@@ -309,12 +342,12 @@ impl BatchModelCache {
                 .map_err(anyhow::Error::new)?;
             if allocated > 0 {
                 let new_pages = target.div_ceil(self.page_size.value());
-                self.gpu_batch.update_block_table_range(
-                    runtime,
-                    slot,
-                    old_pages,
-                    &table[old_pages..new_pages],
-                )?;
+                if let Some(entry) = dirty_ranges.iter_mut().find(|e| e.0 == slot) {
+                    entry.1 = entry.1.min(old_pages);
+                    entry.2 = entry.2.max(new_pages);
+                } else {
+                    dirty_ranges.push((slot, old_pages, new_pages));
+                }
             }
             let logical_page = usize::try_from(position)? / self.page_size.value();
             let offset = usize::try_from(position)? % self.page_size.value();
@@ -325,6 +358,15 @@ impl BatchModelCache {
                 .context("physical KV slot overflow")?;
             self.physical_slots_host.push(i64::try_from(physical_slot)?);
             self.allocated_tokens[slot] = target;
+        }
+        for (slot, start_page, end_page) in dirty_ranges {
+            let table = self.block_tables.slot_mut(slot)?;
+            self.gpu_batch.update_block_table_range(
+                runtime,
+                slot,
+                start_page,
+                &table[start_page..end_page],
+            )?;
         }
         self.gpu_batch.update_step(
             runtime,
@@ -347,6 +389,7 @@ impl BatchModelCache {
         self.is_contiguous_prefill = false;
         self.is_segmented_prefill = false;
         self.max_segment_tokens = 0;
+        self.single_last_row_output = token_ids.len() == 1;
         self.prepare_tokens(runtime, token_ids, positions, request_slots)?;
         self.segment_offsets_host.clear();
         self.segment_slots_host.clear();
@@ -381,16 +424,14 @@ impl BatchModelCache {
         self.kernel_topology = topology;
         self.is_contiguous_prefill = topology == KernelTopology::ContiguousPrefill;
         self.is_segmented_prefill = topology == KernelTopology::SegmentedColdPrefill;
-        self.max_segment_tokens = if self.is_segmented_prefill {
-            input
-                .segment_offsets
-                .windows(2)
-                .map(|w| (w[1] - w[0]) as usize)
-                .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        self.max_segment_tokens = input
+            .segment_offsets
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0);
+        self.single_last_row_output = input.output_rows.len() == 1
+            && input.output_rows[0] as usize + 1 == input.token_ids.len();
         ensure!(
             input.segment_offsets.last().copied() == Some(u32::try_from(input.token_ids.len())?),
             "last segment offset must equal flattened token count"

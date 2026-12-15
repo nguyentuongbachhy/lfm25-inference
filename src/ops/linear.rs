@@ -26,13 +26,15 @@ pub(crate) fn quantize_weight_e4m3(
     Ok(output)
 }
 
-pub(crate) fn linear_fp8_e4m3(
+pub(crate) fn linear_fp8_e4m3_into(
     runtime: &CudaRuntime,
     x: &Tensor<bf16>,
     weight: &Tensor<u8>,
     activation_scale: ScalarScale,
     weight_scale: ScalarScale,
-) -> Result<Tensor<bf16>> {
+    quantized_input: &mut Tensor<u8>,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
     ensure!(x.rank() >= 1, "FP8 linear input must have rank >= 1");
     ensure!(weight.rank() == 2, "FP8 linear weight must have rank 2");
     ensure!(
@@ -47,7 +49,7 @@ pub(crate) fn linear_fp8_e4m3(
     let last = output_dims.len() - 1;
     output_dims[last] = n;
 
-    let mut quantized_input = runtime.alloc_fp8(x.shape().clone())?;
+    quantized_input.set_logical_shape(x.shape().clone())?;
     unsafe {
         runtime.kernels().fp8_quantize().launch_bf16_e4m3(
             runtime.stream(),
@@ -57,7 +59,7 @@ pub(crate) fn linear_fp8_e4m3(
             activation_scale.quantize_multiplier,
         )?;
     }
-    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    output.set_logical_shape(Shape::new(output_dims))?;
     unsafe {
         runtime.blaslt().linear_fp8_scaled(
             quantized_input.storage(),
@@ -73,16 +75,264 @@ pub(crate) fn linear_fp8_e4m3(
             },
         )?;
     }
+    Ok(())
+}
+
+pub(crate) fn linear_fp8_e4m3(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    weight: &Tensor<u8>,
+    activation_scale: ScalarScale,
+    weight_scale: ScalarScale,
+) -> Result<Tensor<bf16>> {
+    ensure!(x.rank() >= 1, "FP8 linear input must have rank >= 1");
+    ensure!(weight.rank() == 2, "FP8 linear weight must have rank 2");
+    let n = weight.dims()[0];
+    let mut output_dims = x.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    let mut quantized_input = runtime.alloc_fp8(x.shape().clone())?;
+    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    linear_fp8_e4m3_into(
+        runtime,
+        x,
+        weight,
+        activation_scale,
+        weight_scale,
+        &mut quantized_input,
+        &mut output,
+    )?;
     Ok(output)
 }
 
-pub(crate) fn linear_fp8_e4m3_from_fp8(
+pub(crate) fn quantize_weight_mxfp8_block32(
+    runtime: &CudaRuntime,
+    weight: &Tensor<bf16>,
+) -> Result<(Tensor<u8>, Tensor<u8>)> {
+    ensure!(weight.rank() == 2, "MXFP8 weight must have rank 2");
+    let n = weight.dims()[0];
+    let k = weight.dims()[1];
+    ensure!(n > 0 && k > 0 && k.is_multiple_of(32), "invalid MXFP8 weight shape {:?}", weight.dims());
+    let scale_len = crate::cuda::mxfp8_scale_storage_len(n, k)?;
+    let mut data = runtime.alloc_uninit::<u8>(weight.shape().clone())?;
+    let mut scales = runtime.zeros::<u8>(Shape::new([scale_len]))?;
+    unsafe {
+        runtime.kernels().fp8_quantize().launch_bf16_mxfp8_vec32(
+            runtime.stream(),
+            weight.storage(),
+            data.storage_mut(),
+            scales.storage_mut(),
+            n,
+            k,
+        )?;
+    }
+    Ok((data, scales))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_mxfp8_prequantized_into(
+    runtime: &CudaRuntime,
+    quantized_input: &Tensor<u8>,
+    act_scales: &Tensor<u8>,
+    weight_data: &Tensor<u8>,
+    weight_scales: &Tensor<u8>,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
+    ensure!(
+        quantized_input.rank() >= 1,
+        "MXFP8 linear input must have rank >= 1"
+    );
+    ensure!(weight_data.rank() == 2, "MXFP8 linear weight must have rank 2");
+    let k = quantized_input.dims()[quantized_input.rank() - 1];
+    let n = weight_data.dims()[0];
+    ensure!(weight_data.dims()[1] == k, "MXFP8 linear K mismatch");
+    ensure!(k.is_multiple_of(32), "MXFP8 K must be divisible by 32");
+    let m = quantized_input.numel() / k;
+    let mut output_dims = quantized_input.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    output.set_logical_shape(Shape::new(output_dims))?;
+    unsafe {
+        let _ = runtime.blaslt().linear_mxfp8_block32(
+            quantized_input.storage(),
+            act_scales.storage(),
+            weight_data.storage(),
+            weight_scales.storage(),
+            output.storage_mut(),
+            m,
+            n,
+            k,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_mxfp8_block32_into(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    weight_data: &Tensor<u8>,
+    weight_scales: &Tensor<u8>,
+    quantized_input: &mut Tensor<u8>,
+    act_scales: &mut Tensor<u8>,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
+    ensure!(x.rank() >= 1, "MXFP8 linear input must have rank >= 1");
+    ensure!(weight_data.rank() == 2, "MXFP8 linear weight must have rank 2");
+    let k = x.dims()[x.rank() - 1];
+    ensure!(weight_data.dims()[1] == k, "MXFP8 linear K mismatch");
+    ensure!(k.is_multiple_of(32), "MXFP8 K must be divisible by 32");
+    let m = x.numel() / k;
+    let act_scale_len = crate::cuda::mxfp8_scale_storage_len(m, k)?;
+    quantized_input.set_logical_shape(x.shape().clone())?;
+    act_scales.set_logical_shape(Shape::new([act_scale_len]))?;
+    if !m.is_multiple_of(128) || !k.is_multiple_of(128) {
+        let mut view = act_scales
+            .storage_mut()
+            .try_slice_mut(0..act_scale_len)
+            .ok_or_else(|| anyhow::anyhow!("MXFP8 act scale slice invalid"))?;
+        runtime.stream().memset_zeros(&mut view)?;
+    }
+    unsafe {
+        runtime.kernels().fp8_quantize().launch_bf16_mxfp8_vec32(
+            runtime.stream(),
+            x.storage(),
+            quantized_input.storage_mut(),
+            act_scales.storage_mut(),
+            m,
+            k,
+        )?;
+    }
+    linear_mxfp8_prequantized_into(
+        runtime,
+        quantized_input,
+        act_scales,
+        weight_data,
+        weight_scales,
+        output,
+    )
+}
+
+pub(crate) fn linear_mxfp8_block32(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    weight_data: &Tensor<u8>,
+    weight_scales: &Tensor<u8>,
+) -> Result<Tensor<bf16>> {
+    ensure!(x.rank() >= 1, "MXFP8 linear input must have rank >= 1");
+    ensure!(weight_data.rank() == 2, "MXFP8 linear weight must have rank 2");
+    let k = x.dims()[x.rank() - 1];
+    let n = weight_data.dims()[0];
+    let m = x.numel() / k;
+    let mut output_dims = x.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    let act_scale_len = crate::cuda::mxfp8_scale_storage_len(m, k)?;
+    let mut quantized_input = runtime.alloc_fp8(x.shape().clone())?;
+    let mut act_scales = runtime.alloc_fp8(Shape::new([act_scale_len]))?;
+    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    linear_mxfp8_block32_into(
+        runtime,
+        x,
+        weight_data,
+        weight_scales,
+        &mut quantized_input,
+        &mut act_scales,
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_fp8_e4m3_dynamic_into(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    weight: &Tensor<u8>,
+    weight_scale: ScalarScale,
+    quantized_input: &mut Tensor<u8>,
+    amax_scratch: &mut Tensor<u32>,
+    act_dequant_scale: &mut Tensor<f32>,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
+    ensure!(x.rank() >= 1, "dynamic FP8 linear input must have rank >= 1");
+    ensure!(weight.rank() == 2, "dynamic FP8 linear weight must have rank 2");
+    ensure!(
+        x.numel() > 0 && weight.numel() > 0,
+        "dynamic FP8 linear does not support empty tensors"
+    );
+    let k = x.dims()[x.rank() - 1];
+    let n = weight.dims()[0];
+    ensure!(weight.dims()[1] == k, "dynamic FP8 linear K mismatch");
+    let m = x.numel() / k;
+    let mut output_dims = x.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+
+    quantized_input.set_logical_shape(x.shape().clone())?;
+    unsafe {
+        runtime.kernels().fp8_quantize().launch_bf16_e4m3_dynamic(
+            runtime.stream(),
+            x.storage(),
+            quantized_input.storage_mut(),
+            amax_scratch.storage_mut(),
+            act_dequant_scale.storage_mut(),
+            x.numel(),
+        )?;
+    }
+    output.set_logical_shape(Shape::new(output_dims))?;
+    unsafe {
+        runtime.blaslt().linear_fp8_dynamic_a_scale(
+            quantized_input.storage(),
+            act_dequant_scale.storage(),
+            weight.storage(),
+            weight_scale.dequantize_multiplier,
+            output.storage_mut(),
+            m,
+            n,
+            k,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn linear_fp8_e4m3_dynamic(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    weight: &Tensor<u8>,
+    weight_scale: ScalarScale,
+) -> Result<Tensor<bf16>> {
+    ensure!(x.rank() >= 1, "dynamic FP8 linear input must have rank >= 1");
+    ensure!(weight.rank() == 2, "dynamic FP8 linear weight must have rank 2");
+    let n = weight.dims()[0];
+    let mut output_dims = x.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    let mut quantized_input = runtime.alloc_fp8(x.shape().clone())?;
+    let mut amax_scratch = runtime.alloc_u32(Shape::new([1]))?;
+    let mut act_dequant_scale = runtime.alloc_uninit::<f32>(Shape::new([1]))?;
+    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    linear_fp8_e4m3_dynamic_into(
+        runtime,
+        x,
+        weight,
+        weight_scale,
+        &mut quantized_input,
+        &mut amax_scratch,
+        &mut act_dequant_scale,
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+pub(crate) fn linear_fp8_e4m3_from_fp8_into(
     runtime: &CudaRuntime,
     quantized_input: &Tensor<u8>,
     weight: &Tensor<u8>,
     activation_scale: ScalarScale,
     weight_scale: ScalarScale,
-) -> Result<Tensor<bf16>> {
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
     ensure!(
         quantized_input.rank() >= 1,
         "FP8 linear input must have rank >= 1"
@@ -99,8 +349,7 @@ pub(crate) fn linear_fp8_e4m3_from_fp8(
     let mut output_dims = quantized_input.dims().to_vec();
     let last = output_dims.len() - 1;
     output_dims[last] = n;
-
-    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    output.set_logical_shape(Shape::new(output_dims))?;
     unsafe {
         runtime.blaslt().linear_fp8_scaled(
             quantized_input.storage(),
@@ -116,6 +365,34 @@ pub(crate) fn linear_fp8_e4m3_from_fp8(
             },
         )?;
     }
+    Ok(())
+}
+
+pub(crate) fn linear_fp8_e4m3_from_fp8(
+    runtime: &CudaRuntime,
+    quantized_input: &Tensor<u8>,
+    weight: &Tensor<u8>,
+    activation_scale: ScalarScale,
+    weight_scale: ScalarScale,
+) -> Result<Tensor<bf16>> {
+    ensure!(
+        quantized_input.rank() >= 1,
+        "FP8 linear input must have rank >= 1"
+    );
+    ensure!(weight.rank() == 2, "FP8 linear weight must have rank 2");
+    let n = weight.dims()[0];
+    let mut output_dims = quantized_input.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    linear_fp8_e4m3_from_fp8_into(
+        runtime,
+        quantized_input,
+        weight,
+        activation_scale,
+        weight_scale,
+        &mut output,
+    )?;
     Ok(output)
 }
 

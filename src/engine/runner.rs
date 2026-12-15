@@ -161,6 +161,45 @@ impl Engine {
         Ok(enabled)
     }
 
+    /// Configures an opt-in M33-validated prefill precision mode (`bf16` default).
+    pub fn install_prefill_precision(
+        &mut self,
+        mode: crate::precision::PrefillPrecisionMode,
+    ) -> Result<usize> {
+        use crate::precision::PrefillPrecisionMode;
+        match mode {
+            PrefillPrecisionMode::Bf16 => {
+                self.model.clear_prefill_precision();
+                Ok(0)
+            }
+            PrefillPrecisionMode::Fp8Frontier => {
+                self.model.enable_prefill_fp8_frontier_from_decode(32, true)
+            }
+            PrefillPrecisionMode::Mxfp8Mlp => self
+                .model
+                .install_prefill_mxfp8(&self.runtime, 32, true, |site| site.contains(".mlp.")),
+            PrefillPrecisionMode::Mxfp8All => self
+                .model
+                .install_prefill_mxfp8(&self.runtime, 32, true, |_| true),
+        }
+    }
+
+    pub fn prefill_precision_mode(&self) -> crate::precision::PrefillPrecisionMode {
+        use crate::precision::{PrefillPrecisionMode, WeightPrecision};
+        let policy = self.model.execution_precision_policy();
+        match policy.prefill.weight_precision {
+            WeightPrecision::Bf16 => PrefillPrecisionMode::Bf16,
+            WeightPrecision::SelectiveFp8E4M3 => PrefillPrecisionMode::Fp8Frontier,
+            WeightPrecision::SelectiveMxfp8Block32 => {
+                if self.model.resident_weight_bytes() > 3_150_000_000 {
+                    PrefillPrecisionMode::Mxfp8All
+                } else {
+                    PrefillPrecisionMode::Mxfp8Mlp
+                }
+            }
+        }
+    }
+
 
     pub fn generate(&self, prompt: &str, options: GenerationOptions) -> Result<GenerationResult> {
         self.generate_impl(prompt, options, false)

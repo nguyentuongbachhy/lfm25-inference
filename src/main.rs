@@ -22,6 +22,7 @@ mod cli {
         engine::{Engine, EngineConfig, GenerationOptions},
         generation::SamplingConfig,
         model::DecodeProfileMode,
+        precision::PrefillPrecisionMode,
         scheduler, server,
     };
 
@@ -51,6 +52,7 @@ mod cli {
         device: usize,
         page_size: KvPageSize,
         kv_precision: KvPrecision,
+        prefill_precision: PrefillPrecisionMode,
         temperature: f32,
         top_k: usize,
         repetition_penalty: f32,
@@ -96,6 +98,7 @@ mod cli {
             let mut device = 0usize;
             let mut page_size = KvPageSize::P16;
             let mut kv_precision = KvPrecision::from_env();
+            let mut prefill_precision = PrefillPrecisionMode::from_env()?;
             let mut temperature = 0.0f32;
             let mut top_k = 50usize;
             let mut repetition_penalty = 1.0f32;
@@ -243,6 +246,12 @@ mod cli {
                     }
                     "--kv-bf16" => {
                         kv_precision = KvPrecision::Bf16;
+                    }
+                    "--prefill-precision" => {
+                        prefill_precision = PrefillPrecisionMode::parse(&next_value(
+                            &mut args,
+                            "--prefill-precision",
+                        )?)?;
                     }
                     "--temperature" => {
                         temperature = next_value(&mut args, "--temperature")?
@@ -410,6 +419,7 @@ mod cli {
                 device,
                 page_size,
                 kv_precision,
+                prefill_precision,
                 temperature,
                 top_k,
                 repetition_penalty,
@@ -448,7 +458,7 @@ mod cli {
     }
 
     fn usage() -> &'static str {
-        "Usage:\n  llm-inference --prompt TEXT [OPTIONS]\n  llm-inference --serve ADDRESS --hardware-profile PATH [OPTIONS]\n  llm-inference --calibrate-fp8 CORPUS --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --evaluate-fp8 POLICY --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --benchmark-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-batched-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-serving OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-hardware OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-load OUTPUT.json --hardware-profile PATH [OPTIONS]\n\nOptions:\n  --model PATH\n  --max-new-tokens N\n  --speculative-draft N\n  --fused-rms-fp8\n  --no-fused-rms-fp8\n  --fused-swiglu-fp8\n  --no-fused-swiglu-fp8\n  --metadata-scratch\n  --no-metadata-scratch\n  --device N\n  --page-size 16|32\n  --kv-fp8 / --kv-bf16\n  --hardware-profile PATH\n  --fp8-policy PATH\n  --no-fp8-policy / --bf16\n  --benchmark-output PATH\n  --benchmark-pairs 20..30\n  --evaluation-output PATH\n  --profile-decode coarse|detailed\n  --profile-warmup-steps N\n  --profile-steps N\n  --profile-output PATH\n  --temperature FLOAT\n  --top-k N\n  --repetition-penalty FLOAT\n  --seed N\n  --calibration-output PATH\n  --calibration-max-sequences N\n  --calibration-max-tokens N\n  --fp8-eval-corpus PATH\n  --fp8-eval-sequences N\n  --fp8-eval-max-tokens N"
+        "Usage:\n  llm-inference --prompt TEXT [OPTIONS]\n  llm-inference --serve ADDRESS --hardware-profile PATH [OPTIONS]\n  llm-inference --calibrate-fp8 CORPUS --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --evaluate-fp8 POLICY --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --benchmark-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-batched-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-serving OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-hardware OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-load OUTPUT.json --hardware-profile PATH [OPTIONS]\n\nOptions:\n  --model PATH\n  --max-new-tokens N\n  --speculative-draft N\n  --fused-rms-fp8\n  --no-fused-rms-fp8\n  --fused-swiglu-fp8\n  --no-fused-swiglu-fp8\n  --metadata-scratch\n  --no-metadata-scratch\n  --device N\n  --page-size 16|32\n  --kv-fp8 / --kv-bf16\n  --prefill-precision bf16|fp8-frontier|mxfp8-mlp|mxfp8-all\n  --hardware-profile PATH\n  --fp8-policy PATH\n  --no-fp8-policy / --bf16\n  --benchmark-output PATH\n  --benchmark-pairs 20..30\n  --evaluation-output PATH\n  --profile-decode coarse|detailed\n  --profile-warmup-steps N\n  --profile-steps N\n  --profile-output PATH\n  --temperature FLOAT\n  --top-k N\n  --repetition-penalty FLOAT\n  --seed N\n  --calibration-output PATH\n  --calibration-max-sequences N\n  --calibration-max-tokens N\n  --fp8-eval-corpus PATH\n  --fp8-eval-sequences N\n  --fp8-eval-max-tokens N"
     }
 
     pub(super) fn run() -> Result<()> {
@@ -489,6 +499,14 @@ mod cli {
                     enabled
                 );
             }
+        }
+        if args.prefill_precision != PrefillPrecisionMode::Bf16 {
+            let enabled = engine.install_prefill_precision(args.prefill_precision)?;
+            eprintln!(
+                "installed opt-in prefill precision {} with {} enabled sites",
+                args.prefill_precision.as_str(),
+                enabled
+            );
         }
         if let Some(policy) = &args.benchmark_fp8 {
             let enabled = engine.install_fp8_policy(policy)?;

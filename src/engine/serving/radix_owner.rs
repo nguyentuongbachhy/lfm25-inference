@@ -347,199 +347,225 @@ pub(super) fn run_owner_radix(
             execution_phase,
         };
 
-        let mut fallback_sampled;
-        let sampled = if !needs_custom_sampling {
-            match engine.model.try_forward_ragged_decode(
-                &engine.runtime,
-                &mut cache,
-                &mut decode_executor,
-                &input,
-            )? {
-                Some(sampled) => sampled,
-                None => {
-                    let logits =
-                        engine
-                            .model
-                            .forward_ragged_batch(&engine.runtime, &mut cache, input)?;
-                    fallback_sampled = ops::argmax_rows_bf16(&engine.runtime, &logits)?;
-                    &fallback_sampled
-                }
-            }
-        } else {
-            let mut fallback_logits;
-            let (logits_mut, sampled_mut) = match engine.model.try_forward_ragged_decode_logits(
-                &engine.runtime,
-                &mut cache,
-                &mut decode_executor,
-                &input,
-            )? {
-                Some((logits, sampled)) => (logits, sampled),
-                None => {
-                    fallback_logits =
-                        engine
-                            .model
-                            .forward_ragged_batch(&engine.runtime, &mut cache, input)?;
-                    fallback_sampled = engine
-                        .runtime
-                        .alloc_u32(crate::tensor::Shape::new([work.len()]))?;
-                    (&mut fallback_logits, &mut fallback_sampled)
-                }
-            };
+        let any_row_emits = work.iter().any(|item| match *item {
+            ScheduledWork::Decode { .. } => true,
+            ScheduledWork::Prefill { slot, tokens } => slots
+                .get(slot)
+                .is_ok_and(|req| req.prefilled.saturating_add(tokens) >= req.prompt_len),
+        });
 
-            if has_grammar_row {
-                let vocab = grammar_vocab
-                    .as_ref()
-                    .expect("grammar vocab initialized above");
-                let words = vocab.mask_words();
-                mask_flags.clear();
-                mask_bits.resize(work.len() * words, 0u32);
-                for (row, item) in work.iter().enumerate() {
-                    let slot = match *item {
-                        ScheduledWork::Decode { slot } | ScheduledWork::Prefill { slot, .. } => {
-                            slot
-                        }
-                    };
-                    let state = &responses[slot.0 as usize];
-                    // Only mask rows that will emit a token on this step (decode or final prefill chunk).
-                    let will_emit = match *item {
-                        ScheduledWork::Decode { .. } => true,
-                        ScheduledWork::Prefill { tokens, .. } => {
-                            let req = slots.get(slot)?;
-                            req.prefilled.saturating_add(tokens) >= req.prompt_len
-                        }
-                    };
-                    if will_emit && let Some(grammar) = &state.grammar {
-                        mask_flags.push(1);
-                        let row_slice = &mut mask_bits[row * words..(row + 1) * words];
-                        vocab.fill_allowed_mask(grammar, row_slice);
-                    } else {
-                        mask_flags.push(0);
+        let mut fallback_sampled;
+        let (submit_cpu_ms, gpu_ms, d2h_ms) = if !any_row_emits {
+            engine.model.forward_ragged_batch_no_logits(
+                &engine.runtime,
+                &mut cache,
+                input,
+            )?;
+            engine.runtime.record_into_timing_event(&gpu_finished_ev)?;
+            let submit_cpu_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
+            let gpu_ms = engine
+                .runtime
+                .elapsed_ms(&gpu_started_ev, &gpu_finished_ev)?;
+            (submit_cpu_ms, gpu_ms, 0.0)
+        } else {
+            let sampled = if !needs_custom_sampling {
+                match engine.model.try_forward_ragged_decode(
+                    &engine.runtime,
+                    &mut cache,
+                    &mut decode_executor,
+                    &input,
+                )? {
+                    Some(sampled) => sampled,
+                    None => {
+                        let logits = engine.model.forward_ragged_batch(
+                            &engine.runtime,
+                            &mut cache,
+                            input,
+                        )?;
+                        fallback_sampled = ops::argmax_rows_bf16(&engine.runtime, &logits)?;
+                        &fallback_sampled
                     }
                 }
-                if mask_flags.iter().any(|&f| f != 0) {
-                    sampling_workspace.apply_logit_mask_bf16_inplace(
-                        &engine.runtime,
-                        logits_mut,
-                        &mask_bits,
-                        &mask_flags,
-                        words,
-                    )?;
-                }
-            }
-
-            let all_emitting_greedy = work.iter().all(|item| {
-                let (slot, will_emit) = match *item {
-                    ScheduledWork::Decode { slot } => (slot, true),
-                    ScheduledWork::Prefill { slot, tokens } => {
-                        let ok = slots.get(slot).is_ok_and(|req| {
-                            req.prefilled.saturating_add(tokens) >= req.prompt_len
-                        });
-                        (slot, ok)
+            } else {
+                let mut fallback_logits;
+                let (logits_mut, sampled_mut) = match engine.model.try_forward_ragged_decode_logits(
+                    &engine.runtime,
+                    &mut cache,
+                    &mut decode_executor,
+                    &input,
+                )? {
+                    Some((logits, sampled)) => (logits, sampled),
+                    None => {
+                        fallback_logits = engine.model.forward_ragged_batch(
+                            &engine.runtime,
+                            &mut cache,
+                            input,
+                        )?;
+                        fallback_sampled = engine
+                            .runtime
+                            .alloc_u32(crate::tensor::Shape::new([work.len()]))?;
+                        (&mut fallback_logits, &mut fallback_sampled)
                     }
                 };
-                !will_emit || responses[slot.0 as usize].sampling.is_greedy()
-            });
 
-            if all_emitting_greedy {
-                // Specialized fast dispatch for greedy structured-JSON rows: skip general
-                // stochastic sampling kernel and use scratchless argmax directly.
-                ops::argmax_rows_bf16_into(&engine.runtime, logits_mut, sampled_mut)?;
-            } else {
-                sampling_temps.clear();
-                sampling_top_ks.clear();
-                sampling_top_ps.clear();
-                sampling_reps.clear();
-                sampling_rngs.clear();
-                sampling_hist_tokens.clear();
-                sampling_hist_offsets.clear();
-                sampling_hist_offsets.push(0);
-                let mut row_will_emit = Vec::with_capacity(work.len());
-                let vocab_size = engine.model.config().vocab_size;
-                for item in &work {
+                if has_grammar_row {
+                    let vocab = grammar_vocab
+                        .as_ref()
+                        .expect("grammar vocab initialized above");
+                    let words = vocab.mask_words();
+                    mask_flags.clear();
+                    mask_bits.resize(work.len() * words, 0u32);
+                    for (row, item) in work.iter().enumerate() {
+                        let slot = match *item {
+                            ScheduledWork::Decode { slot }
+                            | ScheduledWork::Prefill { slot, .. } => slot,
+                        };
+                        let state = &responses[slot.0 as usize];
+                        // Only mask rows that will emit a token on this step (decode or final prefill chunk).
+                        let will_emit = match *item {
+                            ScheduledWork::Decode { .. } => true,
+                            ScheduledWork::Prefill { tokens, .. } => {
+                                let req = slots.get(slot)?;
+                                req.prefilled.saturating_add(tokens) >= req.prompt_len
+                            }
+                        };
+                        if will_emit && let Some(grammar) = &state.grammar {
+                            mask_flags.push(1);
+                            let row_slice = &mut mask_bits[row * words..(row + 1) * words];
+                            vocab.fill_allowed_mask(grammar, row_slice);
+                        } else {
+                            mask_flags.push(0);
+                        }
+                    }
+                    if mask_flags.iter().any(|&f| f != 0) {
+                        sampling_workspace.apply_logit_mask_bf16_inplace(
+                            &engine.runtime,
+                            logits_mut,
+                            &mask_bits,
+                            &mask_flags,
+                            words,
+                        )?;
+                    }
+                }
+
+                let all_emitting_greedy = work.iter().all(|item| {
                     let (slot, will_emit) = match *item {
                         ScheduledWork::Decode { slot } => (slot, true),
                         ScheduledWork::Prefill { slot, tokens } => {
-                            let req = slots.get(slot)?;
-                            (slot, req.prefilled.saturating_add(tokens) >= req.prompt_len)
+                            let ok = slots.get(slot).is_ok_and(|req| {
+                                req.prefilled.saturating_add(tokens) >= req.prompt_len
+                            });
+                            (slot, ok)
                         }
                     };
-                    row_will_emit.push(will_emit);
-                    if !will_emit {
-                        sampling_temps.push(0.0);
-                        sampling_top_ks.push(0);
-                        sampling_top_ps.push(1.0);
-                        sampling_reps.push(1.0);
-                        sampling_rngs.push(0);
+                    !will_emit || responses[slot.0 as usize].sampling.is_greedy()
+                });
+
+                if all_emitting_greedy {
+                    // Specialized fast dispatch for greedy structured-JSON rows: skip general
+                    // stochastic sampling kernel and use scratchless argmax directly.
+                    ops::argmax_rows_bf16_into(&engine.runtime, logits_mut, sampled_mut)?;
+                } else {
+                    sampling_temps.clear();
+                    sampling_top_ks.clear();
+                    sampling_top_ps.clear();
+                    sampling_reps.clear();
+                    sampling_rngs.clear();
+                    sampling_hist_tokens.clear();
+                    sampling_hist_offsets.clear();
+                    sampling_hist_offsets.push(0);
+                    let mut row_will_emit = Vec::with_capacity(work.len());
+                    let vocab_size = engine.model.config().vocab_size;
+                    for item in &work {
+                        let (slot, will_emit) = match *item {
+                            ScheduledWork::Decode { slot } => (slot, true),
+                            ScheduledWork::Prefill { slot, tokens } => {
+                                let req = slots.get(slot)?;
+                                (slot, req.prefilled.saturating_add(tokens) >= req.prompt_len)
+                            }
+                        };
+                        row_will_emit.push(will_emit);
+                        if !will_emit {
+                            sampling_temps.push(0.0);
+                            sampling_top_ks.push(0);
+                            sampling_top_ps.push(1.0);
+                            sampling_reps.push(1.0);
+                            sampling_rngs.push(0);
+                            sampling_hist_offsets
+                                .push(u32::try_from(sampling_hist_tokens.len()).unwrap_or(u32::MAX));
+                            continue;
+                        }
+                        let state = &responses[slot.0 as usize];
+                        sampling_temps.push(state.sampling.temperature);
+                        sampling_top_ks.push(
+                            u32::try_from(state.sampling.top_k.min(vocab_size)).unwrap_or(u32::MAX),
+                        );
+                        sampling_top_ps.push(state.sampling.top_p);
+                        sampling_reps.push(state.sampling.repetition_penalty);
+                        sampling_rngs.push(state.rng_state);
+                        if state.sampling.repetition_penalty > 1.0 {
+                            let req = slots.get(slot)?;
+                            sampling_hist_tokens.extend_from_slice(req.tokens());
+                        }
                         sampling_hist_offsets
                             .push(u32::try_from(sampling_hist_tokens.len()).unwrap_or(u32::MAX));
-                        continue;
                     }
-                    let state = &responses[slot.0 as usize];
-                    sampling_temps.push(state.sampling.temperature);
-                    sampling_top_ks.push(
-                        u32::try_from(state.sampling.top_k.min(vocab_size)).unwrap_or(u32::MAX),
-                    );
-                    sampling_top_ps.push(state.sampling.top_p);
-                    sampling_reps.push(state.sampling.repetition_penalty);
-                    sampling_rngs.push(state.rng_state);
-                    if state.sampling.repetition_penalty > 1.0 {
-                        let req = slots.get(slot)?;
-                        sampling_hist_tokens.extend_from_slice(req.tokens());
-                    }
-                    sampling_hist_offsets
-                        .push(u32::try_from(sampling_hist_tokens.len()).unwrap_or(u32::MAX));
-                }
 
-                sampling_workspace.sample_rows_bf16_into(
-                    &engine.runtime,
-                    logits_mut,
-                    ops::BatchedSamplingParams {
-                        temperatures: &sampling_temps,
-                        top_ks: &sampling_top_ks,
-                        top_ps: &sampling_top_ps,
-                        repetition_penalties: &sampling_reps,
-                        history_tokens: &sampling_hist_tokens,
-                        history_offsets: &sampling_hist_offsets,
-                        rng_states: &mut sampling_rngs,
-                    },
-                    sampled_mut,
-                )?;
+                    sampling_workspace.sample_rows_bf16_into(
+                        &engine.runtime,
+                        logits_mut,
+                        ops::BatchedSamplingParams {
+                            temperatures: &sampling_temps,
+                            top_ks: &sampling_top_ks,
+                            top_ps: &sampling_top_ps,
+                            repetition_penalties: &sampling_reps,
+                            history_tokens: &sampling_hist_tokens,
+                            history_offsets: &sampling_hist_offsets,
+                            rng_states: &mut sampling_rngs,
+                        },
+                        sampled_mut,
+                    )?;
 
-                for (row, item) in work.iter().enumerate() {
-                    if !row_will_emit[row] {
-                        continue;
-                    }
-                    let slot = match *item {
-                        ScheduledWork::Decode { slot } | ScheduledWork::Prefill { slot, .. } => {
-                            slot
+                    for (row, item) in work.iter().enumerate() {
+                        if !row_will_emit[row] {
+                            continue;
                         }
-                    };
-                    responses[slot.0 as usize].rng_state = sampling_rngs[row];
+                        let slot = match *item {
+                            ScheduledWork::Decode { slot }
+                            | ScheduledWork::Prefill { slot, .. } => slot,
+                        };
+                        responses[slot.0 as usize].rng_state = sampling_rngs[row];
+                    }
                 }
-            }
-            &*sampled_mut
-        };
-        engine.runtime.record_into_timing_event(&gpu_finished_ev)?;
-        let submit_cpu_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
+                &*sampled_mut
+            };
+            engine.runtime.record_into_timing_event(&gpu_finished_ev)?;
+            let submit_cpu_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
 
-        enqueue_sampled_download(&engine, sampled, &mut sampled_host)?;
-        engine.runtime.record_into_timing_event(&copy_finished_ev)?;
-        // Synchronizing the copy-complete event waits for both model execution
-        // and the following D2H copy. The GPU-complete event is therefore ready
-        // when its interval is queried below, removing the host scheduling gap
-        // between the two operations without changing their measured boundaries.
-        let d2h_ms = engine
-            .runtime
-            .elapsed_ms(&gpu_finished_ev, &copy_finished_ev)?;
-        let gpu_ms = engine
-            .runtime
-            .elapsed_ms(&gpu_started_ev, &gpu_finished_ev)?;
+            enqueue_sampled_download(&engine, sampled, &mut sampled_host)?;
+            engine.runtime.record_into_timing_event(&copy_finished_ev)?;
+            // Synchronizing the copy-complete event waits for both model execution
+            // and the following D2H copy. The GPU-complete event is therefore ready
+            // when its interval is queried below, removing the host scheduling gap
+            // between the two operations without changing their measured boundaries.
+            let d2h_ms = engine
+                .runtime
+                .elapsed_ms(&gpu_finished_ev, &copy_finished_ev)?;
+            let gpu_ms = engine
+                .runtime
+                .elapsed_ms(&gpu_started_ev, &gpu_finished_ev)?;
+            (submit_cpu_ms, gpu_ms, d2h_ms)
+        };
         if is_pure_decode_step {
             scheduler.observe_step_latency(decode_regime, predicted_step_ms, gpu_ms);
         }
-        let sampled = sampled_host
-            .as_slice()
-            .context("failed to synchronize pinned token output")?;
+        let sampled = if any_row_emits {
+            sampled_host
+                .as_slice()
+                .context("failed to synchronize pinned token output")?
+        } else {
+            &[]
+        };
         let bf16_pool_finished = engine.runtime.bf16_pool_stats();
         let fp8_pool_finished = engine.runtime.fp8_pool_stats();
         let bf16_hits = bf16_pool_finished

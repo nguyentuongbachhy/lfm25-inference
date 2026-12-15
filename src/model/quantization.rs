@@ -15,6 +15,11 @@ pub(crate) struct Fp8LinearWeight {
     pub weight_scale: ScalarScale,
 }
 
+pub(crate) struct Mxfp8LinearWeight {
+    pub data: Arc<Tensor<u8>>,
+    pub scales: Arc<Tensor<u8>>,
+}
+
 pub(crate) fn policy_from_local_errors(
     report: &Fp8GemmErrorReport,
     name: impl Into<String>,

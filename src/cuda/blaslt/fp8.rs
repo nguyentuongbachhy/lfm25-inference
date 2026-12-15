@@ -371,7 +371,9 @@ impl Fp8MatmulPlan {
         // (e.g. lm_head M=64: 992 -> 380 us), avoiding any live-serving TTFT stall
         // on interactive batch sizes M <= 63.
         let weight_bytes = key.n.saturating_mul(key.k);
-        let tuned = candidates.len() <= 1 || key.m != 64 || weight_bytes < 64 * 1024 * 1024;
+        let tuned = candidates.len() <= 1
+            || (key.scale_mode == Fp8ScaleMode::Tensorwide
+                && (key.m != 64 || weight_bytes < 64 * 1024 * 1024));
         Ok(Self {
             desc,
             a_layout,
@@ -382,6 +384,19 @@ impl Fp8MatmulPlan {
             tuned,
             _scales: scales,
         })
+    }
+
+    pub(crate) fn set_scale_pointers(&self, a: u64, b: u64) -> Result<()> {
+        self.desc.set_scale_pointers(a, b)
+    }
+
+    pub(crate) fn restore_default_scales(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        let (a, b) = self._scales.device_pointers(stream);
+        self.desc.set_scale_pointers(a, b)
+    }
+
+    pub(crate) fn unit_b_scale_ptr(&self, stream: &Arc<CudaStream>) -> u64 {
+        self._scales.device_pointers(stream).1
     }
 
     pub(crate) fn desc(&self) -> sys::cublasLtMatmulDesc_t {

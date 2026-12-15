@@ -483,6 +483,7 @@ impl BlasLt {
         let plan = plans
             .get(&key)
             .ok_or_else(|| anyhow!("cuBLASLt FP8 plan missing after preparation"))?;
+        plan.restore_default_scales(&self.stream)?;
         let alpha = output_scale;
         let beta = 0.0f32;
         unsafe {
@@ -507,6 +508,174 @@ impl BlasLt {
             .context("cached cuBLASLt FP8 matmul failed")?;
         }
         Ok(())
+    }
+
+    /// Executes FP8 Tensorwide matmul using a GPU-resident `f32` activation dequantization scale
+    /// (`a_scale_dev`) combined with host `weight_dequant_scale` (`alpha`) — zero CPU-GPU sync.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn linear_fp8_dynamic_a_scale<X>(
+        &self,
+        x: &X,
+        a_scale_dev: &CudaSlice<f32>,
+        weight: &CudaSlice<u8>,
+        weight_dequant_scale: f32,
+        out: &mut CudaSlice<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()>
+    where
+        X: DevicePtr<u8>,
+    {
+        let key = Fp8MatmulKey::new(m, n, k, Fp8ScaleMode::Tensorwide)?;
+        ensure!(
+            weight_dequant_scale.is_finite() && weight_dequant_scale > 0.0,
+            "FP8 weight dequant scale must be finite and positive"
+        );
+        ensure!(!a_scale_dev.is_empty(), "FP8 dynamic a_scale_dev is empty");
+        self.ensure_fp8_plan(key)?;
+        self.stream
+            .context()
+            .bind_to_thread()
+            .context("failed to bind CUDA context for dynamic FP8 matmul")?;
+        let (x_ptr, _x_rec) = x.device_ptr(&self.stream);
+        let (a_scale_ptr, _as_rec) = a_scale_dev.device_ptr(&self.stream);
+        let (weight_ptr, _w_rec) = weight.device_ptr(&self.stream);
+        let (out_ptr, _o_rec) = out.device_ptr_mut(&self.stream);
+        let (workspace_ptr, _ws_rec) = self.workspace.device_ptr(&self.stream);
+
+        let plans = self
+            .fp8_plans
+            .read()
+            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+        let plan = plans
+            .get(&key)
+            .ok_or_else(|| anyhow!("cuBLASLt FP8 plan missing after preparation"))?;
+        let b_scale_ptr = plan.unit_b_scale_ptr(&self.stream);
+        plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
+        let alpha = weight_dequant_scale;
+        let beta = 0.0f32;
+        let status = unsafe {
+            result::matmul(
+                self.handle,
+                plan.desc(),
+                &alpha as *const f32 as *const c_void,
+                &beta as *const f32 as *const c_void,
+                x_ptr as *const c_void,
+                plan.a_layout(),
+                weight_ptr as *const c_void,
+                plan.b_layout(),
+                out_ptr as *const c_void,
+                plan.c_layout(),
+                out_ptr as *mut c_void,
+                plan.c_layout(),
+                plan.algo() as *const _,
+                workspace_ptr as *mut c_void,
+                self.workspace_size,
+                self.stream.cu_stream() as *mut _,
+            )
+        };
+        let _ = plan.restore_default_scales(&self.stream);
+        status.context("cached cuBLASLt dynamic-scale FP8 matmul failed")?;
+        Ok(())
+    }
+
+    /// Executes native Blackwell MXFP8 Block-32 matmul using swizzled UE8M0 scale tensors.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) unsafe fn linear_mxfp8_block32<X>(
+        &self,
+        x: &X,
+        a_scales: &CudaSlice<u8>,
+        weight: &CudaSlice<u8>,
+        b_scales: &CudaSlice<u8>,
+        out: &mut CudaSlice<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        autotune: bool,
+    ) -> Result<usize>
+    where
+        X: DevicePtr<u8>,
+    {
+        let key = Fp8MatmulKey::new(m, n, k, Fp8ScaleMode::Block32)?;
+        self.ensure_fp8_plan(key)?;
+        self.stream
+            .context()
+            .bind_to_thread()
+            .context("failed to bind CUDA context for MXFP8 matmul")?;
+        let (x_ptr, _x_rec) = x.device_ptr(&self.stream);
+        let (a_scale_ptr, _as_rec) = a_scales.device_ptr(&self.stream);
+        let (weight_ptr, _w_rec) = weight.device_ptr(&self.stream);
+        let (b_scale_ptr, _bs_rec) = b_scales.device_ptr(&self.stream);
+        let (out_ptr, _o_rec) = out.device_ptr_mut(&self.stream);
+        let (workspace_ptr, _ws_rec) = self.workspace.device_ptr(&self.stream);
+
+        if autotune && x_ptr != out_ptr && !stream_is_capturing(&self.stream) {
+            let mut plans = self
+                .fp8_plans
+                .write()
+                .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+            if let Some(plan) = plans.get_mut(&key)
+                && !plan.is_tuned()
+            {
+                plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
+                let best = unsafe {
+                    benchmark_best_algo(
+                        self.handle,
+                        &self.stream,
+                        plan.desc(),
+                        plan.a_layout(),
+                        plan.b_layout(),
+                        plan.c_layout(),
+                        plan.candidates(),
+                        1.0f32,
+                        x_ptr,
+                        weight_ptr,
+                        out_ptr,
+                        workspace_ptr,
+                        self.workspace_size,
+                    )
+                };
+                let chosen = best.unwrap_or(*plan.algo());
+                plan.set_tuned_algo(chosen);
+                let _ = plan.restore_default_scales(&self.stream);
+            }
+        }
+
+        let plans = self
+            .fp8_plans
+            .read()
+            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+        let plan = plans
+            .get(&key)
+            .ok_or_else(|| anyhow!("cuBLASLt MXFP8 plan missing after preparation"))?;
+        let num_candidates = plan.candidates().len();
+        plan.set_scale_pointers(a_scale_ptr, b_scale_ptr)?;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let status = unsafe {
+            result::matmul(
+                self.handle,
+                plan.desc(),
+                &alpha as *const f32 as *const c_void,
+                &beta as *const f32 as *const c_void,
+                x_ptr as *const c_void,
+                plan.a_layout(),
+                weight_ptr as *const c_void,
+                plan.b_layout(),
+                out_ptr as *const c_void,
+                plan.c_layout(),
+                out_ptr as *mut c_void,
+                plan.c_layout(),
+                plan.algo() as *const _,
+                workspace_ptr as *mut c_void,
+                self.workspace_size,
+                self.stream.cu_stream() as *mut _,
+            )
+        };
+        let _ = plan.restore_default_scales(&self.stream);
+        status.context("cached cuBLASLt MXFP8 Block32 matmul failed")?;
+        Ok(num_candidates)
     }
 
     #[cfg(test)]

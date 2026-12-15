@@ -32,6 +32,7 @@ pub struct GpuMemoryBudget {
     pub conv_state_bytes: usize,
     pub conv_checkpoint_bytes: usize,
     pub decode_executor_bytes: usize,
+    pub prefill_workspace_bytes: usize,
     pub sampling_workspace_bytes: usize,
     pub gpu_batch_metadata_bytes: usize,
     pub temp_pool_budget_bytes: usize,
@@ -473,6 +474,8 @@ impl Engine {
         )?;
         let decode_executor_bytes =
             crate::model::DecodeExecutor::required_bytes(model_cfg, config.maximum_request_slots)?;
+        let prefill_workspace_bytes =
+            crate::model::PrefillWorkspace::required_bytes(model_cfg, config.maximum_batch_tokens)?;
         let sampling_workspace_bytes = crate::ops::SamplingWorkspace::required_bytes(
             config.maximum_request_slots + 1,
             model_cfg.vocab_size,
@@ -490,6 +493,7 @@ impl Engine {
         let reserved_non_kv_bytes = conv_state_bytes
             .saturating_add(conv_checkpoint_bytes)
             .saturating_add(decode_executor_bytes)
+            .saturating_add(prefill_workspace_bytes)
             .saturating_add(sampling_workspace_bytes)
             .saturating_add(gpu_batch_metadata_bytes)
             .saturating_add(temp_pool_budget_bytes)
@@ -549,6 +553,7 @@ impl Engine {
             conv_state_bytes,
             conv_checkpoint_bytes,
             decode_executor_bytes,
+            prefill_workspace_bytes,
             sampling_workspace_bytes,
             gpu_batch_metadata_bytes,
             temp_pool_budget_bytes,

@@ -12,7 +12,7 @@ use crate::{
     weights::WeightStore,
 };
 
-use super::super::quantization::Fp8LinearWeight;
+use super::super::quantization::{Fp8LinearWeight, Mxfp8LinearWeight};
 
 pub(super) struct FeedForwardWeights {
     pub(super) gate_up: LinearWeight,
@@ -38,6 +38,7 @@ pub(super) struct LinearWeight {
     pub(super) bf16: Tensor<bf16>,
     pub(super) decode_fp8: Option<Fp8LinearWeight>,
     pub(super) prefill_fp8: Option<Fp8LinearWeight>,
+    pub(super) prefill_mxfp8: Option<Mxfp8LinearWeight>,
 }
 
 impl LinearWeight {
@@ -46,6 +47,7 @@ impl LinearWeight {
             bf16: weight,
             decode_fp8: None,
             prefill_fp8: None,
+            prefill_mxfp8: None,
         }
     }
 
@@ -175,10 +177,26 @@ impl Lfm2Weights {
                 0
             }
         }
+        fn add_mxfp8(seen: &mut HashSet<usize>, opt: Option<&Mxfp8LinearWeight>) -> usize {
+            let Some(mx) = opt else {
+                return 0;
+            };
+            let mut total = 0usize;
+            let p_d = Arc::as_ptr(&mx.data) as usize;
+            if seen.insert(p_d) {
+                total = total.saturating_add(mx.data.numel());
+            }
+            let p_s = Arc::as_ptr(&mx.scales) as usize;
+            if seen.insert(p_s) {
+                total = total.saturating_add(mx.scales.numel());
+            }
+            total
+        }
         fn linear_bytes(seen: &mut HashSet<usize>, weight: &LinearWeight) -> usize {
             tensor_bf16_bytes(&weight.bf16)
                 .saturating_add(add_fp8(seen, weight.decode_fp8.as_ref()))
                 .saturating_add(add_fp8(seen, weight.prefill_fp8.as_ref()))
+                .saturating_add(add_mxfp8(seen, weight.prefill_mxfp8.as_ref()))
         }
         let mut seen = HashSet::new();
         let mut bytes = tensor_bf16_bytes(&self.embedding)
@@ -234,6 +252,23 @@ fn scales_match(a: ScalarScale, b: ScalarScale) -> bool {
     (a.quantize_multiplier - b.quantize_multiplier).abs() <= 1e-6 * a.quantize_multiplier.abs().max(1.0)
         && (a.dequantize_multiplier - b.dequantize_multiplier).abs()
             <= 1e-6 * a.dequantize_multiplier.abs().max(1.0)
+}
+
+pub(super) fn install_linear_mxfp8(
+    runtime: &CudaRuntime,
+    weight: &mut LinearWeight,
+    enabled: bool,
+) -> Result<usize> {
+    weight.prefill_mxfp8 = None;
+    if !enabled {
+        return Ok(0);
+    }
+    let (data, scales) = ops::quantize_weight_mxfp8_block32(runtime, &weight.bf16)?;
+    weight.prefill_mxfp8 = Some(Mxfp8LinearWeight {
+        data: Arc::new(data),
+        scales: Arc::new(scales),
+    });
+    Ok(1)
 }
 
 pub(super) fn install_linear_fp8_bank(

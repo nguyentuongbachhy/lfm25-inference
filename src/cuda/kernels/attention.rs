@@ -88,10 +88,50 @@ pub(crate) struct HybridAttentionFp8Launch<'a> {
     pub(crate) num_segments: usize,
 }
 
+pub(crate) struct PagedHybridFlashLaunch<'a> {
+    pub(crate) page_size: usize,
+    pub(crate) query: &'a CudaSlice<bf16>,
+    pub(crate) key_cache: &'a CudaSlice<bf16>,
+    pub(crate) value_cache: &'a CudaSlice<bf16>,
+    pub(crate) block_tables: &'a CudaSlice<u32>,
+    pub(crate) request_slots: &'a CudaSlice<u32>,
+    pub(crate) position_ids: &'a CudaSlice<u32>,
+    pub(crate) segment_offsets: &'a CudaSlice<u32>,
+    pub(crate) output: &'a mut CudaSlice<bf16>,
+    pub(crate) num_segments: usize,
+    pub(crate) max_segment_tokens: usize,
+    pub(crate) total_tokens: usize,
+    pub(crate) num_pages: usize,
+    pub(crate) block_table_stride: usize,
+}
+
+pub(crate) struct PagedHybridFlashFp8Launch<'a> {
+    pub(crate) page_size: usize,
+    pub(crate) query: &'a CudaSlice<bf16>,
+    pub(crate) key_cache: &'a CudaSlice<u8>,
+    pub(crate) value_cache: &'a CudaSlice<u8>,
+    pub(crate) key_scales: &'a CudaSlice<f32>,
+    pub(crate) value_scales: &'a CudaSlice<f32>,
+    pub(crate) block_tables: &'a CudaSlice<u32>,
+    pub(crate) request_slots: &'a CudaSlice<u32>,
+    pub(crate) position_ids: &'a CudaSlice<u32>,
+    pub(crate) segment_offsets: &'a CudaSlice<u32>,
+    pub(crate) output: &'a mut CudaSlice<bf16>,
+    pub(crate) num_segments: usize,
+    pub(crate) max_segment_tokens: usize,
+    pub(crate) total_tokens: usize,
+    pub(crate) num_pages: usize,
+    pub(crate) block_table_stride: usize,
+}
+
 pub(crate) struct AttentionKernels {
     prefill: KernelLaunch,
     prefill_flash: KernelLaunch,
     segmented_prefill_flash: KernelLaunch,
+    paged_hybrid_flash_ps16: KernelLaunch,
+    paged_hybrid_flash_ps32: KernelLaunch,
+    paged_hybrid_fp8_flash_ps16: KernelLaunch,
+    paged_hybrid_fp8_flash_ps32: KernelLaunch,
     #[cfg(test)]
     ps16: KernelLaunch,
     #[cfg(test)]
@@ -118,6 +158,26 @@ impl KernelSet for AttentionKernels {
             &module,
             Self::MODULE_NAME,
             "segmented_prefill_gqa_lfm2_bf16_flash",
+        )?;
+        let paged_hybrid_flash_ps16 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "paged_hybrid_ragged_gqa_lfm2_bf16_flash_ps16",
+        )?;
+        let paged_hybrid_flash_ps32 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "paged_hybrid_ragged_gqa_lfm2_bf16_flash_ps32",
+        )?;
+        let paged_hybrid_fp8_flash_ps16 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_ps16",
+        )?;
+        let paged_hybrid_fp8_flash_ps32 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_ps32",
         )?;
         #[cfg(test)]
         let ps16 = load_function(&module, Self::MODULE_NAME, "paged_gqa_lfm2_bf16_ps16")?;
@@ -164,6 +224,26 @@ impl KernelSet for AttentionKernels {
                 128,
                 32,
             )?,
+            paged_hybrid_flash_ps16: KernelLaunch::new_with_multiple(
+                paged_hybrid_flash_ps16,
+                128,
+                32,
+            )?,
+            paged_hybrid_flash_ps32: KernelLaunch::new_with_multiple(
+                paged_hybrid_flash_ps32,
+                128,
+                32,
+            )?,
+            paged_hybrid_fp8_flash_ps16: KernelLaunch::new_with_multiple(
+                paged_hybrid_fp8_flash_ps16,
+                128,
+                32,
+            )?,
+            paged_hybrid_fp8_flash_ps32: KernelLaunch::new_with_multiple(
+                paged_hybrid_fp8_flash_ps32,
+                128,
+                32,
+            )?,
             #[cfg(test)]
             ps16: KernelLaunch::new_with_multiple(ps16, MAX_BLOCK_SIZE, 32)?,
             #[cfg(test)]
@@ -197,6 +277,120 @@ impl KernelSet for AttentionKernels {
 }
 
 impl AttentionKernels {
+    pub(crate) unsafe fn launch_paged_hybrid_ragged_flash_lfm2_bf16(
+        &self,
+        stream: &CudaStream,
+        launch: PagedHybridFlashLaunch<'_>,
+    ) -> Result<()> {
+        let PagedHybridFlashLaunch {
+            page_size,
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            request_slots,
+            position_ids,
+            segment_offsets,
+            output,
+            num_segments,
+            max_segment_tokens,
+            total_tokens,
+            num_pages,
+            block_table_stride,
+        } = launch;
+        ensure!(total_tokens > 0 && num_segments > 0 && max_segment_tokens > 0);
+        ensure!(num_pages > 0 && block_table_stride > 0);
+        let kernel = match page_size {
+            16 => &self.paged_hybrid_flash_ps16,
+            32 => &self.paged_hybrid_flash_ps32,
+            other => anyhow::bail!("unsupported attention page size {other}"),
+        };
+        let q_tiles = max_segment_tokens.div_ceil(16);
+        let grid_x = u32::try_from(q_tiles.checked_mul(8).context("grid_x overflow")?)?;
+        let grid_y = u32::try_from(num_segments)?;
+        let config = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = stream.launch_builder(kernel.function());
+        args.arg(query)
+            .arg(key_cache)
+            .arg(value_cache)
+            .arg(block_tables)
+            .arg(request_slots)
+            .arg(position_ids)
+            .arg(segment_offsets)
+            .arg(output)
+            .arg(&num_segments)
+            .arg(&total_tokens)
+            .arg(&num_pages)
+            .arg(&block_table_stride);
+        unsafe {
+            args.launch(config)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn launch_paged_hybrid_ragged_flash_lfm2_fp8_e4m3(
+        &self,
+        stream: &CudaStream,
+        launch: PagedHybridFlashFp8Launch<'_>,
+    ) -> Result<()> {
+        let PagedHybridFlashFp8Launch {
+            page_size,
+            query,
+            key_cache,
+            value_cache,
+            key_scales,
+            value_scales,
+            block_tables,
+            request_slots,
+            position_ids,
+            segment_offsets,
+            output,
+            num_segments,
+            max_segment_tokens,
+            total_tokens,
+            num_pages,
+            block_table_stride,
+        } = launch;
+        ensure!(total_tokens > 0 && num_segments > 0 && max_segment_tokens > 0);
+        ensure!(num_pages > 0 && block_table_stride > 0);
+        let kernel = match page_size {
+            16 => &self.paged_hybrid_fp8_flash_ps16,
+            32 => &self.paged_hybrid_fp8_flash_ps32,
+            other => anyhow::bail!("unsupported attention page size {other}"),
+        };
+        let q_tiles = max_segment_tokens.div_ceil(16);
+        let grid_x = u32::try_from(q_tiles.checked_mul(8).context("grid_x overflow")?)?;
+        let grid_y = u32::try_from(num_segments)?;
+        let config = cudarc::driver::LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = stream.launch_builder(kernel.function());
+        args.arg(query)
+            .arg(key_cache)
+            .arg(value_cache)
+            .arg(key_scales)
+            .arg(value_scales)
+            .arg(block_tables)
+            .arg(request_slots)
+            .arg(position_ids)
+            .arg(segment_offsets)
+            .arg(output)
+            .arg(&num_segments)
+            .arg(&total_tokens)
+            .arg(&num_pages)
+            .arg(&block_table_stride);
+        unsafe {
+            args.launch(config)?;
+        }
+        Ok(())
+    }
+
     pub(crate) unsafe fn launch_hybrid_ragged_lfm2_bf16(
         &self,
         stream: &CudaStream,

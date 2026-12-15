@@ -32,12 +32,13 @@ mod weights;
 pub use cache::{BatchModelCache, ModelCache, SpeculativeCheckpoint};
 pub(crate) use cache::RaggedBatchInput;
 pub(crate) use decode_executor::DecodeExecutor;
+pub(crate) use prefill_executor::PrefillWorkspace;
 
 use cache::{BatchLayerCache, LayerCache};
 use operator_dispatch::{linear_dispatch, linear_dispatch_input};
 use weights::{
     AttentionWeights, ConvWeights, LayerWeights, Lfm2Weights, LinearWeight, OperatorWeights,
-    install_linear_fp8_bank, install_lm_head_fp8_bank,
+    install_linear_fp8_bank, install_linear_mxfp8, install_lm_head_fp8_bank,
 };
 
 pub(super) struct LayerExecution<'a> {
@@ -263,6 +264,178 @@ impl Lfm2Model {
             DomainPrecisionConfig::bf16_reference()
         };
         Ok(enabled)
+    }
+
+    /// Installs native Blackwell MXFP8 Block-32 (`VEC32_UE8M0`) weights for prefill
+    /// (and optionally mixed execution) on sites matching `include_site`.
+    /// Requires compute capability >= 12.0 (SM120 Blackwell).
+    #[allow(dead_code)]
+    pub(crate) fn install_prefill_mxfp8(
+        &mut self,
+        runtime: &CudaRuntime,
+        min_prefill_tokens: usize,
+        enable_mixed: bool,
+        include_site: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let (major, _minor) = runtime.compute_capability()?;
+        ensure!(
+            major >= 12,
+            "MXFP8 Block-32 requires Blackwell SM >= 12.0, active GPU major={major}"
+        );
+        self.fp8_generation = self.fp8_generation.wrapping_add(1);
+        let mut enabled = 0usize;
+        for (layer, weights) in self.weights.layers.iter_mut().enumerate() {
+            weights.feed_forward.gate_up.prefill_fp8 = None;
+            weights.feed_forward.down.prefill_fp8 = None;
+            enabled += install_linear_mxfp8(
+                runtime,
+                &mut weights.feed_forward.gate_up,
+                include_site(&format!("layers.{layer}.mlp.gate_up")),
+            )?;
+            enabled += install_linear_mxfp8(
+                runtime,
+                &mut weights.feed_forward.down,
+                include_site(&format!("layers.{layer}.mlp.down")),
+            )?;
+            match &mut weights.operator {
+                OperatorWeights::Conv(conv) => {
+                    conv.input.prefill_fp8 = None;
+                    conv.output.prefill_fp8 = None;
+                    enabled += install_linear_mxfp8(
+                        runtime,
+                        &mut conv.input,
+                        include_site(&format!("layers.{layer}.conv.input")),
+                    )?;
+                    enabled += install_linear_mxfp8(
+                        runtime,
+                        &mut conv.output,
+                        include_site(&format!("layers.{layer}.conv.output")),
+                    )?;
+                }
+                OperatorWeights::Attention(attention) => {
+                    for (name, weight) in [
+                        ("query", &mut attention.query),
+                        ("key", &mut attention.key),
+                        ("value", &mut attention.value),
+                        ("output", &mut attention.output),
+                    ] {
+                        weight.prefill_fp8 = None;
+                        enabled += install_linear_mxfp8(
+                            runtime,
+                            weight,
+                            include_site(&format!("layers.{layer}.attention.{name}")),
+                        )?;
+                    }
+                }
+            }
+        }
+        self.weights.lm_head_prefill_fp8 = None;
+        let cfg = if enabled > 0 {
+            DomainPrecisionConfig {
+                weight_precision: WeightPrecision::SelectiveMxfp8Block32,
+                activation_quantization: crate::precision::ActivationQuantization::DynamicMxfp8Block32,
+                min_batch_tokens: min_prefill_tokens.max(1),
+                max_batch_tokens: None,
+                gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
+            }
+        } else {
+            DomainPrecisionConfig::bf16_reference()
+        };
+        self.precision_policy.prefill = cfg;
+        self.precision_policy.mixed = if enable_mixed {
+            cfg
+        } else {
+            DomainPrecisionConfig::bf16_reference()
+        };
+        self.fp8_generation = self.fp8_generation.wrapping_add(1);
+        Ok(enabled)
+    }
+
+    /// Shares the already-installed decode FP8 weights (`Arc<Tensor<u8>>`, +0 MiB VRAM)
+    /// into the prefill/mixed bank using zero-sync dynamic tensorwide E4M3 activation scaling.
+    pub(crate) fn enable_prefill_fp8_frontier_from_decode(
+        &mut self,
+        min_prefill_tokens: usize,
+        enable_mixed: bool,
+    ) -> Result<usize> {
+        ensure!(
+            self.weights.has_fp8_weights_for_bank(ActiveFp8Bank::Decode),
+            "fp8-frontier prefill requires an installed decode FP8 policy"
+        );
+        self.fp8_generation = self.fp8_generation.wrapping_add(1);
+        let mut enabled = 0usize;
+        let mut copy_slot = |w: &mut LinearWeight| {
+            w.prefill_mxfp8 = None;
+            w.prefill_fp8 = w.decode_fp8.as_ref().map(|d| Fp8LinearWeight {
+                data: std::sync::Arc::clone(&d.data),
+                activation_scale: d.activation_scale,
+                weight_scale: d.weight_scale,
+            });
+            if w.prefill_fp8.is_some() {
+                enabled += 1;
+            }
+        };
+        for layer in &mut self.weights.layers {
+            copy_slot(&mut layer.feed_forward.gate_up);
+            copy_slot(&mut layer.feed_forward.down);
+            match &mut layer.operator {
+                OperatorWeights::Conv(conv) => {
+                    copy_slot(&mut conv.input);
+                    copy_slot(&mut conv.output);
+                }
+                OperatorWeights::Attention(attn) => {
+                    copy_slot(&mut attn.query);
+                    copy_slot(&mut attn.key);
+                    copy_slot(&mut attn.value);
+                    copy_slot(&mut attn.output);
+                }
+            }
+        }
+        self.weights.lm_head_prefill_fp8 = None;
+        let cfg = DomainPrecisionConfig {
+            weight_precision: WeightPrecision::SelectiveFp8E4M3,
+            activation_quantization: crate::precision::ActivationQuantization::DynamicTensorwideE4M3,
+            min_batch_tokens: min_prefill_tokens.max(1),
+            max_batch_tokens: None,
+            gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
+        };
+        self.precision_policy.prefill = cfg;
+        self.precision_policy.mixed = if enable_mixed {
+            cfg
+        } else {
+            DomainPrecisionConfig::bf16_reference()
+        };
+        self.fp8_generation = self.fp8_generation.wrapping_add(1);
+        Ok(enabled)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_prefill_precision(&mut self) {
+        self.fp8_generation = self.fp8_generation.wrapping_add(1);
+        for layer in &mut self.weights.layers {
+            layer.feed_forward.gate_up.prefill_fp8 = None;
+            layer.feed_forward.gate_up.prefill_mxfp8 = None;
+            layer.feed_forward.down.prefill_fp8 = None;
+            layer.feed_forward.down.prefill_mxfp8 = None;
+            match &mut layer.operator {
+                OperatorWeights::Conv(conv) => {
+                    conv.input.prefill_fp8 = None;
+                    conv.input.prefill_mxfp8 = None;
+                    conv.output.prefill_fp8 = None;
+                    conv.output.prefill_mxfp8 = None;
+                }
+                OperatorWeights::Attention(attn) => {
+                    for w in [&mut attn.query, &mut attn.key, &mut attn.value, &mut attn.output] {
+                        w.prefill_fp8 = None;
+                        w.prefill_mxfp8 = None;
+                    }
+                }
+            }
+        }
+        self.weights.lm_head_prefill_fp8 = None;
+        self.precision_policy.prefill = DomainPrecisionConfig::bf16_reference();
+        self.precision_policy.mixed = DomainPrecisionConfig::bf16_reference();
+        self.fp8_generation = self.fp8_generation.wrapping_add(1);
     }
 
     #[allow(dead_code)]
@@ -1754,3 +1927,7 @@ mod ragged_flash_production_tests;
 mod numerical_audit_tests;
 #[cfg(test)]
 mod m31_prefill_baseline_tests;
+#[cfg(test)]
+mod m33_prefill_precision_tests;
+#[cfg(test)]
+mod m34_persistent_prefill_tests;

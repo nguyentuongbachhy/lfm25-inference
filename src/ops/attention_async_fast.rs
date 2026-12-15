@@ -190,6 +190,7 @@ pub(crate) fn paged_attention_fast_lfm2_bf16_into(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn paged_ragged_attention_fast_lfm2_bf16(
     runtime: &CudaRuntime,
     input: FastRaggedAttentionInput<'_>,

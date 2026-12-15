@@ -40,6 +40,7 @@ pub enum WeightPrecision {
     #[default]
     Bf16,
     SelectiveFp8E4M3,
+    SelectiveMxfp8Block32,
 }
 
 /// Activation quantization representation for linear projections.
@@ -50,6 +51,7 @@ pub enum ActivationQuantization {
     Bf16,
     StaticTensorwideE4M3,
     DynamicTensorwideE4M3,
+    DynamicMxfp8Block32,
 }
 
 /// cuBLASLt GEMM algorithm selection policy.
@@ -130,8 +132,10 @@ impl DomainPrecisionConfig {
 
     #[inline]
     pub fn fp8_active_for(&self, token_count: usize) -> bool {
-        self.weight_precision == WeightPrecision::SelectiveFp8E4M3
-            && self.activation_quantization != ActivationQuantization::Bf16
+        matches!(
+            self.weight_precision,
+            WeightPrecision::SelectiveFp8E4M3 | WeightPrecision::SelectiveMxfp8Block32
+        ) && self.activation_quantization != ActivationQuantization::Bf16
             && token_count >= self.min_batch_tokens
             && self.max_batch_tokens.is_none_or(|max| token_count <= max)
     }
@@ -278,6 +282,46 @@ impl TensorwideE4m3ScaleCandidates {
             ScaleStrategy::Amax => self.max,
             ScaleStrategy::P99_99 => self.p99_99,
             ScaleStrategy::P99_9 => self.p99_9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefillPrecisionMode {
+    #[default]
+    Bf16,
+    Fp8Frontier,
+    Mxfp8Mlp,
+    Mxfp8All,
+}
+
+impl PrefillPrecisionMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "bf16" => Ok(Self::Bf16),
+            "fp8-frontier" | "fp8_frontier" => Ok(Self::Fp8Frontier),
+            "mxfp8-mlp" | "mxfp8_mlp" => Ok(Self::Mxfp8Mlp),
+            "mxfp8-all" | "mxfp8_all" => Ok(Self::Mxfp8All),
+            other => anyhow::bail!(
+                "unsupported prefill precision {other:?}; expected bf16, fp8-frontier, mxfp8-mlp, or mxfp8-all"
+            ),
+        }
+    }
+
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("LFM25_PREFILL_PRECISION") {
+            Ok(v) => Self::parse(&v),
+            Err(_) => Ok(Self::Bf16),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8Frontier => "fp8-frontier",
+            Self::Mxfp8Mlp => "mxfp8-mlp",
+            Self::Mxfp8All => "mxfp8-all",
         }
     }
 }

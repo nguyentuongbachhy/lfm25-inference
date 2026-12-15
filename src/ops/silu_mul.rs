@@ -59,6 +59,49 @@ pub(crate) fn silu_mul_packed_bf16_into(
     Ok(())
 }
 
+pub(crate) fn silu_mul_packed_bf16_to_mxfp8_vec32_into(
+    runtime: &CudaRuntime,
+    packed: &Tensor<bf16>,
+    out: &mut Tensor<u8>,
+    scales: &mut Tensor<u8>,
+) -> Result<()> {
+    ensure!(packed.rank() >= 2, "packed silu_mul MXFP8 expects rank >= 2");
+    let packed_width = packed.dims()[packed.rank() - 1];
+    ensure!(
+        packed_width > 0 && packed_width.is_multiple_of(64),
+        "packed silu_mul MXFP8 requires packed width divisible by 64"
+    );
+    let intermediate_size = packed_width / 2;
+    let rows = packed.numel() / packed_width;
+    let scale_len = crate::cuda::mxfp8_scale_storage_len(rows, intermediate_size)?;
+    let mut output_dims = packed.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = intermediate_size;
+    out.set_logical_shape(Shape::new(output_dims))?;
+    scales.set_logical_shape(Shape::new([scale_len]))?;
+    if !rows.is_multiple_of(128) || !intermediate_size.is_multiple_of(128) {
+        let mut view = scales
+            .storage_mut()
+            .try_slice_mut(0..scale_len)
+            .ok_or_else(|| anyhow::anyhow!("MXFP8 scale view invalid"))?;
+        runtime.stream().memset_zeros(&mut view)?;
+    }
+    unsafe {
+        runtime
+            .kernels()
+            .silu_mul()
+            .launch_packed_bf16_to_mxfp8_vec32(
+                runtime.stream(),
+                packed.storage(),
+                out.storage_mut(),
+                scales.storage_mut(),
+                rows,
+                intermediate_size,
+            )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn silu_mul_packed_bf16_to_e4m3_into(
     runtime: &CudaRuntime,
     packed: &Tensor<bf16>,

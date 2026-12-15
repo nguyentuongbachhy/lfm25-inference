@@ -14,6 +14,7 @@ const VECTOR_WIDTH: usize = 2;
 pub(crate) struct SiluMulKernels {
     silu_mul_packed_bf16: KernelLaunch,
     silu_mul_packed_bf16_to_e4m3: KernelLaunch,
+    silu_mul_packed_bf16_to_mxfp8_vec32: KernelLaunch,
 }
 
 impl KernelSet for SiluMulKernels {
@@ -25,11 +26,21 @@ impl KernelSet for SiluMulKernels {
             load_function(&module, Self::MODULE_NAME, "silu_mul_packed_bf16")?;
         let silu_mul_packed_bf16_to_e4m3 =
             load_function(&module, Self::MODULE_NAME, "silu_mul_packed_bf16_to_e4m3")?;
+        let silu_mul_packed_bf16_to_mxfp8_vec32 = load_function(
+            &module,
+            Self::MODULE_NAME,
+            "silu_mul_packed_bf16_to_mxfp8_vec32",
+        )?;
         Ok(Self {
             silu_mul_packed_bf16: KernelLaunch::new(silu_mul_packed_bf16, MAX_BLOCK_SIZE)?,
             silu_mul_packed_bf16_to_e4m3: KernelLaunch::new(
                 silu_mul_packed_bf16_to_e4m3,
                 MAX_BLOCK_SIZE,
+            )?,
+            silu_mul_packed_bf16_to_mxfp8_vec32: KernelLaunch::new_with_multiple(
+                silu_mul_packed_bf16_to_mxfp8_vec32,
+                MAX_BLOCK_SIZE,
+                32,
             )?,
         })
     }
@@ -117,6 +128,52 @@ impl SiluMulKernels {
             .arg(&rows)
             .arg(&intermediate_size)
             .arg(&scale);
+        unsafe {
+            args.launch(config)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn launch_packed_bf16_to_mxfp8_vec32(
+        &self,
+        stream: &CudaStream,
+        packed: &CudaSlice<bf16>,
+        out: &mut CudaSlice<u8>,
+        scales: &mut CudaSlice<u8>,
+        rows: usize,
+        intermediate_size: usize,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0 && intermediate_size > 0 && intermediate_size.is_multiple_of(32),
+            "packed silu_mul MXFP8 fusion requires intermediate_size divisible by 32"
+        );
+        let output_elements = rows
+            .checked_mul(intermediate_size)
+            .ok_or_else(|| anyhow::anyhow!("packed silu_mul MXFP8 output overflow"))?;
+        let packed_elements = output_elements
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("packed silu_mul MXFP8 input overflow"))?;
+        let scale_len = crate::cuda::mxfp8_scale_storage_len(rows, intermediate_size)?;
+        ensure!(packed.len() >= packed_elements);
+        ensure!(out.len() >= output_elements);
+        ensure!(scales.len() >= scale_len);
+        let logical_warps = rows
+            .checked_mul(intermediate_size / 32)
+            .ok_or_else(|| anyhow::anyhow!("packed silu_mul MXFP8 warp overflow"))?;
+        let warps_per_block =
+            (self.silu_mul_packed_bf16_to_mxfp8_vec32.policy().block_size() as usize) / 32;
+        let blocks = logical_warps.div_ceil(warps_per_block);
+        let config = self
+            .silu_mul_packed_bf16_to_mxfp8_vec32
+            .policy()
+            .exact_blocks(blocks)?;
+        let mut args = stream.launch_builder(self.silu_mul_packed_bf16_to_mxfp8_vec32.function());
+        args.arg(packed)
+            .arg(out)
+            .arg(scales)
+            .arg(&rows)
+            .arg(&intermediate_size)
+            .arg(&scale_len);
         unsafe {
             args.launch(config)?;
         }
