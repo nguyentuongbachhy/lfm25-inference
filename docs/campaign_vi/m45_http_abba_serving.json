@@ -375,6 +375,71 @@
       "stochastic_ok": true,
       "json_valid": 4,
       "json_total": 4
+    },
+    {
+      "name": "B0_cvi_w4_q1_16w4_bf16kv",
+      "binary": "target/release/lfm25-inference",
+      "extra_args": [
+        "--w4-policy",
+        "docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json",
+        "--w4-residency",
+        "compressed"
+      ],
+      "idle_vram_mib": 6005,
+      "peak_vram_mib": 6009,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": 1953.2,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 12.6,
+        "ttft_p95_ms": 12.59,
+        "tpot_mean_ms": 4.29,
+        "tpot_p95_ms": 4.29,
+        "agg_tok_s": 199.5,
+        "peak_vram_mib": 6005
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 45.55,
+        "ttft_p95_ms": 58.08,
+        "tpot_mean_ms": 4.82,
+        "tpot_p95_ms": 4.86,
+        "agg_tok_s": 1270.6,
+        "peak_vram_mib": 6005
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 48.01,
+        "ttft_p95_ms": 56.9,
+        "tpot_mean_ms": 5.16,
+        "tpot_p95_ms": 5.3,
+        "agg_tok_s": 2329.9,
+        "peak_vram_mib": 6007
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 48.19,
+        "warm_ttft_ms": 46.96,
+        "warm_speedup": 1.03
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 7.2,
+        "prefill_ttft_mean_ms": 137.4,
+        "goodput_req_s": 12.9
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
     }
   ]
 }

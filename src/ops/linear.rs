@@ -621,9 +621,15 @@ pub(crate) fn linear_w4_asym_into(
 ) -> Result<()> {
     ensure!(x.rank() >= 1, "W4A16 linear input must have rank >= 1");
     let x_k = x.dims()[x.rank() - 1];
-    ensure!(x_k == k, "W4A16 linear K mismatch: input {x_k} vs weight {k}");
+    ensure!(
+        x_k == k,
+        "W4A16 linear K mismatch: input {x_k} vs weight {k}"
+    );
     let m = x.numel() / k;
-    ensure!(m > 0 && n > 0, "W4A16 linear does not support empty tensors");
+    ensure!(
+        m > 0 && n > 0,
+        "W4A16 linear does not support empty tensors"
+    );
     let mut output_dims = x.dims().to_vec();
     let last = output_dims.len() - 1;
     output_dims[last] = n;
@@ -658,7 +664,16 @@ pub(crate) fn linear_w4_asym(
     let last = output_dims.len() - 1;
     output_dims[last] = n;
     let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
-    linear_w4_asym_into(runtime, x, packed, scale_zeros, n, k, group_size, &mut output)?;
+    linear_w4_asym_into(
+        runtime,
+        x,
+        packed,
+        scale_zeros,
+        n,
+        k,
+        group_size,
+        &mut output,
+    )?;
     Ok(output)
 }
 

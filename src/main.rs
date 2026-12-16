@@ -389,6 +389,25 @@ mod cli {
             if evaluate_fp8.is_some() && fp8_policy.is_some() {
                 bail!("--evaluate-fp8 already specifies the policy; do not also use --fp8-policy");
             }
+            if w4_policy.is_some()
+                && (calibrate_fp8.is_some()
+                    || evaluate_fp8.is_some()
+                    || benchmark_fp8.is_some()
+                    || benchmark_batched_fp8.is_some())
+            {
+                bail!(
+                    "--w4-policy cannot be combined with --calibrate-fp8, --evaluate-fp8, --benchmark-fp8, or --benchmark-batched-fp8"
+                );
+            }
+            if w4_policy.is_some()
+                && w4_residency == W4ResidencyMode::CompressedDeployment
+                && prefill_precision != PrefillPrecisionMode::Bf16
+            {
+                bail!(
+                    "--w4-policy with --w4-residency compressed cannot be combined with --prefill-precision {}; use default bf16 adaptive prefill or pass --w4-residency retain-bf16",
+                    prefill_precision.as_str()
+                );
+            }
             let mut fp8_policy_auto = false;
             if !disable_fp8_policy
                 && fp8_policy.is_none()
@@ -479,7 +498,7 @@ mod cli {
     }
 
     fn usage() -> &'static str {
-        "Usage:\n  llm-inference --prompt TEXT [OPTIONS]\n  llm-inference --serve ADDRESS --hardware-profile PATH [OPTIONS]\n  llm-inference --calibrate-fp8 CORPUS --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --evaluate-fp8 POLICY --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --benchmark-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-batched-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-serving OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-hardware OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-load OUTPUT.json --hardware-profile PATH [OPTIONS]\n\nOptions:\n  --model PATH\n  --max-new-tokens N\n  --speculative-draft N\n  --fused-rms-fp8\n  --no-fused-rms-fp8\n  --fused-swiglu-fp8\n  --no-fused-swiglu-fp8\n  --metadata-scratch\n  --no-metadata-scratch\n  --device N\n  --page-size 16|32\n  --kv-fp8 / --kv-bf16\n  --prefill-precision bf16|fp8-frontier|mxfp8-mlp|mxfp8-all\n  --hardware-profile PATH\n  --fp8-policy PATH\n  --no-fp8-policy / --bf16\n  --benchmark-output PATH\n  --benchmark-pairs 20..30\n  --evaluation-output PATH\n  --profile-decode coarse|detailed\n  --profile-warmup-steps N\n  --profile-steps N\n  --profile-output PATH\n  --temperature FLOAT\n  --top-k N\n  --repetition-penalty FLOAT\n  --seed N\n  --calibration-output PATH\n  --calibration-max-sequences N\n  --calibration-max-tokens N\n  --fp8-eval-corpus PATH\n  --fp8-eval-sequences N\n  --fp8-eval-max-tokens N"
+        "Usage:\n  llm-inference --prompt TEXT [OPTIONS]\n  llm-inference --serve ADDRESS --hardware-profile PATH [OPTIONS]\n  llm-inference --calibrate-fp8 CORPUS --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --evaluate-fp8 POLICY --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --benchmark-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-batched-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-serving OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-hardware OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-load OUTPUT.json --hardware-profile PATH [OPTIONS]\n\nOptions:\n  --model PATH\n  --max-new-tokens N\n  --speculative-draft N\n  --fused-rms-fp8\n  --no-fused-rms-fp8\n  --fused-swiglu-fp8\n  --no-fused-swiglu-fp8\n  --metadata-scratch\n  --no-metadata-scratch\n  --device N\n  --page-size 16|32\n  --kv-fp8 / --kv-bf16\n  --prefill-precision bf16|fp8-frontier|mxfp8-mlp|mxfp8-all\n  --w4-policy PATH\n  --w4-residency compressed|retain-bf16\n  --hardware-profile PATH\n  --fp8-policy PATH\n  --no-fp8-policy / --bf16\n  --benchmark-output PATH\n  --benchmark-pairs 20..30\n  --evaluation-output PATH\n  --profile-decode coarse|detailed\n  --profile-warmup-steps N\n  --profile-steps N\n  --profile-output PATH\n  --temperature FLOAT\n  --top-k N\n  --repetition-penalty FLOAT\n  --seed N\n  --calibration-output PATH\n  --calibration-max-sequences N\n  --calibration-max-tokens N\n  --fp8-eval-corpus PATH\n  --fp8-eval-sequences N\n  --fp8-eval-max-tokens N"
     }
 
     pub(super) fn run() -> Result<()> {
@@ -504,6 +523,7 @@ mod cli {
                 w4_path,
                 args.fp8_policy.as_deref(),
                 args.w4_residency,
+                args.fp8_policy_auto,
             )?;
             eprintln!(
                 "installed opt-in W4A16 policy '{}' ({} W4, {} FP8, {} BF16; residency={}, dropped_bf16={:.1} MiB, resident={:.1} MiB)",

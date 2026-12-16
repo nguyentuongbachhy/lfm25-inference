@@ -84,9 +84,11 @@ impl W4ResidencyMode {
             "compressed" | "compressed_deployment" | "compressed-deployment" => {
                 Ok(Self::CompressedDeployment)
             }
-            "retain" | "retain-bf16" | "retain_bf16" | "retain_bf16_reference" => {
-                Ok(Self::RetainBf16Reference)
-            }
+            "retain"
+            | "retain-bf16"
+            | "retain_bf16"
+            | "retain_bf16_reference"
+            | "retain-bf16-reference" => Ok(Self::RetainBf16Reference),
             other => anyhow::bail!(
                 "invalid --w4-residency '{other}'; expected 'compressed' or 'retain-bf16'"
             ),
@@ -125,11 +127,14 @@ const fn default_mse_clip_grid() -> usize {
     8
 }
 
+pub const W4_CANONICAL_QUANTIZATION_RECIPE: &str = "w4a16_asymmetric_fp16_scale_zero_mse_clip";
+
 impl W4CompressionPolicy {
     pub fn validate(
         &self,
         valid_sites: &[String],
         expected_model_sha256: Option<&str>,
+        expected_config_sha256: Option<&str>,
         expected_tokenizer_sha256: Option<&str>,
     ) -> Result<()> {
         ensure!(
@@ -142,34 +147,48 @@ impl W4CompressionPolicy {
             "W4 policy name must be non-empty"
         );
         ensure!(
-            self.quantization_recipe == "w4a16_asymmetric_bf16_scale_zero_mse_clip",
-            "unsupported W4 quantization_recipe '{}'",
+            self.quantization_recipe == W4_CANONICAL_QUANTIZATION_RECIPE,
+            "unsupported W4 quantization_recipe '{}' (expected '{W4_CANONICAL_QUANTIZATION_RECIPE}')",
             self.quantization_recipe
+        );
+        ensure!(
+            matches!(self.mse_clip_grid, 0 | 1 | 8),
+            "unsupported W4 mse_clip_grid {} (kernel supports 0/1 for disabled or 8 for 8-point grid)",
+            self.mse_clip_grid
         );
         ensure!(
             !self.site_assignments.is_empty(),
             "W4 policy contains no site_assignments"
         );
-        if let Some(actual) = expected_model_sha256
-            && !self.model_weights_sha256_prefix.is_empty()
-        {
+        let check_prefix = |label: &str, prefix: &str, actual_opt: Option<&str>| -> Result<()> {
             ensure!(
-                actual.starts_with(&self.model_weights_sha256_prefix),
-                "W4 policy weights provenance mismatch: policy expects prefix '{}', loaded model is '{}'",
-                self.model_weights_sha256_prefix,
-                &actual[..actual.len().min(12)]
+                prefix.len() >= 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+                "W4 policy {label} prefix '{prefix}' must be a >=8-character hex SHA-256 prefix"
             );
-        }
-        if let Some(actual) = expected_tokenizer_sha256
-            && !self.tokenizer_sha256_prefix.is_empty()
-        {
-            ensure!(
-                actual.starts_with(&self.tokenizer_sha256_prefix),
-                "W4 policy tokenizer provenance mismatch: policy expects prefix '{}', loaded tokenizer is '{}'",
-                self.tokenizer_sha256_prefix,
-                &actual[..actual.len().min(12)]
-            );
-        }
+            if let Some(actual) = actual_opt {
+                ensure!(
+                    actual.starts_with(prefix),
+                    "W4 policy {label} provenance mismatch: policy expects prefix '{prefix}', loaded artifact is '{}'",
+                    &actual[..actual.len().min(12)]
+                );
+            }
+            Ok(())
+        };
+        check_prefix(
+            "model_weights_sha256",
+            &self.model_weights_sha256_prefix,
+            expected_model_sha256,
+        )?;
+        check_prefix(
+            "config_sha256",
+            &self.config_sha256_prefix,
+            expected_config_sha256,
+        )?;
+        check_prefix(
+            "tokenizer_sha256",
+            &self.tokenizer_sha256_prefix,
+            expected_tokenizer_sha256,
+        )?;
         let valid_set: HashSet<&str> = valid_sites.iter().map(String::as_str).collect();
         for site in self.site_assignments.keys() {
             ensure!(
@@ -366,7 +385,11 @@ impl ExecutionPrecisionPolicy {
         if fp8_on || w4_on {
             ResolvedStepPrecision {
                 phase,
-                fp8_bank: if fp8_on { bank_if_fp8 } else { ActiveFp8Bank::None },
+                fp8_bank: if fp8_on {
+                    bank_if_fp8
+                } else {
+                    ActiveFp8Bank::None
+                },
                 activation_quantization: if fp8_on {
                     domain.activation_quantization
                 } else {
@@ -1034,10 +1057,17 @@ mod tests {
             W4ResidencyMode::parse("retain-bf16").unwrap(),
             W4ResidencyMode::RetainBf16Reference
         );
+        assert_eq!(
+            W4ResidencyMode::parse("retain-bf16-reference").unwrap(),
+            W4ResidencyMode::RetainBf16Reference
+        );
         assert!(W4ResidencyMode::parse("invalid").is_err());
 
         let mut sites = BTreeMap::new();
-        sites.insert("layers.8.mlp.gate_up".to_string(), W4SitePrecision::W4AsymG32);
+        sites.insert(
+            "layers.8.mlp.gate_up".to_string(),
+            W4SitePrecision::W4AsymG32,
+        );
         sites.insert("lm_head".to_string(), W4SitePrecision::Fp8E4m3);
         let pol = W4CompressionPolicy {
             schema_version: 1,
@@ -1048,34 +1078,83 @@ mod tests {
             config_sha256_prefix: "15d6157f".into(),
             tokenizer_sha256_prefix: "df1d8d5e".into(),
             hardware_target: "RTX5060-Laptop-SM120-CUDA12.8".into(),
-            quantization_recipe: "w4a16_asymmetric_bf16_scale_zero_mse_clip".into(),
+            quantization_recipe: W4_CANONICAL_QUANTIZATION_RECIPE.into(),
             mse_clip_grid: 8,
             dev_validation_split_sha256: "abc".into(),
             supported_execution_regimes: vec!["pure_decode".into()],
             site_assignments: sites,
         };
-        let valid_sites = vec![
-            "layers.8.mlp.gate_up".to_string(),
-            "lm_head".to_string(),
-        ];
+        let valid_sites = vec!["layers.8.mlp.gate_up".to_string(), "lm_head".to_string()];
         assert!(
-            pol.validate(&valid_sites, Some("1ba63d9a999"), Some("df1d8d5e888"))
-                .is_ok()
+            pol.validate(
+                &valid_sites,
+                Some("1ba63d9a999"),
+                Some("15d6157faaa"),
+                Some("df1d8d5e888")
+            )
+            .is_ok()
         );
-        // Reject mismatched checkpoint weights hash.
+        // Reject mismatched weights, config, or tokenizer hash, short prefix, or bad clip grid.
         assert!(
-            pol.validate(&valid_sites, Some("deadbeef000"), Some("df1d8d5e888"))
+            pol.validate(
+                &valid_sites,
+                Some("deadbeef000"),
+                Some("15d6157faaa"),
+                Some("df1d8d5e888")
+            )
+            .is_err()
+        );
+        assert!(
+            pol.validate(
+                &valid_sites,
+                Some("1ba63d9a999"),
+                Some("00000000aaa"),
+                Some("df1d8d5e888")
+            )
+            .is_err()
+        );
+        assert!(
+            pol.validate(
+                &valid_sites,
+                Some("1ba63d9a999"),
+                Some("15d6157faaa"),
+                Some("badcafe000")
+            )
+            .is_err()
+        );
+        let mut bad_grid = pol.clone();
+        bad_grid.mse_clip_grid = 16;
+        assert!(
+            bad_grid
+                .validate(
+                    &valid_sites,
+                    Some("1ba63d9a999"),
+                    Some("15d6157faaa"),
+                    Some("df1d8d5e888")
+                )
                 .is_err()
         );
-        // Reject mismatched tokenizer hash.
+        let mut short_pfx = pol.clone();
+        short_pfx.model_weights_sha256_prefix = "1b".into();
         assert!(
-            pol.validate(&valid_sites, Some("1ba63d9a999"), Some("badcafe000"))
+            short_pfx
+                .validate(
+                    &valid_sites,
+                    Some("1ba63d9a999"),
+                    Some("15d6157faaa"),
+                    Some("df1d8d5e888")
+                )
                 .is_err()
         );
         // Reject unknown projection site.
         assert!(
-            pol.validate(&["lm_head".to_string()], Some("1ba63d9a999"), None)
-                .is_err()
+            pol.validate(
+                &["lm_head".to_string()],
+                Some("1ba63d9a999"),
+                Some("15d6157faaa"),
+                None
+            )
+            .is_err()
         );
     }
 }

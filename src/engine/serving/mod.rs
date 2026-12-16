@@ -500,7 +500,7 @@ impl Engine {
         let prefill_workspace_bytes =
             crate::model::PrefillWorkspace::required_bytes(model_cfg, config.maximum_batch_tokens)?
                 .saturating_add(if self.model.uses_compressed_w4_residency() {
-                    64 * 1024 * 1024
+                    crate::model::PrefillWorkspace::w4_dequant_scratch_bytes(model_cfg)
                 } else {
                     0
                 });
@@ -693,7 +693,7 @@ fn warm_serving_path(
             cache.release(&engine.runtime, 0)?;
         }
     }
-    if engine.model.decode_fp8_enabled() {
+    if engine.model.decode_fp8_enabled() || engine.model.w4_enabled() {
         cache.reserve(0, 1)?;
         let logits = engine.model.forward_decode_batch(
             &engine.runtime,

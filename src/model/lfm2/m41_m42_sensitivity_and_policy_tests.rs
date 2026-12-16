@@ -327,7 +327,11 @@ fn hidden_nrmse_and_cos(refs: &[Vec<bf16>], cands: &[Vec<bf16>]) -> (f64, f64) {
             dot += rf * cf;
         }
     }
-    let nrmse = if ref2 > 0.0 { (err2 / ref2).sqrt() } else { 0.0 };
+    let nrmse = if ref2 > 0.0 {
+        (err2 / ref2).sqrt()
+    } else {
+        0.0
+    };
     let cos = if ref2 > 0.0 && tst2 > 0.0 {
         dot / (ref2.sqrt() * tst2.sqrt())
     } else {
@@ -338,7 +342,12 @@ fn hidden_nrmse_and_cos(refs: &[Vec<bf16>], cands: &[Vec<bf16>]) -> (f64, f64) {
 
 fn eval_logits(dev: &DevEvalBatch, cand_logits: &[Vec<bf16>]) -> Result<LogitDistributionMetrics> {
     let mut acc = LogitMetricAccumulator::default();
-    for ((r, c), &t) in dev.ref_logits.iter().zip(cand_logits.iter()).zip(dev.targets.iter()) {
+    for ((r, c), &t) in dev
+        .ref_logits
+        .iter()
+        .zip(cand_logits.iter())
+        .zip(dev.targets.iter())
+    {
         acc.observe(r, c, t)?;
     }
     acc.finish()
@@ -356,8 +365,25 @@ fn quantize_dequant_w4_asym_bf16(
     let mut deq = runtime.alloc_bf16(Shape::new([n, k]))?;
     unsafe {
         let ik = runtime.kernels().int4_linear();
-        ik.launch_quantize_asym(runtime.stream(), w.storage(), p.storage_mut(), sz.storage_mut(), n, k, group_size, true)?;
-        ik.launch_dequant_asym(runtime.stream(), p.storage(), sz.storage(), deq.storage_mut(), n, k, group_size)?;
+        ik.launch_quantize_asym(
+            runtime.stream(),
+            w.storage(),
+            p.storage_mut(),
+            sz.storage_mut(),
+            n,
+            k,
+            group_size,
+            true,
+        )?;
+        ik.launch_dequant_asym(
+            runtime.stream(),
+            p.storage(),
+            sz.storage(),
+            deq.storage_mut(),
+            n,
+            k,
+            group_size,
+        )?;
     }
     let orig_h = runtime.download(w)?;
     let deq_h = runtime.download(&deq)?;
@@ -367,7 +393,10 @@ fn quantize_dequant_w4_asym_bf16(
 
 fn get_body_weight_mut<'a>(model: &'a mut Lfm2Model, site: &str) -> Result<&'a mut LinearWeight> {
     let parts: Vec<&str> = site.split('.').collect();
-    ensure!(parts.len() == 4 && parts[0] == "layers", "invalid body site {site}");
+    ensure!(
+        parts.len() == 4 && parts[0] == "layers",
+        "invalid body site {site}"
+    );
     let layer_idx: usize = parts[1].parse()?;
     let layer = &mut model.weights.layers[layer_idx];
     match (parts[2], parts[3]) {
@@ -406,18 +435,58 @@ fn enumerate_77_sites(model: &Lfm2Model) -> Vec<(String, String, usize, usize)> 
     for (idx, layer) in model.weights.layers.iter().enumerate() {
         match &layer.operator {
             OperatorWeights::Conv(c) => {
-                sites.push((format!("layers.{idx}.conv.input"), "conv.input".into(), c.input.dims()[0], c.input.dims()[1]));
-                sites.push((format!("layers.{idx}.conv.output"), "conv.output".into(), c.output.dims()[0], c.output.dims()[1]));
+                sites.push((
+                    format!("layers.{idx}.conv.input"),
+                    "conv.input".into(),
+                    c.input.dims()[0],
+                    c.input.dims()[1],
+                ));
+                sites.push((
+                    format!("layers.{idx}.conv.output"),
+                    "conv.output".into(),
+                    c.output.dims()[0],
+                    c.output.dims()[1],
+                ));
             }
             OperatorWeights::Attention(a) => {
-                sites.push((format!("layers.{idx}.attention.query"), "attention.query".into(), a.query.dims()[0], a.query.dims()[1]));
-                sites.push((format!("layers.{idx}.attention.key"), "attention.key".into(), a.key.dims()[0], a.key.dims()[1]));
-                sites.push((format!("layers.{idx}.attention.value"), "attention.value".into(), a.value.dims()[0], a.value.dims()[1]));
-                sites.push((format!("layers.{idx}.attention.output"), "attention.output".into(), a.output.dims()[0], a.output.dims()[1]));
+                sites.push((
+                    format!("layers.{idx}.attention.query"),
+                    "attention.query".into(),
+                    a.query.dims()[0],
+                    a.query.dims()[1],
+                ));
+                sites.push((
+                    format!("layers.{idx}.attention.key"),
+                    "attention.key".into(),
+                    a.key.dims()[0],
+                    a.key.dims()[1],
+                ));
+                sites.push((
+                    format!("layers.{idx}.attention.value"),
+                    "attention.value".into(),
+                    a.value.dims()[0],
+                    a.value.dims()[1],
+                ));
+                sites.push((
+                    format!("layers.{idx}.attention.output"),
+                    "attention.output".into(),
+                    a.output.dims()[0],
+                    a.output.dims()[1],
+                ));
             }
         }
-        sites.push((format!("layers.{idx}.mlp.gate_up"), "mlp.gate_up".into(), layer.feed_forward.gate_up.dims()[0], layer.feed_forward.gate_up.dims()[1]));
-        sites.push((format!("layers.{idx}.mlp.down"), "mlp.down".into(), layer.feed_forward.down.dims()[0], layer.feed_forward.down.dims()[1]));
+        sites.push((
+            format!("layers.{idx}.mlp.gate_up"),
+            "mlp.gate_up".into(),
+            layer.feed_forward.gate_up.dims()[0],
+            layer.feed_forward.gate_up.dims()[1],
+        ));
+        sites.push((
+            format!("layers.{idx}.mlp.down"),
+            "mlp.down".into(),
+            layer.feed_forward.down.dims()[0],
+            layer.feed_forward.down.dims()[1],
+        ));
     }
     let e = model.weights.embedding.dims();
     sites.push(("lm_head".into(), "lm_head".into(), e[0], e[1]));
@@ -430,7 +499,8 @@ fn eval_lm_head_w4_on_dev(
     dev: &DevEvalBatch,
     group_size: usize,
 ) -> Result<(LogitDistributionMetrics, f64, f64)> {
-    let (lm_deq, wn, wc) = quantize_dequant_w4_asym_bf16(runtime, &model.weights.embedding, group_size)?;
+    let (lm_deq, wn, wc) =
+        quantize_dequant_w4_asym_bf16(runtime, &model.weights.embedding, group_size)?;
     let mut cand_logits = Vec::with_capacity(dev.ref_logits.len());
     // Capture final_rms_norm at each of the decode_steps for each prompt and project with lm_deq!
     // To keep index order identical to `run_batched_teacher_forced` (step-major, slot-minor):
@@ -441,14 +511,21 @@ fn eval_lm_head_w4_on_dev(
         let plen = p.len() - dev.decode_steps;
         let mut cap = HiddenCapture::default();
         let _ = model.forward_logits_captured(runtime, &mut cache, &p[..plen], &mut cap)?;
-        let h_vec = cap.into_points().remove("final_rms_norm").context("missing norm")?;
+        let h_vec = cap
+            .into_points()
+            .remove("final_rms_norm")
+            .context("missing norm")?;
         let h_gpu = runtime.upload(&h_vec, Shape::new([1, model.config().hidden_size]))?;
         let l_gpu = ops::linear_bf16(runtime, &h_gpu, &lm_deq)?;
         per_slot[slot].push(runtime.download(&l_gpu)?);
         for step in 0..(dev.decode_steps - 1) {
             let mut cap = HiddenCapture::default();
-            let _ = model.forward_logits_captured(runtime, &mut cache, &[p[plen + step]], &mut cap)?;
-            let h_vec = cap.into_points().remove("final_rms_norm").context("missing norm")?;
+            let _ =
+                model.forward_logits_captured(runtime, &mut cache, &[p[plen + step]], &mut cap)?;
+            let h_vec = cap
+                .into_points()
+                .remove("final_rms_norm")
+                .context("missing norm")?;
             let h_gpu = runtime.upload(&h_vec, Shape::new([1, model.config().hidden_size]))?;
             let l_gpu = ops::linear_bf16(runtime, &h_gpu, &lm_deq)?;
             per_slot[slot].push(runtime.download(&l_gpu)?);
@@ -585,7 +662,11 @@ fn evaluate_policy_assignment(
                 enabled_fp8_sites.push(site.clone());
             }
             SitePrecisionChoice::W4AsymG32 | SitePrecisionChoice::W4AsymG64 => {
-                let g = if choice == SitePrecisionChoice::W4AsymG32 { 32 } else { 64 };
+                let g = if choice == SitePrecisionChoice::W4AsymG32 {
+                    32
+                } else {
+                    64
+                };
                 if site == "lm_head" {
                     lm_head_w4_group = Some(g);
                 } else {
@@ -614,7 +695,8 @@ fn evaluate_policy_assignment(
         let (m, _, _) = eval_lm_head_w4_on_dev(runtime, model, dev, g)?;
         (m, hn, hc)
     } else {
-        let (cand_logits, _) = run_batched_teacher_forced(runtime, model, &dev.prompts, dev.decode_steps)?;
+        let (cand_logits, _) =
+            run_batched_teacher_forced(runtime, model, &dev.prompts, dev.decode_steps)?;
         let metrics = eval_logits(dev, &cand_logits)?;
         let h_cands = capture_final_hidden(runtime, model, &dev.prompts, dev.decode_steps)?;
         let (hn, hc) = hidden_nrmse_and_cos(&dev.ref_final_hidden, &h_cands);
@@ -650,7 +732,8 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
     let holdout_sha = split_fingerprint(&manifest.heldout_acceptance_split);
     // Strictly NEVER touch `manifest.heldout_acceptance_split` beyond recording its SHA-256 fingerprint!
 
-    let fp8_policy: Fp8PrecisionPolicy = serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
     let fp8_enabled_set: HashMap<String, bool> = fp8_policy
         .sites
         .iter()
@@ -659,7 +742,13 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
 
     let mut model = Lfm2Model::load(&runtime, &model_dir())?;
     let decode_steps = 16usize;
-    let dev = build_dev_eval_batch(&runtime, &model, &tokenizer, &manifest.dev_validation_split, decode_steps)?;
+    let dev = build_dev_eval_batch(
+        &runtime,
+        &model,
+        &tokenizer,
+        &manifest.dev_validation_split,
+        decode_steps,
+    )?;
     let ref_self = eval_logits(&dev, &dev.ref_logits)?;
 
     // Measure Campaign V FP8 baseline on the exact same dev split.
@@ -707,7 +796,8 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
                 let lw = get_body_weight_mut(&mut model, site)?;
                 lw.bf16.replace(deq64).context("missing bf16")?
             };
-            let (l64, _) = run_batched_teacher_forced(&runtime, &model, &dev.prompts, decode_steps)?;
+            let (l64, _) =
+                run_batched_teacher_forced(&runtime, &model, &dev.prompts, decode_steps)?;
             let m64 = eval_logits(&dev, &l64)?;
             // g=32
             let (deq32, wn32, _) = quantize_dequant_w4_asym_bf16(&runtime, &orig, 32)?;
@@ -715,7 +805,8 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
                 let lw = get_body_weight_mut(&mut model, site)?;
                 lw.bf16 = Some(deq32);
             }
-            let (l32, _) = run_batched_teacher_forced(&runtime, &model, &dev.prompts, decode_steps)?;
+            let (l32, _) =
+                run_batched_teacher_forced(&runtime, &model, &dev.prompts, decode_steps)?;
             let m32 = eval_logits(&dev, &l32)?;
             // Restore original BF16
             {
@@ -725,8 +816,12 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
             (m64, wn64, m32, wn32)
         };
 
-        let mb_saved = (SitePrecisionChoice::Bf16.m1_bytes(params) - SitePrecisionChoice::W4AsymG64.m1_bytes(params)) as f64 / 1e6;
-        let us_saved = (SitePrecisionChoice::Bf16.cold_dram_m1_us(*n, *k) - SitePrecisionChoice::W4AsymG64.cold_dram_m1_us(*n, *k)).max(0.1);
+        let mb_saved = (SitePrecisionChoice::Bf16.m1_bytes(params)
+            - SitePrecisionChoice::W4AsymG64.m1_bytes(params)) as f64
+            / 1e6;
+        let us_saved = (SitePrecisionChoice::Bf16.cold_dram_m1_us(*n, *k)
+            - SitePrecisionChoice::W4AsymG64.cold_dram_m1_us(*n, *k))
+        .max(0.1);
         let ppl_pct_64 = (m64.perplexity_delta / m64.reference_perplexity) * 100.0;
         let ppl_pct_32 = (m32.perplexity_delta / m32.reference_perplexity) * 100.0;
 
@@ -758,29 +853,93 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
         });
     }
 
-    let kl64_map: HashMap<String, f64> = site_rows.iter().map(|r| (r.site.clone(), r.w4_g64_mean_kl)).collect();
-    let kl32_map: HashMap<String, f64> = site_rows.iter().map(|r| (r.site.clone(), r.w4_g32_mean_kl)).collect();
+    let kl64_map: HashMap<String, f64> = site_rows
+        .iter()
+        .map(|r| (r.site.clone(), r.w4_g64_mean_kl))
+        .collect();
+    let kl32_map: HashMap<String, f64> = site_rows
+        .iter()
+        .map(|r| (r.site.clone(), r.w4_g32_mean_kl))
+        .collect();
 
     // =========================================================================
     // M41.3 — Multi-site interaction & compounding analysis
     // =========================================================================
     let interaction_specs: Vec<(&str, SitePrecisionChoice, Box<dyn Fn(&str) -> bool>)> = vec![
-        ("all_mlp_gate_up_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s.ends_with(".mlp.gate_up"))),
-        ("all_mlp_down_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s.ends_with(".mlp.down"))),
-        ("all_mlp_32_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s.contains(".mlp."))),
-        ("all_mlp_32_g32", SitePrecisionChoice::W4AsymG32, Box::new(|s| s.contains(".mlp."))),
-        ("all_conv_20_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s.contains(".conv."))),
-        ("all_conv_20_g32", SitePrecisionChoice::W4AsymG32, Box::new(|s| s.contains(".conv."))),
-        ("all_attn_24_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s.contains(".attention."))),
-        ("all_mlp_conv_52_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s.contains(".mlp.") || s.contains(".conv."))),
-        ("all_mlp_conv_52_g32", SitePrecisionChoice::W4AsymG32, Box::new(|s| s.contains(".mlp.") || s.contains(".conv."))),
-        ("all_76_body_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| s != "lm_head")),
-        ("all_76_body_g32", SitePrecisionChoice::W4AsymG32, Box::new(|s| s != "lm_head")),
-        ("all_77_full_g64", SitePrecisionChoice::W4AsymG64, Box::new(|_| true)),
-        ("all_77_full_g32", SitePrecisionChoice::W4AsymG32, Box::new(|_| true)),
-        ("consec_mlp_l6_l11_g64", SitePrecisionChoice::W4AsymG64, Box::new(|s| {
-            (6..=11).any(|l| s == format!("layers.{l}.mlp.gate_up") || s == format!("layers.{l}.mlp.down"))
-        })),
+        (
+            "all_mlp_gate_up_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s.ends_with(".mlp.gate_up")),
+        ),
+        (
+            "all_mlp_down_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s.ends_with(".mlp.down")),
+        ),
+        (
+            "all_mlp_32_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s.contains(".mlp.")),
+        ),
+        (
+            "all_mlp_32_g32",
+            SitePrecisionChoice::W4AsymG32,
+            Box::new(|s| s.contains(".mlp.")),
+        ),
+        (
+            "all_conv_20_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s.contains(".conv.")),
+        ),
+        (
+            "all_conv_20_g32",
+            SitePrecisionChoice::W4AsymG32,
+            Box::new(|s| s.contains(".conv.")),
+        ),
+        (
+            "all_attn_24_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s.contains(".attention.")),
+        ),
+        (
+            "all_mlp_conv_52_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s.contains(".mlp.") || s.contains(".conv.")),
+        ),
+        (
+            "all_mlp_conv_52_g32",
+            SitePrecisionChoice::W4AsymG32,
+            Box::new(|s| s.contains(".mlp.") || s.contains(".conv.")),
+        ),
+        (
+            "all_76_body_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| s != "lm_head"),
+        ),
+        (
+            "all_76_body_g32",
+            SitePrecisionChoice::W4AsymG32,
+            Box::new(|s| s != "lm_head"),
+        ),
+        (
+            "all_77_full_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|_| true),
+        ),
+        (
+            "all_77_full_g32",
+            SitePrecisionChoice::W4AsymG32,
+            Box::new(|_| true),
+        ),
+        (
+            "consec_mlp_l6_l11_g64",
+            SitePrecisionChoice::W4AsymG64,
+            Box::new(|s| {
+                (6..=11).any(|l| {
+                    s == format!("layers.{l}.mlp.gate_up") || s == format!("layers.{l}.mlp.down")
+                })
+            }),
+        ),
     ];
 
     let mut interactions = Vec::new();
@@ -792,19 +951,28 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
             if pred(site) {
                 assign.insert(site.clone(), choice);
                 count += 1;
-                sum_kl += if choice == SitePrecisionChoice::W4AsymG32 { kl32_map[site] } else { kl64_map[site] };
+                sum_kl += if choice == SitePrecisionChoice::W4AsymG32 {
+                    kl32_map[site]
+                } else {
+                    kl64_map[site]
+                };
             } else {
                 assign.insert(site.clone(), SitePrecisionChoice::Bf16);
             }
         }
-        let (m, hn, hc) = evaluate_policy_assignment(&runtime, &mut model, &dev, &fp8_policy, &assign)?;
+        let (m, hn, hc) =
+            evaluate_policy_assignment(&runtime, &mut model, &dev, &fp8_policy, &assign)?;
         interactions.push(InteractionTestRow {
             name: name.to_string(),
             site_count: count,
             variant: format!("{choice:?}"),
             sum_single_kl: sum_kl,
             actual_mean_kl: m.mean_kl_bf16_to_candidate,
-            compounding_ratio: if sum_kl > 0.0 { m.mean_kl_bf16_to_candidate / sum_kl } else { 1.0 },
+            compounding_ratio: if sum_kl > 0.0 {
+                m.mean_kl_bf16_to_candidate / sum_kl
+            } else {
+                1.0
+            },
             p95_kl: m.p95_kl_bf16_to_candidate,
             top1: m.top1_agreement,
             top5: m.mean_top5_overlap,
@@ -832,7 +1000,10 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
     };
 
     fs::create_dir_all("docs/campaign_vi/policies")?;
-    fs::write("docs/campaign_vi/m41_sensitivity_matrix.json", serde_json::to_string_pretty(&m41_report)?)?;
+    fs::write(
+        "docs/campaign_vi/m41_sensitivity_matrix.json",
+        serde_json::to_string_pretty(&m41_report)?,
+    )?;
 
     println!("=== M41 Top-10 Most Sensitive Sites (W4 Asym g=64 KL) ===");
     let mut sorted_sens: Vec<&SiteSensitivityRow> = m41_report.sites.iter().collect();
@@ -840,15 +1011,26 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
     for r in sorted_sens.iter().take(10) {
         println!(
             "  {:28} params={:9} g64_KL={:.5} (g32={:.5}) top1_64={:.3} kl/MB={:.5}",
-            r.site, r.params, r.w4_g64_mean_kl, r.w4_g32_mean_kl, r.w4_g64_top1, r.kl_per_mb_saved_g64
+            r.site,
+            r.params,
+            r.w4_g64_mean_kl,
+            r.w4_g32_mean_kl,
+            r.w4_g64_top1,
+            r.kl_per_mb_saved_g64
         );
     }
     println!("=== M41.3 Interaction & Compounding Analysis ===");
     for it in &m41_report.interactions {
         println!(
             "  {:24} n={:2} sumKL={:.4} actKL={:.4} ratio={:.2}x top1={:.3} hNRMSE={:.4} ppl={:+.2}%",
-            it.name, it.site_count, it.sum_single_kl, it.actual_mean_kl, it.compounding_ratio,
-            it.top1, it.final_hidden_nrmse, it.ppl_delta_pct
+            it.name,
+            it.site_count,
+            it.sum_single_kl,
+            it.actual_mean_kl,
+            it.compounding_ratio,
+            it.top1,
+            it.final_hidden_nrmse,
+            it.ppl_delta_pct
         );
     }
 
@@ -863,18 +1045,27 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
         .iter()
         .filter(|r| r.site != "lm_head")
         .collect();
-    ranked_body.sort_by(|a, b| a.kl_per_mb_saved_g64.partial_cmp(&b.kl_per_mb_saved_g64).unwrap());
+    ranked_body.sort_by(|a, b| {
+        a.kl_per_mb_saved_g64
+            .partial_cmp(&b.kl_per_mb_saved_g64)
+            .unwrap()
+    });
 
     let cv_traffic_mb = 1820.33f64;
     let cv_resident_linear_mb = 2860.51f64; // 2340.42 MB BF16 + 520.09 MB FP8 decode copy
     let fixed_non_linear_ms = 0.55f64; // Measured M39 non-linear + attention + graph overhead at C=128
 
-    let mut candidate_specs: Vec<(String, String, BTreeMap<String, SitePrecisionChoice>)> = Vec::new();
+    let mut candidate_specs: Vec<(String, String, BTreeMap<String, SitePrecisionChoice>)> =
+        Vec::new();
 
     // Helper: build an assignment by compressing the top `k_body` least-sensitive body sites
     // (ranked by KL per MB saved) with `body_choice`, optionally upgrading the most-sensitive
     // compressed sites to `g=32` or retaining FP8/BF16 on the remaining sites.
-    let make_greedy = |k_g64: usize, k_g32: usize, lm_choice: SitePrecisionChoice, use_cv_fp8_rest: bool| -> BTreeMap<String, SitePrecisionChoice> {
+    let make_greedy = |k_g64: usize,
+                       k_g32: usize,
+                       lm_choice: SitePrecisionChoice,
+                       use_cv_fp8_rest: bool|
+     -> BTreeMap<String, SitePrecisionChoice> {
         let mut map = BTreeMap::new();
         for (idx, r) in ranked_body.iter().enumerate() {
             let choice = if idx < k_g64 {
@@ -893,25 +1084,81 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
     };
 
     // Sweep a clean 12-point Pareto frontier spanning Quality-First, Balanced, Memory-First, and Aggressive!
-    candidate_specs.push(("p01_quality_first_top32_g32_lmfp8".into(), "quality_first".into(), make_greedy(0, 32, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p02_quality_first_top44_g32_lmfp8".into(), "quality_first".into(), make_greedy(0, 44, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p03_quality_first_top56_g32_lmfp8".into(), "quality_first".into(), make_greedy(0, 56, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p04_quality_first_top64_g32_lmfp8".into(), "quality_first".into(), make_greedy(0, 64, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p05_balanced_36g64_24g32_lmfp8".into(), "balanced".into(), make_greedy(36, 24, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p06_balanced_48g64_16g32_lmfp8".into(), "balanced".into(), make_greedy(48, 16, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p07_balanced_56g64_12g32_lmfp8".into(), "balanced".into(), make_greedy(56, 12, SitePrecisionChoice::Fp8E4m3, true)));
-    candidate_specs.push(("p08_balanced_64g64_8g32_lmfp8".into(), "balanced".into(), make_greedy(64, 8, SitePrecisionChoice::Fp8E4m3, false)));
-    candidate_specs.push(("p09_memory_first_76body_g32_lmbf16".into(), "memory_first".into(), make_greedy(0, 76, SitePrecisionChoice::Bf16, false)));
-    candidate_specs.push(("p10_memory_first_60g64_16g32_lmbf16".into(), "memory_first".into(), make_greedy(60, 16, SitePrecisionChoice::Bf16, false)));
-    candidate_specs.push(("p11_memory_first_76body_g64_lmfp8".into(), "memory_first".into(), make_greedy(76, 0, SitePrecisionChoice::Fp8E4m3, false)));
-    candidate_specs.push(("p12_aggressive_all77_g32".into(), "aggressive_experimental".into(), make_greedy(0, 76, SitePrecisionChoice::W4AsymG32, false)));
-    candidate_specs.push(("p13_aggressive_all77_g64".into(), "aggressive_experimental".into(), make_greedy(76, 0, SitePrecisionChoice::W4AsymG64, false)));
+    candidate_specs.push((
+        "p01_quality_first_top32_g32_lmfp8".into(),
+        "quality_first".into(),
+        make_greedy(0, 32, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p02_quality_first_top44_g32_lmfp8".into(),
+        "quality_first".into(),
+        make_greedy(0, 44, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p03_quality_first_top56_g32_lmfp8".into(),
+        "quality_first".into(),
+        make_greedy(0, 56, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p04_quality_first_top64_g32_lmfp8".into(),
+        "quality_first".into(),
+        make_greedy(0, 64, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p05_balanced_36g64_24g32_lmfp8".into(),
+        "balanced".into(),
+        make_greedy(36, 24, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p06_balanced_48g64_16g32_lmfp8".into(),
+        "balanced".into(),
+        make_greedy(48, 16, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p07_balanced_56g64_12g32_lmfp8".into(),
+        "balanced".into(),
+        make_greedy(56, 12, SitePrecisionChoice::Fp8E4m3, true),
+    ));
+    candidate_specs.push((
+        "p08_balanced_64g64_8g32_lmfp8".into(),
+        "balanced".into(),
+        make_greedy(64, 8, SitePrecisionChoice::Fp8E4m3, false),
+    ));
+    candidate_specs.push((
+        "p09_memory_first_76body_g32_lmbf16".into(),
+        "memory_first".into(),
+        make_greedy(0, 76, SitePrecisionChoice::Bf16, false),
+    ));
+    candidate_specs.push((
+        "p10_memory_first_60g64_16g32_lmbf16".into(),
+        "memory_first".into(),
+        make_greedy(60, 16, SitePrecisionChoice::Bf16, false),
+    ));
+    candidate_specs.push((
+        "p11_memory_first_76body_g64_lmfp8".into(),
+        "memory_first".into(),
+        make_greedy(76, 0, SitePrecisionChoice::Fp8E4m3, false),
+    ));
+    candidate_specs.push((
+        "p12_aggressive_all77_g32".into(),
+        "aggressive_experimental".into(),
+        make_greedy(0, 76, SitePrecisionChoice::W4AsymG32, false),
+    ));
+    candidate_specs.push((
+        "p13_aggressive_all77_g64".into(),
+        "aggressive_experimental".into(),
+        make_greedy(76, 0, SitePrecisionChoice::W4AsymG64, false),
+    ));
 
-    let site_dims: HashMap<String, (usize, usize)> = sites_info.iter().map(|(s, _, n, k)| (s.clone(), (*n, *k))).collect();
+    let site_dims: HashMap<String, (usize, usize)> = sites_info
+        .iter()
+        .map(|(s, _, n, k)| (s.clone(), (*n, *k)))
+        .collect();
     let mut evaluated_policies = Vec::with_capacity(candidate_specs.len());
 
     for (name, pclass, assign) in candidate_specs {
-        let (m, hn, hc) = evaluate_policy_assignment(&runtime, &mut model, &dev, &fp8_policy, &assign)?;
+        let (m, hn, hc) =
+            evaluate_policy_assignment(&runtime, &mut model, &dev, &fp8_policy, &assign)?;
         let mut c_g64 = 0usize;
         let mut c_g32 = 0usize;
         let mut c_fp8 = 0usize;
@@ -950,8 +1197,15 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
         // - Acceptable production candidate: mean_kl <= 0.06, final_hidden_nrmse <= 0.14, top1 >= 0.85, ppl_delta <= +5%
         // - Strict quality-first: mean_kl <= 0.03, final_hidden_nrmse <= 0.10, top1 >= 0.90, ppl_delta <= +2%
         let (status, reason) = if m.non_finite_logits > 0 {
-            ("REJECTED".to_string(), Some(format!("non_finite_logits={}", m.non_finite_logits)))
-        } else if m.mean_kl_bf16_to_candidate > 0.08 || hn > 0.16 || m.top1_agreement < 0.82 || ppl_pct > 6.0 {
+            (
+                "REJECTED".to_string(),
+                Some(format!("non_finite_logits={}", m.non_finite_logits)),
+            )
+        } else if m.mean_kl_bf16_to_candidate > 0.08
+            || hn > 0.16
+            || m.top1_agreement < 0.82
+            || ppl_pct > 6.0
+        {
             (
                 "REJECTED".to_string(),
                 Some(format!(
@@ -1001,18 +1255,35 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
         evaluated_candidates: evaluated_policies.len(),
         candidates: evaluated_policies,
     };
-    fs::write("docs/campaign_vi/m42_policy_pareto.json", serde_json::to_string_pretty(&m42_report)?)?;
+    fs::write(
+        "docs/campaign_vi/m42_policy_pareto.json",
+        serde_json::to_string_pretty(&m42_report)?,
+    )?;
 
     println!("=== M42 Sensitivity-Aware Policy Pareto Frontier ===");
     for p in &m42_report.candidates {
         println!(
             "  {:36} g64={:2} g32={:2} fp8={:2} bf16={:2} | traf={:6.1}MB ({:+.1}%) estTPOT={:.2}ms ({:.2}x) resSave={:6.0}MB | KL={:.4} top1={:.3} hNRMSE={:.4} ppl={:+.2}% [{}]",
-            p.name, p.w4_g64_sites, p.w4_g32_sites, p.fp8_sites, p.bf16_sites,
-            p.m1_traffic_mb, -p.m1_traffic_reduction_vs_cv_pct, p.est_m1_tpot_ms, p.est_m1_speedup_vs_cv, p.vram_saved_vs_cv_mb,
-            p.dev_mean_kl, p.dev_top1, p.dev_hidden_nrmse, p.dev_ppl_delta_pct, p.accepted_status
+            p.name,
+            p.w4_g64_sites,
+            p.w4_g32_sites,
+            p.fp8_sites,
+            p.bf16_sites,
+            p.m1_traffic_mb,
+            -p.m1_traffic_reduction_vs_cv_pct,
+            p.est_m1_tpot_ms,
+            p.est_m1_speedup_vs_cv,
+            p.vram_saved_vs_cv_mb,
+            p.dev_mean_kl,
+            p.dev_top1,
+            p.dev_hidden_nrmse,
+            p.dev_ppl_delta_pct,
+            p.accepted_status
         );
     }
-    println!("M41/M42 JSON written to docs/campaign_vi/m41_sensitivity_matrix.json & m42_policy_pareto.json");
+    println!(
+        "M41/M42 JSON written to docs/campaign_vi/m41_sensitivity_matrix.json & m42_policy_pareto.json"
+    );
     let _ = Path::new("docs/campaign_vi");
     Ok(())
 }
@@ -1075,17 +1346,28 @@ fn m42_run_refined_pareto() -> Result<()> {
     let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
     let ds_raw = fs::read(dataset_path())?;
     let manifest: DatasetManifest = serde_json::from_slice(&ds_raw)?;
-    let m41: M41SavedReport = serde_json::from_str(&fs::read_to_string("docs/campaign_vi/m41_sensitivity_matrix.json")?)?;
-    let fp8_policy: Fp8PrecisionPolicy = serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let m41: M41SavedReport = serde_json::from_str(&fs::read_to_string(
+        "docs/campaign_vi/m41_sensitivity_matrix.json",
+    )?)?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
     let mut model = Lfm2Model::load(&runtime, &model_dir())?;
-    let dev = build_dev_eval_batch(&runtime, &model, &tokenizer, &manifest.dev_validation_split, 16)?;
+    let dev = build_dev_eval_batch(
+        &runtime,
+        &model,
+        &tokenizer,
+        &manifest.dev_validation_split,
+        16,
+    )?;
 
     // Rank body sites by pure `w4_g32_mean_kl` (with early-layer amplification penalty for layers 0..=1)
     // AND build a second ranking by `w4_g32_mean_kl / mb_saved` with layers 0..=1 protected!
-    let mut by_pure_kl: Vec<&M41SavedSite> = m41.sites.iter().filter(|s| s.site != "lm_head").collect();
+    let mut by_pure_kl: Vec<&M41SavedSite> =
+        m41.sites.iter().filter(|s| s.site != "lm_head").collect();
     by_pure_kl.sort_by(|a, b| a.w4_g32_mean_kl.partial_cmp(&b.w4_g32_mean_kl).unwrap());
 
-    let mut by_eff_protected: Vec<&M41SavedSite> = m41.sites.iter().filter(|s| s.site != "lm_head").collect();
+    let mut by_eff_protected: Vec<&M41SavedSite> =
+        m41.sites.iter().filter(|s| s.site != "lm_head").collect();
     by_eff_protected.sort_by(|a, b| {
         let score = |s: &M41SavedSite| -> f64 {
             let early_pen = if s.site.starts_with("layers.0.") || s.site.starts_with("layers.1.") {
@@ -1095,13 +1377,20 @@ fn m42_run_refined_pareto() -> Result<()> {
             } else {
                 1.0
             };
-            let mb = (SitePrecisionChoice::Bf16.m1_bytes(s.params) - SitePrecisionChoice::W4AsymG32.m1_bytes(s.params)) as f64 / 1e6;
+            let mb = (SitePrecisionChoice::Bf16.m1_bytes(s.params)
+                - SitePrecisionChoice::W4AsymG32.m1_bytes(s.params)) as f64
+                / 1e6;
             (s.w4_g32_mean_kl * early_pen) / mb.max(1.0)
         };
         score(a).partial_cmp(&score(b)).unwrap()
     });
 
-    let make_from_rank = |ranked: &[&M41SavedSite], k_g64: usize, k_g32: usize, lm_choice: SitePrecisionChoice, keep_cv_fp8: bool| -> BTreeMap<String, SitePrecisionChoice> {
+    let make_from_rank = |ranked: &[&M41SavedSite],
+                          k_g64: usize,
+                          k_g32: usize,
+                          lm_choice: SitePrecisionChoice,
+                          keep_cv_fp8: bool|
+     -> BTreeMap<String, SitePrecisionChoice> {
         let mut map = BTreeMap::new();
         for (idx, s) in ranked.iter().enumerate() {
             let ch = if idx < k_g64 {
@@ -1121,29 +1410,116 @@ fn m42_run_refined_pareto() -> Result<()> {
 
     // Also include a pure-W4+BF16 (zero FP8 shadow copy!) option for each class so we see the exact VRAM-vs-quality trade-off!
     let specs: Vec<(String, String, BTreeMap<String, SitePrecisionChoice>)> = vec![
-        ("q1_prot_top16_g32_cvfp8".into(), "quality_first".into(), make_from_rank(&by_eff_protected, 0, 16, SitePrecisionChoice::Fp8E4m3, true)),
-        ("q2_prot_top24_g32_cvfp8".into(), "quality_first".into(), make_from_rank(&by_eff_protected, 0, 24, SitePrecisionChoice::Fp8E4m3, true)),
-        ("q3_prot_top32_g32_cvfp8".into(), "quality_first".into(), make_from_rank(&by_eff_protected, 0, 32, SitePrecisionChoice::Fp8E4m3, true)),
-        ("q4_purekl_top32_g32_cvfp8".into(), "quality_first".into(), make_from_rank(&by_pure_kl, 0, 32, SitePrecisionChoice::Fp8E4m3, true)),
-        ("b1_prot_top40_g32_cvfp8".into(), "balanced".into(), make_from_rank(&by_eff_protected, 0, 40, SitePrecisionChoice::Fp8E4m3, true)),
-        ("b2_prot_top48_g32_cvfp8".into(), "balanced".into(), make_from_rank(&by_eff_protected, 0, 48, SitePrecisionChoice::Fp8E4m3, true)),
-        ("b3_prot_top56_g32_cvfp8".into(), "balanced".into(), make_from_rank(&by_eff_protected, 0, 56, SitePrecisionChoice::Fp8E4m3, true)),
-        ("b4_prot_24g64_28g32_cvfp8".into(), "balanced".into(), make_from_rank(&by_eff_protected, 24, 28, SitePrecisionChoice::Fp8E4m3, true)),
-        ("m1_prot_top64_g32_lmfp8".into(), "memory_first".into(), make_from_rank(&by_eff_protected, 0, 64, SitePrecisionChoice::Fp8E4m3, false)),
-        ("m2_prot_top68_g32_lmbf16".into(), "memory_first".into(), make_from_rank(&by_eff_protected, 0, 68, SitePrecisionChoice::Bf16, false)),
-        ("m3_prot_32g64_36g32_lmfp8".into(), "memory_first".into(), make_from_rank(&by_eff_protected, 32, 36, SitePrecisionChoice::Fp8E4m3, false)),
-        ("a1_all76_g32_lmfp8".into(), "aggressive_experimental".into(), make_from_rank(&by_eff_protected, 0, 76, SitePrecisionChoice::Fp8E4m3, false)),
-        ("a2_all77_g64".into(), "aggressive_experimental".into(), make_from_rank(&by_eff_protected, 76, 0, SitePrecisionChoice::W4AsymG64, false)),
+        (
+            "q1_prot_top16_g32_cvfp8".into(),
+            "quality_first".into(),
+            make_from_rank(&by_eff_protected, 0, 16, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "q2_prot_top24_g32_cvfp8".into(),
+            "quality_first".into(),
+            make_from_rank(&by_eff_protected, 0, 24, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "q3_prot_top32_g32_cvfp8".into(),
+            "quality_first".into(),
+            make_from_rank(&by_eff_protected, 0, 32, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "q4_purekl_top32_g32_cvfp8".into(),
+            "quality_first".into(),
+            make_from_rank(&by_pure_kl, 0, 32, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "b1_prot_top40_g32_cvfp8".into(),
+            "balanced".into(),
+            make_from_rank(&by_eff_protected, 0, 40, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "b2_prot_top48_g32_cvfp8".into(),
+            "balanced".into(),
+            make_from_rank(&by_eff_protected, 0, 48, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "b3_prot_top56_g32_cvfp8".into(),
+            "balanced".into(),
+            make_from_rank(&by_eff_protected, 0, 56, SitePrecisionChoice::Fp8E4m3, true),
+        ),
+        (
+            "b4_prot_24g64_28g32_cvfp8".into(),
+            "balanced".into(),
+            make_from_rank(
+                &by_eff_protected,
+                24,
+                28,
+                SitePrecisionChoice::Fp8E4m3,
+                true,
+            ),
+        ),
+        (
+            "m1_prot_top64_g32_lmfp8".into(),
+            "memory_first".into(),
+            make_from_rank(
+                &by_eff_protected,
+                0,
+                64,
+                SitePrecisionChoice::Fp8E4m3,
+                false,
+            ),
+        ),
+        (
+            "m2_prot_top68_g32_lmbf16".into(),
+            "memory_first".into(),
+            make_from_rank(&by_eff_protected, 0, 68, SitePrecisionChoice::Bf16, false),
+        ),
+        (
+            "m3_prot_32g64_36g32_lmfp8".into(),
+            "memory_first".into(),
+            make_from_rank(
+                &by_eff_protected,
+                32,
+                36,
+                SitePrecisionChoice::Fp8E4m3,
+                false,
+            ),
+        ),
+        (
+            "a1_all76_g32_lmfp8".into(),
+            "aggressive_experimental".into(),
+            make_from_rank(
+                &by_eff_protected,
+                0,
+                76,
+                SitePrecisionChoice::Fp8E4m3,
+                false,
+            ),
+        ),
+        (
+            "a2_all77_g64".into(),
+            "aggressive_experimental".into(),
+            make_from_rank(
+                &by_eff_protected,
+                76,
+                0,
+                SitePrecisionChoice::W4AsymG64,
+                false,
+            ),
+        ),
     ];
 
-    let site_dims: HashMap<String, (usize, usize)> = m41.sites.iter().map(|s| (s.site.clone(), (s.n, s.k))).collect();
+    let site_dims: HashMap<String, (usize, usize)> = m41
+        .sites
+        .iter()
+        .map(|s| (s.site.clone(), (s.n, s.k)))
+        .collect();
     let cv_traffic_mb = 1820.33f64;
     let cv_resident_linear_mb = 2860.51f64;
     let fixed_non_linear_ms = 0.55f64;
     let mut rows = Vec::with_capacity(specs.len());
 
     for (name, pclass, assign) in specs {
-        let (m, hn, hc) = evaluate_policy_assignment(&runtime, &mut model, &dev, &fp8_policy, &assign)?;
+        let (m, hn, hc) =
+            evaluate_policy_assignment(&runtime, &mut model, &dev, &fp8_policy, &assign)?;
         let (mut c_g64, mut c_g32, mut c_fp8, mut c_bf16) = (0, 0, 0, 0);
         let (mut m1_bytes, mut res_bytes) = (0usize, 0usize);
         let mut est_lin_us = 0.0f64;
@@ -1177,7 +1553,10 @@ fn m42_run_refined_pareto() -> Result<()> {
         // - Balanced / Memory-First: KL <= 0.050, top1 >= 0.90, logit_cos >= 0.975, hidden_cos >= 0.955, ppl_delta <= +4.0%
         // - Experimental: recorded honestly if exceeding production gate.
         let (status, reason) = if m.non_finite_logits > 0 {
-            ("REJECTED".into(), Some(format!("non_finite={}", m.non_finite_logits)))
+            (
+                "REJECTED".into(),
+                Some(format!("non_finite={}", m.non_finite_logits)),
+            )
         } else if m.mean_kl_bf16_to_candidate <= 0.025
             && m.top1_agreement >= 0.92
             && m.mean_logit_cosine >= 0.985
@@ -1235,9 +1614,23 @@ fn m42_run_refined_pareto() -> Result<()> {
     for p in &rows {
         println!(
             "  {:28} g64={:2} g32={:2} fp8={:2} bf16={:2} | traf={:6.1}MB ({:+.1}%) est={:.2}ms ({:.2}x) save={:4.0}MB | KL={:.4} top1={:.3} lCos={:.4} hCos={:.4} hNRMSE={:.4} ppl={:+.2}% [{}]",
-            p.name, p.w4_g64_sites, p.w4_g32_sites, p.fp8_sites, p.bf16_sites,
-            p.m1_traffic_mb, -p.m1_traffic_reduction_vs_cv_pct, p.est_m1_tpot_ms, p.est_m1_speedup_vs_cv, p.vram_saved_vs_cv_mb,
-            p.dev_mean_kl, p.dev_top1, p.dev_logit_cos, p.dev_hidden_cos, p.dev_hidden_nrmse, p.dev_ppl_delta_pct, p.accepted_status
+            p.name,
+            p.w4_g64_sites,
+            p.w4_g32_sites,
+            p.fp8_sites,
+            p.bf16_sites,
+            p.m1_traffic_mb,
+            -p.m1_traffic_reduction_vs_cv_pct,
+            p.est_m1_tpot_ms,
+            p.est_m1_speedup_vs_cv,
+            p.vram_saved_vs_cv_mb,
+            p.dev_mean_kl,
+            p.dev_top1,
+            p.dev_logit_cos,
+            p.dev_hidden_cos,
+            p.dev_hidden_nrmse,
+            p.dev_ppl_delta_pct,
+            p.accepted_status
         );
     }
 
@@ -1254,10 +1647,14 @@ fn m42_run_refined_pareto() -> Result<()> {
                 config_sha256_prefix: "15d6157f".into(),
                 tokenizer_sha256_prefix: "df1d8d5e".into(),
                 hardware_target: "RTX5060-Laptop-SM120-CUDA12.8".into(),
-                quantization_recipe: "w4a16_asymmetric_bf16_scale_zero_mse_clip".into(),
+                quantization_recipe: crate::precision::W4_CANONICAL_QUANTIZATION_RECIPE.into(),
                 mse_clip_grid: 8,
                 dev_validation_split_sha256: m41.dev_validation_split_sha256.clone(),
-                supported_execution_regimes: vec!["pure_decode".into(), "mixed_prefill_decode".into(), "pure_prefill_adaptive".into()],
+                supported_execution_regimes: vec![
+                    "pure_decode".into(),
+                    "mixed_prefill_decode".into(),
+                    "pure_prefill_adaptive".into(),
+                ],
                 m1_traffic_mb: p.m1_traffic_mb,
                 m1_traffic_reduction_vs_cv_pct: p.m1_traffic_reduction_vs_cv_pct,
                 compressed_resident_linear_mb: p.compressed_resident_linear_mb,
@@ -1289,6 +1686,9 @@ fn m42_run_refined_pareto() -> Result<()> {
         candidates: rows,
     };
     let _ = m41.dataset_manifest_sha256;
-    fs::write("docs/campaign_vi/m42_policy_pareto.json", serde_json::to_string_pretty(&report)?)?;
+    fs::write(
+        "docs/campaign_vi/m42_policy_pareto.json",
+        serde_json::to_string_pretty(&report)?,
+    )?;
     Ok(())
 }

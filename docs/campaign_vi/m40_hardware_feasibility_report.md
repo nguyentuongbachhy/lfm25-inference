@@ -30,17 +30,17 @@ Implemented and verified (`m40_int4_kernel_matches_dequant_reference`, `cos > 0.
 
 | Shape `[N, K]` | M | BF16 (µs) | FP8 (µs) | **W4 Asym g=64 (µs)** | **Asym64 vs BF16** | **Asym64 vs FP8** | NF4 g=64 (µs) | W4 Sym g=64 (µs) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `16384×2048` (`mlp.gate_up`) | 1 | 198.3 | 104.5 | **57.7** | **3.44×** | **1.81×** | 59.9 | 71.6 |
-| `16384×2048` (`mlp.gate_up`) | 8 | 188.4 | 99.6 | **92.6** | **2.03×** | **1.08×** | 112.7 | 112.7 |
-| `16384×2048` (`mlp.gate_up`) | 16 | 188.7 | 99.8 | **94.6** | **2.00×** | **1.05×** | 114.9 | 114.9 |
-| `2048×8192` (`mlp.down`) | 1 | 96.7 | 60.7 | **30.9** | **3.13×** | **1.96×** | 33.2 | 30.9 |
-| `2048×8192` (`mlp.down`) | 16 | 96.9 | 53.5 | **87.4** | **1.11×** | 0.61× | 99.8 | 99.8 |
-| `6144×2048` (`conv.input`) | 1 | 73.7 | 42.7 | **23.1** | **3.19×** | **1.85×** | 25.1 | 24.8 |
-| `6144×2048` (`conv.input`) | 16 | 74.2 | 42.9 | **44.1** | **1.68×** | 0.97× | 49.3 | 49.3 |
-| `2048×2048` (`conv.out / attn`) | 1 | 27.7 | 19.2 | **15.3** | **1.81×** | **1.25×** | **11.3** | **10.4** |
-| `2048×2048` (`conv.out / attn`) | 16 | 32.7 | 32.9 | **23.3** | **1.40×** | **1.41×** | 27.1 | 27.1 |
-| `65536×2048` (`lm_head`) | 1 | 930.1 | 397.2 | **225.0** | **4.13×** | **1.77×** | 260.2 | 231.8 |
-| `65536×2048` (`lm_head`) | 16 | 892.5 | 378.7 | **380.1** | **2.35×** | 1.00× | 449.5 | 449.5 |
+| `16384×2048` (`mlp.gate_up`) | 1 | 198.3 | 104.5 | **57.7** | **3.44×** | **1.81×** | 59.9 | 55.5 |
+| `16384×2048` (`mlp.gate_up`) | 8 | 188.4 | 99.6 | **92.6** | **2.03×** | **1.08×** | 112.7 | 89.0 |
+| `16384×2048` (`mlp.gate_up`) | 16 | 188.7 | 99.8 | **94.6** | **2.00×** | **1.05×** | 114.9 | 90.8 |
+| `2048×8192` (`mlp.down`) | 1 | 96.7 | 60.7 | **30.9** | **3.13×** | **1.96×** | 33.2 | 29.2 |
+| `2048×8192` (`mlp.down`) | 16 | 96.9 | 53.5 | **87.4** | **1.11×** | 0.61× | 99.8 | 83.7 |
+| `6144×2048` (`conv.input`) | 1 | 73.7 | 42.7 | **23.1** | **3.19×** | **1.85×** | 25.1 | 22.7 |
+| `6144×2048` (`conv.input`) | 16 | 74.2 | 42.9 | **44.1** | **1.68×** | 0.97× | 49.3 | 43.4 |
+| `2048×2048` (`conv.out / attn`) | 1 | 27.7 | 19.2 | **15.3** | **1.81×** | **1.25×** | **11.3** | **10.6** |
+| `2048×2048` (`conv.out / attn`) | 16 | 32.7 | 32.9 | **23.3** | **1.40×** | **1.41×** | 27.1 | 39.6 |
+| `65536×2048` (`lm_head`) | 1 | 930.1 | 397.2 | **225.0** | **4.13×** | **1.77×** | 260.2 | 212.1 |
+| `65536×2048` (`lm_head`) | 16 | 892.5 | 378.7 | **380.1** | **2.35×** | 1.00× | 449.5 | 340.2 |
 
 ### Real LFM2.5 Weight Local Quantization Accuracy (with 8-point MSE-optimal group clipping)
 
@@ -57,6 +57,6 @@ Implemented and verified (`m40_int4_kernel_matches_dequant_reference`, `cos > 0.
 
 ## 4. Primitive Promotion Gate Verdict
 
-- **PROMOTED**: **`W4A16 Asymmetric + MSE-clip` (`g=64` at `4.50 bpp` and `g=32` at `5.00 bpp`)** — fastest WMMA & GEMV (`3.1×–4.1×` vs BF16, `1.75×–1.96×` vs FP8 at `M=1`; `1.68×–2.35×` vs BF16 at `M=8..16`), lowest local error (`7.56%–8.84%` NRMSE, `>0.996` cosine), zero activation quantization overhead, zero extra cuBLASLt workspace.
+- **PROMOTED**: **`W4A16 Asymmetric + MSE-clip` (`g=64` at `4.50 bpp` and `g=32` at `5.00 bpp`)** — best accuracy-speed trade-off: within ~4–10% of symmetric latency (`3.1×–4.1×` vs BF16, `1.77×–1.96×` vs FP8 at `M=1`; `1.68×–2.35×` vs BF16 at `M=8..16`) while achieving ~20% lower local weight NRMSE (`7.56%–8.84%`, `>0.996` cosine), zero activation quantization overhead, and zero extra cuBLASLt workspace.
 - **RETAINED FOR COMPARISON ONLY**: `NF4 g=64` MSE-clip (`4.25 bpp`, matches `Asym g=64` error with `0.25 bpp` less metadata, ~15% slower in WMMA due to warp-shuffle LUT).
-- **REJECTED**: Native cuBLASLt W4A16/W4A8 (`NOT_SUPPORTED`), NVFP4/MXFP4 W4A4 (quality-rejected), and Uniform Symmetric INT4 (~20% worse NRMSE at identical speed).
+- **REJECTED**: Native cuBLASLt W4A16/W4A8 (`NOT_SUPPORTED`), NVFP4/MXFP4 W4A4 (quality-rejected), and Uniform Symmetric INT4 (4–10% faster raw kernel, but ~20% worse local NRMSE).

@@ -100,8 +100,14 @@ impl Int4LinearKernels {
         ensure!(n > 0, "INT4 quantize N must be positive");
         let total_groups = n * (k / group_size);
         ensure!(weight.len() >= n * k, "INT4 quantize input too small");
-        ensure!(packed_out.len() >= n * (k / 8), "INT4 quantize packed too small");
-        ensure!(scales_out.len() >= total_groups, "INT4 quantize scales too small");
+        ensure!(
+            packed_out.len() >= n * (k / 8),
+            "INT4 quantize packed too small"
+        );
+        ensure!(
+            scales_out.len() >= total_groups,
+            "INT4 quantize scales too small"
+        );
 
         let warps_per_block = (QUANT_BLOCK_THREADS / 32) as usize;
         let blocks = u32::try_from(total_groups.div_ceil(warps_per_block))
@@ -146,8 +152,14 @@ impl Int4LinearKernels {
         ensure!(n > 0, "INT4 quantize N must be positive");
         let total_groups = n * (k / group_size);
         ensure!(weight.len() >= n * k, "INT4 quantize input too small");
-        ensure!(packed_out.len() >= n * (k / 8), "INT4 quantize packed too small");
-        ensure!(scale_zeros_out.len() >= total_groups, "INT4 quantize sz too small");
+        ensure!(
+            packed_out.len() >= n * (k / 8),
+            "INT4 quantize packed too small"
+        );
+        ensure!(
+            scale_zeros_out.len() >= total_groups,
+            "INT4 quantize sz too small"
+        );
 
         let warps_per_block = (QUANT_BLOCK_THREADS / 32) as usize;
         let blocks = u32::try_from(total_groups.div_ceil(warps_per_block))?;
@@ -191,8 +203,14 @@ impl Int4LinearKernels {
         ensure!(n > 0, "NF4 quantize N must be positive");
         let total_groups = n * (k / group_size);
         ensure!(weight.len() >= n * k, "NF4 quantize input too small");
-        ensure!(packed_out.len() >= n * (k / 8), "NF4 quantize packed too small");
-        ensure!(scales_out.len() >= total_groups, "NF4 quantize scales too small");
+        ensure!(
+            packed_out.len() >= n * (k / 8),
+            "NF4 quantize packed too small"
+        );
+        ensure!(
+            scales_out.len() >= total_groups,
+            "NF4 quantize scales too small"
+        );
 
         let warps_per_block = (QUANT_BLOCK_THREADS / 32) as usize;
         let blocks = u32::try_from(total_groups.div_ceil(warps_per_block))?;
@@ -232,8 +250,19 @@ impl Int4LinearKernels {
         group_size: usize,
     ) -> Result<()> {
         validate_group_size(k, group_size)?;
+        ensure!(n > 0, "INT4 dequant N must be positive");
         let total_words = n * (k / 8);
-        let blocks = u32::try_from(total_words.div_ceil(QUANT_BLOCK_THREADS as usize).min(65535))?;
+        ensure!(packed.len() >= total_words, "INT4 dequant packed too small");
+        ensure!(
+            scales.len() >= n * (k / group_size),
+            "INT4 dequant scales too small"
+        );
+        ensure!(out.len() >= n * k, "INT4 dequant out too small");
+        let blocks = u32::try_from(
+            total_words
+                .div_ceil(QUANT_BLOCK_THREADS as usize)
+                .min(65535),
+        )?;
         let n_i32 = i32::try_from(n)?;
         let k_i32 = i32::try_from(k)?;
         let g_i32 = i32::try_from(group_size)?;
@@ -267,8 +296,19 @@ impl Int4LinearKernels {
         group_size: usize,
     ) -> Result<()> {
         validate_group_size(k, group_size)?;
+        ensure!(n > 0, "INT4 dequant N must be positive");
         let total_words = n * (k / 8);
-        let blocks = u32::try_from(total_words.div_ceil(QUANT_BLOCK_THREADS as usize).min(65535))?;
+        ensure!(packed.len() >= total_words, "INT4 dequant packed too small");
+        ensure!(
+            scale_zeros.len() >= n * (k / group_size),
+            "INT4 dequant scale_zeros too small"
+        );
+        ensure!(out.len() >= n * k, "INT4 dequant out too small");
+        let blocks = u32::try_from(
+            total_words
+                .div_ceil(QUANT_BLOCK_THREADS as usize)
+                .min(65535),
+        )?;
         let n_i32 = i32::try_from(n)?;
         let k_i32 = i32::try_from(k)?;
         let g_i32 = i32::try_from(group_size)?;
@@ -302,8 +342,19 @@ impl Int4LinearKernels {
         group_size: usize,
     ) -> Result<()> {
         validate_group_size(k, group_size)?;
+        ensure!(n > 0, "NF4 dequant N must be positive");
         let total_words = n * (k / 8);
-        let blocks = u32::try_from(total_words.div_ceil(QUANT_BLOCK_THREADS as usize).min(65535))?;
+        ensure!(packed.len() >= total_words, "NF4 dequant packed too small");
+        ensure!(
+            scales.len() >= n * (k / group_size),
+            "NF4 dequant scales too small"
+        );
+        ensure!(out.len() >= n * k, "NF4 dequant out too small");
+        let blocks = u32::try_from(
+            total_words
+                .div_ceil(QUANT_BLOCK_THREADS as usize)
+                .min(65535),
+        )?;
         let n_i32 = i32::try_from(n)?;
         let k_i32 = i32::try_from(k)?;
         let g_i32 = i32::try_from(group_size)?;
@@ -334,9 +385,14 @@ impl Int4LinearKernels {
         n: usize,
         k: usize,
     ) -> Result<(&'a CudaFunction, LaunchConfig)> {
-        if m <= 2 {
-            let (func, m_tile) = if m <= 1 { (m1, 1) } else { (m2, 2) };
-            let _ = m4;
+        if m <= 2 || !k.is_multiple_of(128) {
+            let (func, m_tile) = if m <= 1 {
+                (m1, 1)
+            } else if m <= 2 {
+                (m2, 2)
+            } else {
+                (m4, 4)
+            };
             let grid_x = u32::try_from(n.div_ceil(GEMV_WARPS_PER_BLOCK as usize))?;
             let grid_y = u32::try_from(m.div_ceil(m_tile))?;
             Ok((
@@ -348,10 +404,6 @@ impl Int4LinearKernels {
                 },
             ))
         } else {
-            ensure!(
-                k.is_multiple_of(128),
-                "W4 WMMA kernel requires K divisible by 128, got {k}"
-            );
             let grid_x = u32::try_from(n.div_ceil(WMMA_BN))?;
             let grid_y = u32::try_from(m.div_ceil(WMMA_BM))?;
             Ok((
@@ -380,12 +432,35 @@ impl Int4LinearKernels {
     ) -> Result<()> {
         let group_shift = validate_group_size(k, group_size)?;
         ensure!(m > 0 && n > 0, "INT4 linear M and N must be positive");
-        ensure!(x.len() >= m * k && packed.len() >= n * (k / 8) && scales.len() >= n * (k / group_size) && out.len() >= m * n, "INT4 linear buffer size mismatch");
-        let (func, cfg) = Self::select_dispatch(m, &self.sym_m1, &self.sym_m2, &self.sym_m4, &self.sym_wmma, n, k)?;
+        ensure!(
+            x.len() >= m * k
+                && packed.len() >= n * (k / 8)
+                && scales.len() >= n * (k / group_size)
+                && out.len() >= m * n,
+            "INT4 linear buffer size mismatch"
+        );
+        let (func, cfg) = Self::select_dispatch(
+            m,
+            &self.sym_m1,
+            &self.sym_m2,
+            &self.sym_m4,
+            &self.sym_wmma,
+            n,
+            k,
+        )?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
-        args.arg(x).arg(packed).arg(scales).arg(out).arg(&m_i32).arg(&n_i32).arg(&k_i32).arg(&group_shift);
-        unsafe { args.launch(cfg)?; }
+        args.arg(x)
+            .arg(packed)
+            .arg(scales)
+            .arg(out)
+            .arg(&m_i32)
+            .arg(&n_i32)
+            .arg(&k_i32)
+            .arg(&group_shift);
+        unsafe {
+            args.launch(cfg)?;
+        }
         Ok(())
     }
 
@@ -404,12 +479,35 @@ impl Int4LinearKernels {
     ) -> Result<()> {
         let group_shift = validate_group_size(k, group_size)?;
         ensure!(m > 0 && n > 0, "INT4 linear M and N must be positive");
-        ensure!(x.len() >= m * k && packed.len() >= n * (k / 8) && scales.len() >= n * (k / group_size) && out.len() >= m * n, "INT4 linear buffer size mismatch");
-        let (func, cfg) = Self::select_dispatch(m, &self.sym_m1, &self.sym_m2, &self.sym_m4, &self.sym_wmma, n, k)?;
+        ensure!(
+            x.len() >= m * k
+                && packed.len() >= n * (k / 8)
+                && scales.len() >= n * (k / group_size)
+                && out.len() >= m * n,
+            "INT4 linear buffer size mismatch"
+        );
+        let (func, cfg) = Self::select_dispatch(
+            m,
+            &self.sym_m1,
+            &self.sym_m2,
+            &self.sym_m4,
+            &self.sym_wmma,
+            n,
+            k,
+        )?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
-        args.arg(x).arg(packed).arg(scales).arg(out).arg(&m_i32).arg(&n_i32).arg(&k_i32).arg(&group_shift);
-        unsafe { args.launch(cfg)?; }
+        args.arg(x)
+            .arg(packed)
+            .arg(scales)
+            .arg(out)
+            .arg(&m_i32)
+            .arg(&n_i32)
+            .arg(&k_i32)
+            .arg(&group_shift);
+        unsafe {
+            args.launch(cfg)?;
+        }
         Ok(())
     }
 
@@ -428,12 +526,35 @@ impl Int4LinearKernels {
     ) -> Result<()> {
         let group_shift = validate_group_size(k, group_size)?;
         ensure!(m > 0 && n > 0, "INT4 linear M and N must be positive");
-        ensure!(x.len() >= m * k && packed.len() >= n * (k / 8) && scale_zeros.len() >= n * (k / group_size) && out.len() >= m * n, "INT4 linear buffer size mismatch");
-        let (func, cfg) = Self::select_dispatch(m, &self.asym_m1, &self.asym_m2, &self.asym_m4, &self.asym_wmma, n, k)?;
+        ensure!(
+            x.len() >= m * k
+                && packed.len() >= n * (k / 8)
+                && scale_zeros.len() >= n * (k / group_size)
+                && out.len() >= m * n,
+            "INT4 linear buffer size mismatch"
+        );
+        let (func, cfg) = Self::select_dispatch(
+            m,
+            &self.asym_m1,
+            &self.asym_m2,
+            &self.asym_m4,
+            &self.asym_wmma,
+            n,
+            k,
+        )?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
-        args.arg(x).arg(packed).arg(scale_zeros).arg(out).arg(&m_i32).arg(&n_i32).arg(&k_i32).arg(&group_shift);
-        unsafe { args.launch(cfg)?; }
+        args.arg(x)
+            .arg(packed)
+            .arg(scale_zeros)
+            .arg(out)
+            .arg(&m_i32)
+            .arg(&n_i32)
+            .arg(&k_i32)
+            .arg(&group_shift);
+        unsafe {
+            args.launch(cfg)?;
+        }
         Ok(())
     }
 
@@ -452,12 +573,35 @@ impl Int4LinearKernels {
     ) -> Result<()> {
         let group_shift = validate_group_size(k, group_size)?;
         ensure!(m > 0 && n > 0, "INT4 linear M and N must be positive");
-        ensure!(x.len() >= m * k && packed.len() >= n * (k / 8) && scale_zeros.len() >= n * (k / group_size) && out.len() >= m * n, "INT4 linear buffer size mismatch");
-        let (func, cfg) = Self::select_dispatch(m, &self.asym_m1, &self.asym_m2, &self.asym_m4, &self.asym_wmma, n, k)?;
+        ensure!(
+            x.len() >= m * k
+                && packed.len() >= n * (k / 8)
+                && scale_zeros.len() >= n * (k / group_size)
+                && out.len() >= m * n,
+            "INT4 linear buffer size mismatch"
+        );
+        let (func, cfg) = Self::select_dispatch(
+            m,
+            &self.asym_m1,
+            &self.asym_m2,
+            &self.asym_m4,
+            &self.asym_wmma,
+            n,
+            k,
+        )?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
-        args.arg(x).arg(packed).arg(scale_zeros).arg(out).arg(&m_i32).arg(&n_i32).arg(&k_i32).arg(&group_shift);
-        unsafe { args.launch(cfg)?; }
+        args.arg(x)
+            .arg(packed)
+            .arg(scale_zeros)
+            .arg(out)
+            .arg(&m_i32)
+            .arg(&n_i32)
+            .arg(&k_i32)
+            .arg(&group_shift);
+        unsafe {
+            args.launch(cfg)?;
+        }
         Ok(())
     }
 
@@ -476,12 +620,35 @@ impl Int4LinearKernels {
     ) -> Result<()> {
         let group_shift = validate_group_size(k, group_size)?;
         ensure!(m > 0 && n > 0, "NF4 linear M and N must be positive");
-        ensure!(x.len() >= m * k && packed.len() >= n * (k / 8) && scales.len() >= n * (k / group_size) && out.len() >= m * n, "NF4 linear buffer size mismatch");
-        let (func, cfg) = Self::select_dispatch(m, &self.nf4_m1, &self.nf4_m2, &self.nf4_m4, &self.nf4_wmma, n, k)?;
+        ensure!(
+            x.len() >= m * k
+                && packed.len() >= n * (k / 8)
+                && scales.len() >= n * (k / group_size)
+                && out.len() >= m * n,
+            "NF4 linear buffer size mismatch"
+        );
+        let (func, cfg) = Self::select_dispatch(
+            m,
+            &self.nf4_m1,
+            &self.nf4_m2,
+            &self.nf4_m4,
+            &self.nf4_wmma,
+            n,
+            k,
+        )?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
-        args.arg(x).arg(packed).arg(scales).arg(out).arg(&m_i32).arg(&n_i32).arg(&k_i32).arg(&group_shift);
-        unsafe { args.launch(cfg)?; }
+        args.arg(x)
+            .arg(packed)
+            .arg(scales)
+            .arg(out)
+            .arg(&m_i32)
+            .arg(&n_i32)
+            .arg(&k_i32)
+            .arg(&group_shift);
+        unsafe {
+            args.launch(cfg)?;
+        }
         Ok(())
     }
 
@@ -500,12 +667,35 @@ impl Int4LinearKernels {
     ) -> Result<()> {
         let group_shift = validate_group_size(k, group_size)?;
         ensure!(m > 0 && n > 0, "NF4 linear M and N must be positive");
-        ensure!(x.len() >= m * k && packed.len() >= n * (k / 8) && scales.len() >= n * (k / group_size) && out.len() >= m * n, "NF4 linear buffer size mismatch");
-        let (func, cfg) = Self::select_dispatch(m, &self.nf4_m1, &self.nf4_m2, &self.nf4_m4, &self.nf4_wmma, n, k)?;
+        ensure!(
+            x.len() >= m * k
+                && packed.len() >= n * (k / 8)
+                && scales.len() >= n * (k / group_size)
+                && out.len() >= m * n,
+            "NF4 linear buffer size mismatch"
+        );
+        let (func, cfg) = Self::select_dispatch(
+            m,
+            &self.nf4_m1,
+            &self.nf4_m2,
+            &self.nf4_m4,
+            &self.nf4_wmma,
+            n,
+            k,
+        )?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
-        args.arg(x).arg(packed).arg(scales).arg(out).arg(&m_i32).arg(&n_i32).arg(&k_i32).arg(&group_shift);
-        unsafe { args.launch(cfg)?; }
+        args.arg(x)
+            .arg(packed)
+            .arg(scales)
+            .arg(out)
+            .arg(&m_i32)
+            .arg(&n_i32)
+            .arg(&k_i32)
+            .arg(&group_shift);
+        unsafe {
+            args.launch(cfg)?;
+        }
         Ok(())
     }
 }

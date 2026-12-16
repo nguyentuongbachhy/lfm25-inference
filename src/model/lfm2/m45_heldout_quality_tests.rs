@@ -14,8 +14,7 @@ use crate::{
     cache::KvPageSize,
     cuda::CudaRuntime,
     model::{
-        Fp8PrecisionPolicy, HiddenCapture, RaggedBatchInput,
-        evaluation::LogitMetricAccumulator,
+        Fp8PrecisionPolicy, HiddenCapture, RaggedBatchInput, evaluation::LogitMetricAccumulator,
     },
     precision::{ExecutionPhase, W4CompressionPolicy, W4ResidencyMode},
     tokenizer::Lfm2Tokenizer,
@@ -108,7 +107,8 @@ fn run_heldout_teacher_forced(
     let page_size = KvPageSize::P16;
     let pages = batch * (max_len + 16).div_ceil(page_size.value());
     let total_prefill: usize = prompts.iter().map(|p| p.len() - decode_steps).sum();
-    let mut cache = model.new_batch_cache(runtime, batch, total_prefill.max(batch), pages, page_size)?;
+    let mut cache =
+        model.new_batch_cache(runtime, batch, total_prefill.max(batch), pages, page_size)?;
     for (slot, p) in prompts.iter().enumerate() {
         cache.reserve(slot, p.len() + 8)?;
     }
@@ -198,7 +198,11 @@ fn run_heldout_teacher_forced(
         }
         let mut cap = HiddenCapture::default();
         let _ = model.forward_logits_captured(runtime, &mut c, &[p[p.len() - 2]], &mut cap)?;
-        final_hiddens.push(cap.into_points().remove("final_rms_norm").context("missing norm")?);
+        final_hiddens.push(
+            cap.into_points()
+                .remove("final_rms_norm")
+                .context("missing norm")?,
+        );
     }
 
     Ok((all_logits, all_targets, final_hiddens))
@@ -217,8 +221,16 @@ fn nrmse_cos(refs: &[Vec<bf16>], cands: &[Vec<bf16>]) -> (f64, f64) {
             dot += rf * cf;
         }
     }
-    let nrmse = if ref2 > 0.0 { (err2 / ref2).sqrt() } else { 0.0 };
-    let cos = if ref2 > 0.0 && tst2 > 0.0 { dot / (ref2.sqrt() * tst2.sqrt()) } else { 1.0 };
+    let nrmse = if ref2 > 0.0 {
+        (err2 / ref2).sqrt()
+    } else {
+        0.0
+    };
+    let cos = if ref2 > 0.0 && tst2 > 0.0 {
+        dot / (ref2.sqrt() * tst2.sqrt())
+    } else {
+        1.0
+    };
     (nrmse, cos)
 }
 
@@ -282,9 +294,11 @@ fn build_needle_prompt(tokenizer: &Lfm2Tokenizer, target_tokens: usize) -> Resul
 fn m45_run_heldout_quality_acceptance() -> Result<()> {
     let runtime = CudaRuntime::new(0)?;
     let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
-    let manifest: DatasetManifest = serde_json::from_str(&fs::read_to_string("docs/campaign_vi/m41_datasets.json")?)?;
+    let manifest: DatasetManifest =
+        serde_json::from_str(&fs::read_to_string("docs/campaign_vi/m41_datasets.json")?)?;
     let holdout_sha = split_fingerprint(&manifest.heldout_acceptance_split);
-    let fp8_policy: Fp8PrecisionPolicy = serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
 
     // 1. Load BF16 reference model and collect ground-truth held-out logits, hiddens, and 32-tok AR traces.
     let bf16_model = Lfm2Model::load(&runtime, &model_dir())?;
@@ -300,10 +314,22 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
 
     // 32-token cumulative AR prompts (EN, VI, FR, ZH + code/reasoning).
     let ar_prompts_raw = [
-        ("en_tech", "Explain in two sentences why weight compression accelerates single-stream LLM decoding on GPUs."),
-        ("vi_culture", "Hãy giới thiệu ngắn gọn bằng tiếng Việt về thành phố Đà Nẵng trong hai câu."),
-        ("fr_science", "Expliquez en deux phrases comment fonctionne un télescope interférométrique."),
-        ("zh_systems", "请用两句话解释为什么量化可以减少大语言模型的显存占用。"),
+        (
+            "en_tech",
+            "Explain in two sentences why weight compression accelerates single-stream LLM decoding on GPUs.",
+        ),
+        (
+            "vi_culture",
+            "Hãy giới thiệu ngắn gọn bằng tiếng Việt về thành phố Đà Nẵng trong hai câu.",
+        ),
+        (
+            "fr_science",
+            "Expliquez en deux phrases comment fonctionne un télescope interférométrique.",
+        ),
+        (
+            "zh_systems",
+            "请用两句话解释为什么量化可以减少大语言模型的显存占用。",
+        ),
     ];
     let mut ar_prompt_ids = Vec::new();
     let mut ref_ar_tokens = Vec::new();
@@ -336,7 +362,11 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
     let max_bf16_diff = ref_logits
         .iter()
         .zip(ref_logits_2.iter())
-        .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| (x.to_f32() - y.to_f32()).abs()))
+        .flat_map(|(a, b)| {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x.to_f32() - y.to_f32()).abs())
+        })
         .fold(0.0f32, f32::max);
     let bf16_reference_preserved_exact = max_bf16_diff == 0.0;
     drop(bf16_model);
@@ -344,10 +374,26 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
     // 2. Evaluate Campaign V FP8 + our 4 promoted W4A16 Pareto policies on the strictly held-out suite!
     let eval_specs: Vec<(&str, Option<&str>, W4ResidencyMode)> = vec![
         ("campaign_v_fp8", None, W4ResidencyMode::RetainBf16Reference),
-        ("q1_quality_first_16w4", Some("docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json"), W4ResidencyMode::CompressedDeployment),
-        ("b1_balanced_40w4", Some("docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json"), W4ResidencyMode::CompressedDeployment),
-        ("m1_memory_speed_64w4", Some("docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json"), W4ResidencyMode::CompressedDeployment),
-        ("m2_max_memory_68w4_0fp8", Some("docs/campaign_vi/policies/m2_prot_top68_g32_lmbf16.json"), W4ResidencyMode::CompressedDeployment),
+        (
+            "q1_quality_first_16w4",
+            Some("docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json"),
+            W4ResidencyMode::CompressedDeployment,
+        ),
+        (
+            "b1_balanced_40w4",
+            Some("docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json"),
+            W4ResidencyMode::CompressedDeployment,
+        ),
+        (
+            "m1_memory_speed_64w4",
+            Some("docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json"),
+            W4ResidencyMode::CompressedDeployment,
+        ),
+        (
+            "m2_max_memory_68w4_0fp8",
+            Some("docs/campaign_vi/policies/m2_prot_top68_g32_lmbf16.json"),
+            W4ResidencyMode::CompressedDeployment,
+        ),
     ];
 
     let mut results = Vec::new();
@@ -355,8 +401,12 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
         let mut model = Lfm2Model::load(&runtime, &model_dir())?;
         if let Some(w4_path) = w4_path_opt {
             let w4_pol: W4CompressionPolicy = serde_json::from_str(&fs::read_to_string(w4_path)?)?;
-            let fp8_opt = if w4_pol.count_fp8_sites() > 0 { Some(&fp8_policy) } else { None };
-            model.install_w4_policy(&runtime, &w4_pol, fp8_opt, residency)?;
+            let fp8_opt = if w4_pol.count_fp8_sites() > 0 {
+                Some(&fp8_policy)
+            } else {
+                None
+            };
+            model.install_w4_policy(&runtime, &w4_pol, fp8_opt, residency, false)?;
         } else {
             model.install_fp8_policy(&runtime, &fp8_policy)?;
             model.maximum_fp8_batch = 16;
@@ -365,7 +415,11 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
         let (cand_logits, _, cand_hiddens) =
             run_heldout_teacher_forced(&runtime, &model, &holdout_prompts, decode_steps)?;
         let mut acc = LogitMetricAccumulator::default();
-        for ((r, c), &t) in ref_logits.iter().zip(cand_logits.iter()).zip(targets.iter()) {
+        for ((r, c), &t) in ref_logits
+            .iter()
+            .zip(cand_logits.iter())
+            .zip(targets.iter())
+        {
             acc.observe(r, c, t)?;
         }
         let lm = acc.finish()?;
@@ -446,7 +500,11 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
 
         results.push(HeldoutPolicyQuality {
             policy: name.to_string(),
-            residency: if w4_path_opt.is_some() { residency.as_str().into() } else { "bf16+fp8".into() },
+            residency: if w4_path_opt.is_some() {
+                residency.as_str().into()
+            } else {
+                "bf16+fp8".into()
+            },
             observations: lm.observations,
             ref_nll: lm.reference_mean_nll,
             cand_nll: lm.candidate_mean_nll,
@@ -469,7 +527,11 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
             json_valid_count: json_valid,
             json_total: json_prompt_ids.len(),
             multilingual_samples,
-            gate_verdict: if gate_ok { "PASS".into() } else { "FAIL".into() },
+            gate_verdict: if gate_ok {
+                "PASS".into()
+            } else {
+                "FAIL".into()
+            },
         });
     }
 
@@ -478,16 +540,32 @@ fn m45_run_heldout_quality_acceptance() -> Result<()> {
         bf16_reference_preserved_exact,
         policies: results,
     };
-    fs::write("docs/campaign_vi/m45_heldout_quality.json", serde_json::to_string_pretty(&report)?)?;
+    fs::write(
+        "docs/campaign_vi/m45_heldout_quality.json",
+        serde_json::to_string_pretty(&report)?,
+    )?;
 
-    println!("=== M45 Held-Out Numerical & Task-Level Acceptance (obs=120, BF16_exact={}) ===", bf16_reference_preserved_exact);
+    println!(
+        "=== M45 Held-Out Numerical & Task-Level Acceptance (obs=120, BF16_exact={}) ===",
+        bf16_reference_preserved_exact
+    );
     for r in &report.policies {
         println!(
             "  {:24} KL={:.4} p95={:.3} top1={:.3} top5={:.3} lCos={:.4} hCos={:.4} ppl={:+.2}% | AR32={:4.1}% (pfx={:.1}) N2K={} N4K={} JSON={}/{} [{}]",
-            r.policy, r.mean_kl, r.p95_kl, r.top1_agreement, r.top5_overlap,
-            r.logit_cosine, r.hidden_cosine, r.ppl_delta_pct,
-            r.ar32_exact_token_match_pct, r.ar32_mean_prefix_match,
-            r.needle_2k_pass, r.needle_4k_pass, r.json_valid_count, r.json_total,
+            r.policy,
+            r.mean_kl,
+            r.p95_kl,
+            r.top1_agreement,
+            r.top5_overlap,
+            r.logit_cosine,
+            r.hidden_cosine,
+            r.ppl_delta_pct,
+            r.ar32_exact_token_match_pct,
+            r.ar32_mean_prefix_match,
+            r.needle_2k_pass,
+            r.needle_4k_pass,
+            r.json_valid_count,
+            r.json_total,
             r.gate_verdict
         );
     }

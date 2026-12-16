@@ -198,13 +198,16 @@ void quantize_bf16_w4_asym(
 
     float best_min = w_min_raw;
     float best_max = w_max_raw;
+    const float FP16_MAX = 65504.0f;
     if (use_mse_clip && half_span > 0.0f) {
         float best_err = 3.402823466e+38f;
         for (int c = 0; c < 8; ++c) {
             const float ratio = 1.0f - 0.03f * static_cast<float>(c);
-            const float c_min = __half2float(__float2half(mid - half_span * ratio));
-            const float c_max = mid + half_span * ratio;
-            const float c_scale = __half2float(__float2half(fmaxf(c_max - c_min, 0.0f) / 15.0f));
+            const float raw_c_min = fmaxf(-FP16_MAX, fminf(FP16_MAX, mid - half_span * ratio));
+            const float c_min = __half2float(__float2half(raw_c_min));
+            const float c_max = fmaxf(-FP16_MAX, fminf(FP16_MAX, mid + half_span * ratio));
+            const float raw_c_scale = fminf(FP16_MAX, fmaxf(c_max - c_min, 0.0f) / 15.0f);
+            const float c_scale = __half2float(__float2half(raw_c_scale));
             const float inv_s = (c_scale > 0.0f) ? (1.0f / c_scale) : 0.0f;
             float err = 0.0f;
             for (int i = lane; i < group_size; i += 32) {
@@ -226,10 +229,10 @@ void quantize_bf16_w4_asym(
         }
     }
 
-    const __half zero_f16 = __float2half(best_min);
+    const __half zero_f16 = __float2half(fmaxf(-FP16_MAX, fminf(FP16_MAX, best_min)));
     const float zero = __half2float(zero_f16);
-    const float span = fmaxf(best_max - zero, 0.0f);
-    const __half scale_f16 = __float2half(span / 15.0f);
+    const float span = fmaxf(fminf(FP16_MAX, best_max) - zero, 0.0f);
+    const __half scale_f16 = __float2half(fminf(FP16_MAX, span / 15.0f));
     const float scale = __half2float(scale_f16);
     const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
 
@@ -364,7 +367,7 @@ void dequant_w4_sym_to_bf16(
         const float s = __bfloat162float(scales[static_cast<size_t>(row) * groups_per_row + g]);
         const uint32_t p = packed[w_global];
 
-        __nv_bfloat16 vals[8];
+        alignas(16) __nv_bfloat16 vals[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint32_t nib = (p >> (j * 4)) & 0xFU;
@@ -399,7 +402,7 @@ void dequant_w4_asym_to_bf16(
         const float2 sz = __half22float2(scale_zeros[static_cast<size_t>(row) * groups_per_row + g]);
         const uint32_t p = packed[w_global];
 
-        __nv_bfloat16 vals[8];
+        alignas(16) __nv_bfloat16 vals[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint32_t nib = (p >> (j * 4)) & 0xFU;
@@ -434,7 +437,7 @@ void dequant_nf4_to_bf16(
         const float s = __bfloat162float(scales[static_cast<size_t>(row) * groups_per_row + g]);
         const uint32_t p = packed[w_global];
 
-        __nv_bfloat16 vals[8];
+        alignas(16) __nv_bfloat16 vals[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint32_t nib = (p >> (j * 4)) & 0xFU;
@@ -692,7 +695,7 @@ __device__ __forceinline__ void w4_wmma_gemm_core(
             #pragma unroll
             for (int wi = 0; wi < 4; ++wi) {
                 const uint32_t p = words[wi];
-                __nv_bfloat16 vals[8];
+                alignas(16) __nv_bfloat16 vals[8];
                 if constexpr (MODE == 1) {
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {

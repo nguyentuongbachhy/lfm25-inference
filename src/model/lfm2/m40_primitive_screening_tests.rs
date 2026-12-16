@@ -140,8 +140,8 @@ fn probe_cublaslt_combo(
         )
         .map_err(|e| anyhow::anyhow!("layout_d: {e:?}"))?;
 
-        let pref = blaslt_res::create_matmul_pref()
-            .map_err(|e| anyhow::anyhow!("create_pref: {e:?}"))?;
+        let pref =
+            blaslt_res::create_matmul_pref().map_err(|e| anyhow::anyhow!("create_pref: {e:?}"))?;
         let max_ws: usize = 32 * 1024 * 1024;
         unsafe {
             blaslt_res::set_matmul_pref_attribute(
@@ -153,16 +153,11 @@ fn probe_cublaslt_combo(
             .map_err(|e| anyhow::anyhow!("set_pref_ws: {e:?}"))?;
         }
 
-        let handle = blaslt_res::create_handle().map_err(|e| anyhow::anyhow!("create_handle: {e:?}"))?;
+        let handle =
+            blaslt_res::create_handle().map_err(|e| anyhow::anyhow!("create_handle: {e:?}"))?;
         let heuristic = unsafe {
             blaslt_res::get_matmul_algo_heuristic(
-                handle,
-                desc,
-                layout_a,
-                layout_b,
-                layout_c,
-                layout_d,
-                pref,
+                handle, desc, layout_a, layout_b, layout_c, layout_d, pref,
             )
         };
 
@@ -193,7 +188,11 @@ fn probe_cublaslt_combo(
             k,
             supported: count > 0,
             algo_count: count,
-            status: if count > 0 { "OK".to_string() } else { "NO_ALGO".to_string() },
+            status: if count > 0 {
+                "OK".to_string()
+            } else {
+                "NO_ALGO".to_string()
+            },
             workspace_bytes: ws,
         },
         Err(err) => NativeFp4ProbeRow {
@@ -272,7 +271,11 @@ fn nrmse_and_cosine(ref_v: &[bf16], test_v: &[bf16]) -> (f64, f64) {
         tst2 += tf * tf;
         dot += rf * tf;
     }
-    let nrmse = if ref2 > 0.0 { (err2 / ref2).sqrt() } else { 0.0 };
+    let nrmse = if ref2 > 0.0 {
+        (err2 / ref2).sqrt()
+    } else {
+        0.0
+    };
     let cos = if ref2 > 0.0 && tst2 > 0.0 {
         dot / (ref2.sqrt() * tst2.sqrt())
     } else {
@@ -293,7 +296,13 @@ fn m40_int4_kernel_matches_dequant_reference() -> Result<()> {
             let v = match r {
                 0 => 0.0f32,
                 1 => -0.5f32 - ((c % 17) as f32) * 0.04,
-                2 => if c == 19 { 2.75 } else { ((c as f32) - 128.0) * 0.002 },
+                2 => {
+                    if c == 19 {
+                        2.75
+                    } else {
+                        ((c as f32) - 128.0) * 0.002
+                    }
+                }
                 _ => (((r * 31 + c * 17) % 199) as f32 - 99.0) * 0.004,
             };
             w_host[r * k + c] = bf16::from_f32(v);
@@ -317,12 +326,63 @@ fn m40_int4_kernel_matches_dequant_reference() -> Result<()> {
 
         unsafe {
             let ik = runtime.kernels().int4_linear();
-            ik.launch_quantize_sym(runtime.stream(), w_gpu.storage(), p_sym.storage_mut(), s_sym.storage_mut(), n, k, group_size, true)?;
-            ik.launch_dequant_sym(runtime.stream(), p_sym.storage(), s_sym.storage(), d_sym.storage_mut(), n, k, group_size)?;
-            ik.launch_quantize_asym(runtime.stream(), w_gpu.storage(), p_asym.storage_mut(), sz_asym.storage_mut(), n, k, group_size, true)?;
-            ik.launch_dequant_asym(runtime.stream(), p_asym.storage(), sz_asym.storage(), d_asym.storage_mut(), n, k, group_size)?;
-            ik.launch_quantize_nf4(runtime.stream(), w_gpu.storage(), p_nf4.storage_mut(), s_nf4.storage_mut(), n, k, group_size, true)?;
-            ik.launch_dequant_nf4(runtime.stream(), p_nf4.storage(), s_nf4.storage(), d_nf4.storage_mut(), n, k, group_size)?;
+            ik.launch_quantize_sym(
+                runtime.stream(),
+                w_gpu.storage(),
+                p_sym.storage_mut(),
+                s_sym.storage_mut(),
+                n,
+                k,
+                group_size,
+                true,
+            )?;
+            ik.launch_dequant_sym(
+                runtime.stream(),
+                p_sym.storage(),
+                s_sym.storage(),
+                d_sym.storage_mut(),
+                n,
+                k,
+                group_size,
+            )?;
+            ik.launch_quantize_asym(
+                runtime.stream(),
+                w_gpu.storage(),
+                p_asym.storage_mut(),
+                sz_asym.storage_mut(),
+                n,
+                k,
+                group_size,
+                true,
+            )?;
+            ik.launch_dequant_asym(
+                runtime.stream(),
+                p_asym.storage(),
+                sz_asym.storage(),
+                d_asym.storage_mut(),
+                n,
+                k,
+                group_size,
+            )?;
+            ik.launch_quantize_nf4(
+                runtime.stream(),
+                w_gpu.storage(),
+                p_nf4.storage_mut(),
+                s_nf4.storage_mut(),
+                n,
+                k,
+                group_size,
+                true,
+            )?;
+            ik.launch_dequant_nf4(
+                runtime.stream(),
+                p_nf4.storage(),
+                s_nf4.storage(),
+                d_nf4.storage_mut(),
+                n,
+                k,
+                group_size,
+            )?;
         }
 
         // Cover GEMV (M=1..4) AND Tensor Core WMMA (M=5, 7, 8, 16, 20, 32)!
@@ -338,35 +398,65 @@ fn m40_int4_kernel_matches_dequant_reference() -> Result<()> {
             // Sym
             unsafe {
                 runtime.kernels().int4_linear().launch_linear_sym(
-                    runtime.stream(), x_gpu.storage(), p_sym.storage(), s_sym.storage(),
-                    out.storage_mut(), m, n, k, group_size,
+                    runtime.stream(),
+                    x_gpu.storage(),
+                    p_sym.storage(),
+                    s_sym.storage(),
+                    out.storage_mut(),
+                    m,
+                    n,
+                    k,
+                    group_size,
                 )?;
             }
             ops::linear_bf16_into(&runtime, &x_gpu, &d_sym, &mut ref_out)?;
             let (e, c) = nrmse_and_cosine(&runtime.download(&ref_out)?, &runtime.download(&out)?);
-            ensure!(e < 8e-3 && c > 0.9999, "Sym g={group_size} M={m} mismatch: nrmse={e} cos={c}");
+            ensure!(
+                e < 8e-3 && c > 0.9999,
+                "Sym g={group_size} M={m} mismatch: nrmse={e} cos={c}"
+            );
 
             // Asym
             unsafe {
                 runtime.kernels().int4_linear().launch_linear_asym(
-                    runtime.stream(), x_gpu.storage(), p_asym.storage(), sz_asym.storage(),
-                    out.storage_mut(), m, n, k, group_size,
+                    runtime.stream(),
+                    x_gpu.storage(),
+                    p_asym.storage(),
+                    sz_asym.storage(),
+                    out.storage_mut(),
+                    m,
+                    n,
+                    k,
+                    group_size,
                 )?;
             }
             ops::linear_bf16_into(&runtime, &x_gpu, &d_asym, &mut ref_out)?;
             let (e, c) = nrmse_and_cosine(&runtime.download(&ref_out)?, &runtime.download(&out)?);
-            ensure!(e < 8e-3 && c > 0.9999, "Asym g={group_size} M={m} mismatch: nrmse={e} cos={c}");
+            ensure!(
+                e < 8e-3 && c > 0.9999,
+                "Asym g={group_size} M={m} mismatch: nrmse={e} cos={c}"
+            );
 
             // NF4
             unsafe {
                 runtime.kernels().int4_linear().launch_linear_nf4(
-                    runtime.stream(), x_gpu.storage(), p_nf4.storage(), s_nf4.storage(),
-                    out.storage_mut(), m, n, k, group_size,
+                    runtime.stream(),
+                    x_gpu.storage(),
+                    p_nf4.storage(),
+                    s_nf4.storage(),
+                    out.storage_mut(),
+                    m,
+                    n,
+                    k,
+                    group_size,
                 )?;
             }
             ops::linear_bf16_into(&runtime, &x_gpu, &d_nf4, &mut ref_out)?;
             let (e, c) = nrmse_and_cosine(&runtime.download(&ref_out)?, &runtime.download(&out)?);
-            ensure!(e < 8e-3 && c > 0.9999, "NF4 g={group_size} M={m} mismatch: nrmse={e} cos={c}");
+            ensure!(
+                e < 8e-3 && c > 0.9999,
+                "NF4 g={group_size} M={m} mismatch: nrmse={e} cos={c}"
+            );
         }
     }
     Ok(())
@@ -379,38 +469,75 @@ fn m40_run_primitive_screening() -> Result<()> {
 
     // 1. M40.2 Native SM120 cuBLASLt FP4 / INT4 capability probe.
     let mut native_fp4_probes = Vec::new();
-    for &(m, n, k) in &[(1usize, 2048usize, 8192usize), (16, 2048, 8192), (128, 2048, 8192)] {
+    for &(m, n, k) in &[
+        (1usize, 2048usize, 8192usize),
+        (16, 2048, 8192),
+        (128, 2048, 8192),
+    ] {
         native_fp4_probes.push(probe_cublaslt_combo(
-            &runtime, "nvfp4_w4a4_vec16_ue4m3",
-            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1, "CUDA_R_4F_E2M1",
-            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1, "CUDA_R_4F_E2M1",
+            &runtime,
+            "nvfp4_w4a4_vec16_ue4m3",
+            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1,
+            "CUDA_R_4F_E2M1",
+            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1,
+            "CUDA_R_4F_E2M1",
             Some(blaslt_sys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3),
-            "VEC16_UE4M3", m, n, k,
+            "VEC16_UE4M3",
+            m,
+            n,
+            k,
         ));
         native_fp4_probes.push(probe_cublaslt_combo(
-            &runtime, "mxfp4_w4a4_vec32_ue8m0",
-            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1, "CUDA_R_4F_E2M1",
-            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1, "CUDA_R_4F_E2M1",
+            &runtime,
+            "mxfp4_w4a4_vec32_ue8m0",
+            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1,
+            "CUDA_R_4F_E2M1",
+            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1,
+            "CUDA_R_4F_E2M1",
             Some(blaslt_sys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0),
-            "VEC32_UE8M0", m, n, k,
+            "VEC32_UE8M0",
+            m,
+            n,
+            k,
         ));
         native_fp4_probes.push(probe_cublaslt_combo(
-            &runtime, "w4a8_fp4_x_fp8",
-            blaslt_sys::cudaDataType_t::CUDA_R_8F_E4M3, "CUDA_R_8F_E4M3",
-            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1, "CUDA_R_4F_E2M1",
-            None, "NONE", m, n, k,
+            &runtime,
+            "w4a8_fp4_x_fp8",
+            blaslt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+            "CUDA_R_8F_E4M3",
+            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1,
+            "CUDA_R_4F_E2M1",
+            None,
+            "NONE",
+            m,
+            n,
+            k,
         ));
         native_fp4_probes.push(probe_cublaslt_combo(
-            &runtime, "w4a16_fp4_x_bf16",
-            blaslt_sys::cudaDataType_t::CUDA_R_16BF, "CUDA_R_16BF",
-            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1, "CUDA_R_4F_E2M1",
-            None, "NONE", m, n, k,
+            &runtime,
+            "w4a16_fp4_x_bf16",
+            blaslt_sys::cudaDataType_t::CUDA_R_16BF,
+            "CUDA_R_16BF",
+            blaslt_sys::cudaDataType_t::CUDA_R_4F_E2M1,
+            "CUDA_R_4F_E2M1",
+            None,
+            "NONE",
+            m,
+            n,
+            k,
         ));
         native_fp4_probes.push(probe_cublaslt_combo(
-            &runtime, "w4a16_int4_x_bf16",
-            blaslt_sys::cudaDataType_t::CUDA_R_16BF, "CUDA_R_16BF",
-            blaslt_sys::cudaDataType_t::CUDA_R_4I, "CUDA_R_4I",
-            None, "NONE", m, n, k,
+            &runtime,
+            "w4a16_int4_x_bf16",
+            blaslt_sys::cudaDataType_t::CUDA_R_16BF,
+            "CUDA_R_16BF",
+            blaslt_sys::cudaDataType_t::CUDA_R_4I,
+            "CUDA_R_4I",
+            None,
+            "NONE",
+            m,
+            n,
+            k,
         ));
     }
 
@@ -446,7 +573,9 @@ fn m40_run_primitive_screening() -> Result<()> {
         let mut bf16_pool = Vec::with_capacity(copies_bf16);
         for _ in 0..copies_bf16 {
             let mut dst = runtime.alloc_bf16(Shape::new([n, k]))?;
-            runtime.stream().memcpy_dtod(w_base.storage(), dst.storage_mut())?;
+            runtime
+                .stream()
+                .memcpy_dtod(w_base.storage(), dst.storage_mut())?;
             bf16_pool.push(dst);
         }
         let mut fp8_pool = Vec::with_capacity(copies_fp8);
@@ -461,7 +590,14 @@ fn m40_run_primitive_screening() -> Result<()> {
                 let mut s = runtime.alloc_uninit::<bf16>(Shape::new([n, k / g]))?;
                 unsafe {
                     runtime.kernels().int4_linear().launch_quantize_sym(
-                        runtime.stream(), w_base.storage(), p.storage_mut(), s.storage_mut(), n, k, g, false,
+                        runtime.stream(),
+                        w_base.storage(),
+                        p.storage_mut(),
+                        s.storage_mut(),
+                        n,
+                        k,
+                        g,
+                        false,
                     )?;
                 }
                 pool.push((p, s));
@@ -475,7 +611,14 @@ fn m40_run_primitive_screening() -> Result<()> {
                 let mut sz = runtime.alloc_uninit::<u32>(Shape::new([n, k / g]))?;
                 unsafe {
                     runtime.kernels().int4_linear().launch_quantize_asym(
-                        runtime.stream(), w_base.storage(), p.storage_mut(), sz.storage_mut(), n, k, g, false,
+                        runtime.stream(),
+                        w_base.storage(),
+                        p.storage_mut(),
+                        sz.storage_mut(),
+                        n,
+                        k,
+                        g,
+                        false,
                     )?;
                 }
                 pool.push((p, sz));
@@ -489,7 +632,14 @@ fn m40_run_primitive_screening() -> Result<()> {
                 let mut s = runtime.alloc_uninit::<bf16>(Shape::new([n, k / g]))?;
                 unsafe {
                     runtime.kernels().int4_linear().launch_quantize_nf4(
-                        runtime.stream(), w_base.storage(), p.storage_mut(), s.storage_mut(), n, k, g, false,
+                        runtime.stream(),
+                        w_base.storage(),
+                        p.storage_mut(),
+                        s.storage_mut(),
+                        n,
+                        k,
+                        g,
+                        false,
                     )?;
                 }
                 pool.push((p, s));
@@ -512,7 +662,13 @@ fn m40_run_primitive_screening() -> Result<()> {
             let x = runtime.upload(&x_h, Shape::new([m, k]))?;
             let mut x_fp8 = runtime.alloc_fp8(Shape::new([m, k]))?;
             let mut out = runtime.alloc_bf16(Shape::new([m, n]))?;
-            let _ = Fp8LinearConfig { m, n, k, scale_mode: Fp8ScaleMode::Tensorwide, output_scale: 1.0 };
+            let _ = Fp8LinearConfig {
+                m,
+                n,
+                k,
+                scale_mode: Fp8ScaleMode::Tensorwide,
+                output_scale: 1.0,
+            };
 
             let iters = 64usize;
             let bf16_us = time_cuda_us(&runtime, 16, iters, |i| {
@@ -520,36 +676,107 @@ fn m40_run_primitive_screening() -> Result<()> {
             })?;
             let fp8_us = time_cuda_us(&runtime, 16, iters, |i| {
                 ops::linear_fp8_e4m3_into(
-                    &runtime, &x, &fp8_pool[i % fp8_pool.len()],
-                    dummy_scale, dummy_scale, &mut x_fp8, &mut out,
+                    &runtime,
+                    &x,
+                    &fp8_pool[i % fp8_pool.len()],
+                    dummy_scale,
+                    dummy_scale,
+                    &mut x_fp8,
+                    &mut out,
                 )
             })?;
             let w4_sym_g64_us = time_cuda_us(&runtime, 16, iters, |i| {
                 let (p, s) = &sym64_pool[i % sym64_pool.len()];
-                unsafe { runtime.kernels().int4_linear().launch_linear_sym(runtime.stream(), x.storage(), p.storage(), s.storage(), out.storage_mut(), m, n, k, 64) }
+                unsafe {
+                    runtime.kernels().int4_linear().launch_linear_sym(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        s.storage(),
+                        out.storage_mut(),
+                        m,
+                        n,
+                        k,
+                        64,
+                    )
+                }
             })?;
             let w4_asym_g64_us = time_cuda_us(&runtime, 16, iters, |i| {
                 let (p, sz) = &asym64_pool[i % asym64_pool.len()];
-                unsafe { runtime.kernels().int4_linear().launch_linear_asym(runtime.stream(), x.storage(), p.storage(), sz.storage(), out.storage_mut(), m, n, k, 64) }
+                unsafe {
+                    runtime.kernels().int4_linear().launch_linear_asym(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        sz.storage(),
+                        out.storage_mut(),
+                        m,
+                        n,
+                        k,
+                        64,
+                    )
+                }
             })?;
             let w4_asym_g32_us = time_cuda_us(&runtime, 16, iters, |i| {
                 let (p, sz) = &asym32_pool[i % asym32_pool.len()];
-                unsafe { runtime.kernels().int4_linear().launch_linear_asym(runtime.stream(), x.storage(), p.storage(), sz.storage(), out.storage_mut(), m, n, k, 32) }
+                unsafe {
+                    runtime.kernels().int4_linear().launch_linear_asym(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        sz.storage(),
+                        out.storage_mut(),
+                        m,
+                        n,
+                        k,
+                        32,
+                    )
+                }
             })?;
             let w4_nf4_g64_us = time_cuda_us(&runtime, 16, iters, |i| {
                 let (p, s) = &nf4_64_pool[i % nf4_64_pool.len()];
-                unsafe { runtime.kernels().int4_linear().launch_linear_nf4(runtime.stream(), x.storage(), p.storage(), s.storage(), out.storage_mut(), m, n, k, 64) }
+                unsafe {
+                    runtime.kernels().int4_linear().launch_linear_nf4(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        s.storage(),
+                        out.storage_mut(),
+                        m,
+                        n,
+                        k,
+                        64,
+                    )
+                }
             })?;
             let w4_nf4_g32_us = time_cuda_us(&runtime, 16, iters, |i| {
                 let (p, s) = &nf4_32_pool[i % nf4_32_pool.len()];
-                unsafe { runtime.kernels().int4_linear().launch_linear_nf4(runtime.stream(), x.storage(), p.storage(), s.storage(), out.storage_mut(), m, n, k, 32) }
+                unsafe {
+                    runtime.kernels().int4_linear().launch_linear_nf4(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        s.storage(),
+                        out.storage_mut(),
+                        m,
+                        n,
+                        k,
+                        32,
+                    )
+                }
             })?;
             let dequant_plus_bf16_us = if m >= 32 {
                 Some(time_cuda_us(&runtime, 8, 32, |i| {
                     let (p, s) = &nf4_64_pool[i % nf4_64_pool.len()];
                     unsafe {
                         runtime.kernels().int4_linear().launch_dequant_nf4(
-                            runtime.stream(), p.storage(), s.storage(), dequant_scratch.storage_mut(), n, k, 64,
+                            runtime.stream(),
+                            p.storage(),
+                            s.storage(),
+                            dequant_scratch.storage_mut(),
+                            n,
+                            k,
+                            64,
                         )?;
                     }
                     ops::linear_bf16_into(&runtime, &x, &dequant_scratch, &mut out)
@@ -564,7 +791,9 @@ fn m40_run_primitive_screening() -> Result<()> {
 
             cold_dram_benchmarks.push(ColdDramBenchRow {
                 shape: format!("{n}x{k}"),
-                n, k, m,
+                n,
+                k,
+                m,
                 pool_copies: copies_w4,
                 bf16_us,
                 bf16_dram_gb_s: bf16_bytes / (bf16_us * 1e3),
@@ -588,12 +817,48 @@ fn m40_run_primitive_screening() -> Result<()> {
     // 3. Real LFM2.5 checkpoint local quantization error: Sym vs Asym vs NF4, with & without MSE clip!
     let model = Lfm2Model::load(&runtime, &model_dir())?;
     let rep_sites: Vec<(String, String, &Tensor<bf16>)> = vec![
-        ("layers.0.conv.input".into(), "conv.input".into(), match &model.weights.layers[0].operator { OperatorWeights::Conv(c) => c.input.bf16_ref()?, _ => unreachable!() }),
-        ("layers.0.conv.output".into(), "conv.output".into(), match &model.weights.layers[0].operator { OperatorWeights::Conv(c) => c.output.bf16_ref()?, _ => unreachable!() }),
-        ("layers.2.attention.query".into(), "attention.query".into(), match &model.weights.layers[2].operator { OperatorWeights::Attention(a) => a.query.bf16_ref()?, _ => unreachable!() }),
-        ("layers.2.attention.output".into(), "attention.output".into(), match &model.weights.layers[2].operator { OperatorWeights::Attention(a) => a.output.bf16_ref()?, _ => unreachable!() }),
-        ("layers.8.mlp.gate_up".into(), "mlp.gate_up".into(), model.weights.layers[8].feed_forward.gate_up.bf16_ref()?),
-        ("layers.8.mlp.down".into(), "mlp.down".into(), model.weights.layers[8].feed_forward.down.bf16_ref()?),
+        (
+            "layers.0.conv.input".into(),
+            "conv.input".into(),
+            match &model.weights.layers[0].operator {
+                OperatorWeights::Conv(c) => c.input.bf16_ref()?,
+                _ => unreachable!(),
+            },
+        ),
+        (
+            "layers.0.conv.output".into(),
+            "conv.output".into(),
+            match &model.weights.layers[0].operator {
+                OperatorWeights::Conv(c) => c.output.bf16_ref()?,
+                _ => unreachable!(),
+            },
+        ),
+        (
+            "layers.2.attention.query".into(),
+            "attention.query".into(),
+            match &model.weights.layers[2].operator {
+                OperatorWeights::Attention(a) => a.query.bf16_ref()?,
+                _ => unreachable!(),
+            },
+        ),
+        (
+            "layers.2.attention.output".into(),
+            "attention.output".into(),
+            match &model.weights.layers[2].operator {
+                OperatorWeights::Attention(a) => a.output.bf16_ref()?,
+                _ => unreachable!(),
+            },
+        ),
+        (
+            "layers.8.mlp.gate_up".into(),
+            "mlp.gate_up".into(),
+            model.weights.layers[8].feed_forward.gate_up.bf16_ref()?,
+        ),
+        (
+            "layers.8.mlp.down".into(),
+            "mlp.down".into(),
+            model.weights.layers[8].feed_forward.down.bf16_ref()?,
+        ),
         ("lm_head".into(), "lm_head".into(), &model.weights.embedding),
     ];
 
@@ -625,33 +890,101 @@ fn m40_run_primitive_screening() -> Result<()> {
                 // Asym
                 unsafe {
                     let ik = runtime.kernels().int4_linear();
-                    ik.launch_quantize_asym(runtime.stream(), w.storage(), p.storage_mut(), sz.storage_mut(), n, k, g, mse_clip)?;
-                    ik.launch_dequant_asym(runtime.stream(), p.storage(), sz.storage(), w_deq.storage_mut(), n, k, g)?;
-                    ik.launch_linear_asym(runtime.stream(), x.storage(), p.storage(), sz.storage(), y_out.storage_mut(), 4, n, k, g)?;
+                    ik.launch_quantize_asym(
+                        runtime.stream(),
+                        w.storage(),
+                        p.storage_mut(),
+                        sz.storage_mut(),
+                        n,
+                        k,
+                        g,
+                        mse_clip,
+                    )?;
+                    ik.launch_dequant_asym(
+                        runtime.stream(),
+                        p.storage(),
+                        sz.storage(),
+                        w_deq.storage_mut(),
+                        n,
+                        k,
+                        g,
+                    )?;
+                    ik.launch_linear_asym(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        sz.storage(),
+                        y_out.storage_mut(),
+                        4,
+                        n,
+                        k,
+                        g,
+                    )?;
                 }
                 let (wn, wc) = nrmse_and_cosine(&w_ref_h, &runtime.download(&w_deq)?);
                 let (yn, yc) = nrmse_and_cosine(&y_ref_h, &runtime.download(&y_out)?);
                 local_quant_errors.push(LocalQuantErrorRow {
-                    site: site.clone(), family: family.clone(), n, k,
-                    variant: format!("w4_asym_g{g}"), mse_clip,
+                    site: site.clone(),
+                    family: family.clone(),
+                    n,
+                    k,
+                    variant: format!("w4_asym_g{g}"),
+                    mse_clip,
                     bits_per_param: 4.0 + 32.0 / g as f64,
-                    weight_nrmse: wn, weight_cosine: wc, matvec_nrmse: yn, matvec_cosine: yc,
+                    weight_nrmse: wn,
+                    weight_cosine: wc,
+                    matvec_nrmse: yn,
+                    matvec_cosine: yc,
                 });
 
                 // NF4
                 unsafe {
                     let ik = runtime.kernels().int4_linear();
-                    ik.launch_quantize_nf4(runtime.stream(), w.storage(), p.storage_mut(), s.storage_mut(), n, k, g, mse_clip)?;
-                    ik.launch_dequant_nf4(runtime.stream(), p.storage(), s.storage(), w_deq.storage_mut(), n, k, g)?;
-                    ik.launch_linear_nf4(runtime.stream(), x.storage(), p.storage(), s.storage(), y_out.storage_mut(), 4, n, k, g)?;
+                    ik.launch_quantize_nf4(
+                        runtime.stream(),
+                        w.storage(),
+                        p.storage_mut(),
+                        s.storage_mut(),
+                        n,
+                        k,
+                        g,
+                        mse_clip,
+                    )?;
+                    ik.launch_dequant_nf4(
+                        runtime.stream(),
+                        p.storage(),
+                        s.storage(),
+                        w_deq.storage_mut(),
+                        n,
+                        k,
+                        g,
+                    )?;
+                    ik.launch_linear_nf4(
+                        runtime.stream(),
+                        x.storage(),
+                        p.storage(),
+                        s.storage(),
+                        y_out.storage_mut(),
+                        4,
+                        n,
+                        k,
+                        g,
+                    )?;
                 }
                 let (wn, wc) = nrmse_and_cosine(&w_ref_h, &runtime.download(&w_deq)?);
                 let (yn, yc) = nrmse_and_cosine(&y_ref_h, &runtime.download(&y_out)?);
                 local_quant_errors.push(LocalQuantErrorRow {
-                    site: site.clone(), family: family.clone(), n, k,
-                    variant: format!("w4_nf4_g{g}"), mse_clip,
+                    site: site.clone(),
+                    family: family.clone(),
+                    n,
+                    k,
+                    variant: format!("w4_nf4_g{g}"),
+                    mse_clip,
                     bits_per_param: 4.0 + 16.0 / g as f64,
-                    weight_nrmse: wn, weight_cosine: wc, matvec_nrmse: yn, matvec_cosine: yc,
+                    weight_nrmse: wn,
+                    weight_cosine: wc,
+                    matvec_nrmse: yn,
+                    matvec_cosine: yc,
                 });
             }
         }
@@ -673,18 +1006,34 @@ fn m40_run_primitive_screening() -> Result<()> {
         if matches!(r.m, 1 | 4 | 8 | 16 | 32 | 64) {
             println!(
                 "  {:11} M={:2} BF16={:6.1}us FP8={:5.1}us nf4_g64={:5.1}us ({:.2}x/BF16 {:.2}x/FP8, {:5.1}GB/s) asym64={:5.1}us nf4_g32={:5.1}us",
-                r.shape, r.m, r.bf16_us, r.fp8_us,
-                r.w4_nf4_g64_us, r.w4_nf4_g64_vs_bf16, r.w4_nf4_g64_vs_fp8, r.w4_nf4_g64_dram_gb_s,
-                r.w4_asym_g64_us, r.w4_nf4_g32_us
+                r.shape,
+                r.m,
+                r.bf16_us,
+                r.fp8_us,
+                r.w4_nf4_g64_us,
+                r.w4_nf4_g64_vs_bf16,
+                r.w4_nf4_g64_vs_fp8,
+                r.w4_nf4_g64_dram_gb_s,
+                r.w4_asym_g64_us,
+                r.w4_nf4_g32_us
             );
         }
     }
-    println!("=== M40.3 Real Weight Local Quant Error (layers.8.mlp.gate_up, layers.8.mlp.down, lm_head) ===");
+    println!(
+        "=== M40.3 Real Weight Local Quant Error (layers.8.mlp.gate_up, layers.8.mlp.down, lm_head) ==="
+    );
     for e in &report.local_quant_errors {
-        if e.site == "layers.8.mlp.gate_up" || e.site == "layers.8.mlp.down" || e.site == "lm_head" {
+        if e.site == "layers.8.mlp.gate_up" || e.site == "layers.8.mlp.down" || e.site == "lm_head"
+        {
             println!(
                 "  {:22} {:11} mse={:<5} bpp={:.2} w_nrmse={:.4} mv_nrmse={:.4} mv_cos={:.5}",
-                e.site, e.variant, e.mse_clip, e.bits_per_param, e.weight_nrmse, e.matvec_nrmse, e.matvec_cosine
+                e.site,
+                e.variant,
+                e.mse_clip,
+                e.bits_per_param,
+                e.weight_nrmse,
+                e.matvec_nrmse,
+                e.matvec_cosine
             );
         }
     }

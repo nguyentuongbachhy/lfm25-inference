@@ -22,10 +22,8 @@ fn ensure_w4_dequant_scratch<'a>(
         .as_ref()
         .is_none_or(|t| t.storage_capacity() < needed_elems);
     if realloc {
-        // Allocate at least the max LFM2.5 linear matrix (16384 * 2048 = 33.5M BF16 = 64 MiB)
-        // once so subsequent layers never reallocate.
-        let alloc_elems = needed_elems.max(16_384 * 2_048);
-        *slot = Some(runtime.alloc_uninit::<bf16>(Shape::new([alloc_elems]))?);
+        // Allocate enough capacity for the requested linear weight (and reuse across layers).
+        *slot = Some(runtime.alloc_uninit::<bf16>(Shape::new([needed_elems]))?);
     }
     Ok(slot.as_mut().expect("w4_dequant_scratch initialized"))
 }
@@ -39,7 +37,15 @@ fn dispatch_w4_alloc(
 ) -> Result<Tensor<bf16>> {
     let m = input.numel() / w4.k;
     if m <= threshold {
-        ops::linear_w4_asym(runtime, input, &w4.packed, &w4.scale_zeros, w4.n, w4.k, w4.group_size)
+        ops::linear_w4_asym(
+            runtime,
+            input,
+            &w4.packed,
+            &w4.scale_zeros,
+            w4.n,
+            w4.k,
+            w4.group_size,
+        )
     } else if let Some(bf16_w) = bf16_opt {
         ops::linear_bf16(runtime, input, bf16_w)
     } else {
@@ -134,8 +140,7 @@ pub(super) fn linear_dispatch_input(
     if precision.w4_enabled
         && let Some(w4) = weight.w4_asym.as_ref()
     {
-        let input =
-            input_bf16.context("linear_dispatch requires BF16 input for W4A16 linear")?;
+        let input = input_bf16.context("linear_dispatch requires BF16 input for W4A16 linear")?;
         return dispatch_w4_alloc(
             runtime,
             input,

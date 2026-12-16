@@ -12,7 +12,7 @@ Metadata upgrade: Switched W4A16 `(scale, zero)` group storage from BF16 (7-bit 
 | **`q1_prot_top16_g32_cvfp8`** (16 W4) | **0.0157** | **0.072** | **96.7%** | **91.0%** | **0.9904** | **0.9825** | **+2.68%** | **57.8% (18.2)** | **PASS / PASS** | **4/4** | **PASS** | **Accepted opt-in Quality-First** |
 | `b1_prot_top40_g32_cvfp8` (40 W4) | 0.0448 | 0.289 | 94.2% | 86.7% | 0.9823 | 0.9664 | +7.27% | 46.1% (14.8) | PASS / PASS | 4/4 | FAIL (PPL>+5%) | Opt-in High-Speed / Capacity (explicit PPL trade-off) |
 | `m1_prot_top64_g32_lmfp8` (64 W4) | 0.0574 | 0.314 | 93.3% | 84.8% | 0.9742 | 0.9470 | +7.72% | 49.2% (14.8) | PASS / PASS | 4/4 | FAIL (PPL>+5%, hCos=0.947) | Opt-in Max-Speed / Capacity (explicit PPL trade-off) |
-| `m2_prot_top68_g32_lmbf16` (68 W4, 0 FP8) | 0.0678 | 0.464 | 94.2% | 83.7% | 0.9724 | 0.9428 | +10.48% | 33.6% (9.8) | PASS / PASS | 4/4 | FAIL (KL, PPL, AR) | Experimental / Not recommended for general quality |
+| `m2_prot_top68_g32_lmbf16` (68 W4, 0 FP8) | 0.0678 | 0.464 | 94.2% | 83.7% | 0.9724 | 0.9428 | +10.48% | 33.6% (9.8) | PASS / PASS | 4/4 | FAIL (KL, PPL, hCos) | Experimental / Not recommended for general quality |
 
 > **Honest gate reporting**: Pre-registered held-out gates were not relaxed after seeing held-out results. **`q1_prot_top16_g32_cvfp8`** passes **every** strict held-out gate (including `ppl <= +3.0%` and beating Campaign V FP8 on 32-token AR exact match!). **`b1`** and **`m1`** pass 100% of task-level checks (2K & 4K needle, 4/4 JSON, multilingual coherence, `93.3%–94.2%` Top-1, `KL <= 0.057`) while showing `+7.27%–+7.72%` held-out PPL shift (`+0.070` to `+0.074` nats over `ref_nll = 0.8648`); they remain strictly opt-in high-speed / high-capacity profiles with their exact PPL trade-off documented.
 
@@ -24,9 +24,12 @@ Compared against the frozen Campaign V baseline binary (`a0fa9b896c89d09648d679f
 |---|---:|---:|---:|---:|---:|---:|
 | Frozen Campaign V (`A1/A2` mean) | 5.34 ms (158.4 t/s) | 5.59 ms (1,172.0 t/s) | 5.81 ms (2,223.3 t/s) | 100.0% | 4/4 | 6,042 |
 | Campaign VI Default FP8 (`C1`) | 5.32 ms (163.0 t/s) | 5.53 ms (1,141.7 t/s) | 5.98 ms (2,153.7 t/s) | 100.0% | 4/4 | 6,041 |
-| **Campaign VI `b1_40w4` (`B2`, BF16 KV)** | **3.42 ms (226.3 t/s, `-36.0%`)** | **4.79 ms (1,293.6 t/s, `+10.4%`)** | **5.05 ms (2,398.6 t/s, `+7.9%`)** | **100.0%** | **4/4** | 6,041 |
-| **Campaign VI `m1_64w4` (`B1`, BF16 KV)** | **2.75 ms (297.9 t/s, `-48.5%`)** | **4.57 ms (1,431.0 t/s, `+22.1%`)** | **4.91 ms (2,469.1 t/s, `+11.1%`)** | **100.0%** | **4/4** | 6,073 |
-| **Campaign VI `m1_64w4` (`B3`, FP8 KV)** | **2.76 ms (298.2 t/s, `-48.3%`)** | **4.64 ms (1,418.2 t/s, `+21.0%`)** | **4.87 ms (2,372.4 t/s, `+6.7%`)** | **100.0%** | **4/4** | 5,815 |
+| **Campaign VI `q1_16w4` (`B0`, BF16 KV — Strict Quality PASS)** | **4.29 ms (199.5 t/s, `-19.7%`)** | **4.82 ms (1,270.6 t/s, `+8.4%`)** | **5.16 ms (2,329.9 t/s, `+4.8%`)** | **100.0%** | **4/4** | 6,009 |
+| **Campaign VI `b1_40w4` (`B2`, BF16 KV — High-Speed Opt-In)** | **3.42 ms (226.3 t/s, `-36.0%`)** | **4.79 ms (1,293.6 t/s, `+10.4%`)** | **5.05 ms (2,398.6 t/s, `+7.9%`)** | **100.0%** | **4/4** | 6,041 |
+| **Campaign VI `m1_64w4` (`B1`, BF16 KV — Max-Speed Opt-In)** | **2.75 ms (297.9 t/s, `-48.5%`)** | **4.57 ms (1,431.0 t/s, `+22.1%`)** | **4.91 ms (2,469.1 t/s, `+11.1%`)** | **100.0%** | **4/4** | 6,073 |
+| **Campaign VI `m1_64w4` (`B3`, FP8 KV — Max-Speed Opt-In)** | **2.76 ms (298.2 t/s, `-48.3%`)** | **4.64 ms (1,418.2 t/s, `+21.0%`)** | **4.87 ms (2,372.4 t/s, `+6.7%`)** | **100.0%** | **4/4** | 5,815 |
+
+> Note on prefix reuse: The single-message user prompt in `m45_http_abba_serving.json` showed `0.99×–1.05×` warm TTFT because the user-message chat template prefix boundary was not page-aligned, whereas the system-prompt shared-prefix probe in `m45_kv_capacity_matrix.json` below demonstrates `1.46×–1.93×` warm speedup across all policies.
 
 ## 3. Live Physical KV Capacity & Prefix Cache Verification (`docs/campaign_vi/m45_kv_capacity_matrix.json`)
 

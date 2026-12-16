@@ -199,23 +199,39 @@ impl Engine {
         w4_policy_path: &Path,
         fp8_policy_path: Option<&Path>,
         residency_mode: crate::precision::W4ResidencyMode,
+        require_fp8_v2_provenance: bool,
     ) -> Result<crate::model::W4InstallSummary> {
         let raw = std::fs::read_to_string(w4_policy_path).with_context(|| {
-            format!("failed to read W4 compression policy {}", w4_policy_path.display())
+            format!(
+                "failed to read W4 compression policy {}",
+                w4_policy_path.display()
+            )
         })?;
-        let w4_policy: crate::precision::W4CompressionPolicy =
-            serde_json::from_str(&raw).with_context(|| {
-                format!("failed to parse W4 compression policy {}", w4_policy_path.display())
+        let w4_policy: crate::precision::W4CompressionPolicy = serde_json::from_str(&raw)
+            .with_context(|| {
+                format!(
+                    "failed to parse W4 compression policy {}",
+                    w4_policy_path.display()
+                )
             })?;
-        let fp8_policy = match fp8_policy_path {
-            Some(path) if path.exists() => Some(load_fp8_policy(path)?),
-            _ => None,
+        let fp8_policy = if w4_policy.count_fp8_sites() > 0 {
+            match fp8_policy_path {
+                Some(path) => Some(load_fp8_policy(path)?),
+                None => None,
+            }
+        } else {
+            // If user explicitly passed a non-auto --fp8-policy path that does not exist, fail fast!
+            if !require_fp8_v2_provenance && let Some(path) = fp8_policy_path {
+                let _ = load_fp8_policy(path)?;
+            }
+            None
         };
         let summary = self.model.install_w4_policy(
             &self.runtime,
             &w4_policy,
             fp8_policy.as_ref(),
             residency_mode,
+            require_fp8_v2_provenance,
         )?;
         Ok(summary)
     }

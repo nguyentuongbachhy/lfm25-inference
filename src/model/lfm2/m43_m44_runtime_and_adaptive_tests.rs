@@ -104,7 +104,8 @@ fn prefill_chunked(
 #[ignore = "Campaign VI M43 compressed residency, CUDA Graph parity, FP8 KV, and provenance integration test"]
 fn m43_w4_runtime_integration_and_cuda_graph_parity() -> Result<()> {
     let runtime = CudaRuntime::new(0)?;
-    let fp8_policy: Fp8PrecisionPolicy = serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
     let w4_policy = load_w4_policy("docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json")?;
 
     let mut model = Lfm2Model::load(&runtime, &model_dir())?;
@@ -115,7 +116,13 @@ fn m43_w4_runtime_integration_and_cuda_graph_parity() -> Result<()> {
     bad_policy.model_weights_sha256_prefix = "0000dead".to_string();
     ensure!(
         model
-            .install_w4_policy(&runtime, &bad_policy, Some(&fp8_policy), W4ResidencyMode::CompressedDeployment)
+            .install_w4_policy(
+                &runtime,
+                &bad_policy,
+                Some(&fp8_policy),
+                W4ResidencyMode::CompressedDeployment,
+                false,
+            )
             .is_err(),
         "expected provenance gate to reject mismatched model hash"
     );
@@ -127,6 +134,7 @@ fn m43_w4_runtime_integration_and_cuda_graph_parity() -> Result<()> {
         &w4_policy,
         Some(&fp8_policy),
         W4ResidencyMode::CompressedDeployment,
+        false,
     )?;
     let install_ms = t0.elapsed().as_secs_f64() * 1000.0;
     ensure!(summary.w4_sites == 64 && summary.fp8_sites == 1 && summary.bf16_sites == 12);
@@ -138,7 +146,11 @@ fn m43_w4_runtime_integration_and_cuda_graph_parity() -> Result<()> {
     );
 
     // 3. Verify Eager vs CUDA Graph exact parity across B=1, B=8, BF16 KV & FP8 KV!
-    for &(batch, kv_prec) in &[(1usize, KvPrecision::Bf16), (8, KvPrecision::Bf16), (1, KvPrecision::Fp8E4M3)] {
+    for &(batch, kv_prec) in &[
+        (1usize, KvPrecision::Bf16),
+        (8, KvPrecision::Bf16),
+        (1, KvPrecision::Fp8E4M3),
+    ] {
         let mut cache_eager = prefill_chunked(&runtime, &model, batch, 128, kv_prec)?;
         let mut cache_graph = prefill_chunked(&runtime, &model, batch, 128, kv_prec)?;
         let mut exec_eager = model.new_decode_executor(&runtime, batch)?;
@@ -165,11 +177,21 @@ fn m43_w4_runtime_integration_and_cuda_graph_parity() -> Result<()> {
                 execution_phase: ExecutionPhase::PureDecode,
             };
             let (le_t, _) = model
-                .try_forward_ragged_decode_logits(&runtime, &mut cache_eager, &mut exec_eager, &inp)?
+                .try_forward_ragged_decode_logits(
+                    &runtime,
+                    &mut cache_eager,
+                    &mut exec_eager,
+                    &inp,
+                )?
                 .context("eager decode executor rejected input")?;
             let l_eager = runtime.download(le_t)?;
             let (lg_t, _) = model
-                .try_forward_ragged_decode_logits(&runtime, &mut cache_graph, &mut exec_graph, &inp)?
+                .try_forward_ragged_decode_logits(
+                    &runtime,
+                    &mut cache_graph,
+                    &mut exec_graph,
+                    &inp,
+                )?
                 .context("graph decode executor rejected input")?;
             let l_graph = runtime.download(lg_t)?;
             let max_diff = l_eager
@@ -283,7 +305,9 @@ fn bench_graphed_decode(
             let stream = runtime.stream();
             stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
             let r = executor.forward_prepared(model, runtime, &mut cache);
-            let ended = stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            let ended = stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
             r?;
             let g = ended?.context("graph capture returned None")?;
             g.launch()?;
@@ -324,15 +348,12 @@ fn bench_graphed_decode(
     })
 }
 
-fn bench_prefill_ttft(
-    runtime: &CudaRuntime,
-    model: &Lfm2Model,
-    prompt_len: usize,
-) -> Result<f64> {
+fn bench_prefill_ttft(runtime: &CudaRuntime, model: &Lfm2Model, prompt_len: usize) -> Result<f64> {
     let page_size = KvPageSize::P16;
     let chunk_size = 512usize;
     let pages = (prompt_len + 32).div_ceil(page_size.value());
-    let mut cache = model.new_batch_cache(runtime, 1, chunk_size.min(prompt_len), pages, page_size)?;
+    let mut cache =
+        model.new_batch_cache(runtime, 1, chunk_size.min(prompt_len), pages, page_size)?;
     cache.reserve(0, prompt_len + 32)?;
 
     let run_once = |cache: &mut BatchModelCache| -> Result<()> {
@@ -342,7 +363,13 @@ fn bench_prefill_ttft(
         while start < prompt_len {
             let len = (prompt_len - start).min(chunk_size);
             let toks: Vec<u32> = (0..len)
-                .map(|i| if start + i == 0 { model.config().bos_token_id } else { 100 + ((start + i) * 13 % 4000) as u32 })
+                .map(|i| {
+                    if start + i == 0 {
+                        model.config().bos_token_id
+                    } else {
+                        100 + ((start + i) * 13 % 4000) as u32
+                    }
+                })
                 .collect();
             let pos: Vec<u32> = (0..len).map(|i| (start + i) as u32).collect();
             let slots = vec![0u32; len];
@@ -386,7 +413,8 @@ fn bench_prefill_ttft(
 #[ignore = "Campaign VI M44 full-model decode scaling (B=1..32, C=128..16384) and workload-adaptive prefill crossover"]
 fn m44_run_adaptive_dispatch_and_engine_bench() -> Result<()> {
     let runtime = CudaRuntime::new(0)?;
-    let fp8_policy: Fp8PrecisionPolicy = serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
 
     let mut startup_quant_ms = Vec::new();
     let mut decode_rows = Vec::new();
@@ -399,12 +427,32 @@ fn m44_run_adaptive_dispatch_and_engine_bench() -> Result<()> {
         model.install_fp8_policy(&runtime, &fp8_policy)?;
         model.maximum_fp8_batch = 16;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        startup_quant_ms.push(("campaign_v_fp8".into(), ms, model.resident_weight_bytes() as f64 / (1024.0 * 1024.0)));
+        startup_quant_ms.push((
+            "campaign_v_fp8".into(),
+            ms,
+            model.resident_weight_bytes() as f64 / (1024.0 * 1024.0),
+        ));
         for &b in &[1usize, 2, 4, 8, 16] {
-            decode_rows.push(bench_graphed_decode(&runtime, &model, "campaign_v_fp8", "bf16+fp8", KvPrecision::Bf16, b, 128)?);
+            decode_rows.push(bench_graphed_decode(
+                &runtime,
+                &model,
+                "campaign_v_fp8",
+                "bf16+fp8",
+                KvPrecision::Bf16,
+                b,
+                128,
+            )?);
         }
         for &ctx in &[8192usize, 16384] {
-            decode_rows.push(bench_graphed_decode(&runtime, &model, "campaign_v_fp8", "bf16+fp8", KvPrecision::Bf16, 1, ctx)?);
+            decode_rows.push(bench_graphed_decode(
+                &runtime,
+                &model,
+                "campaign_v_fp8",
+                "bf16+fp8",
+                KvPrecision::Bf16,
+                1,
+                ctx,
+            )?);
         }
         for &len in &[128usize, 512, 1825] {
             let ttft = bench_prefill_ttft(&runtime, &model, len)?;
@@ -421,31 +469,85 @@ fn m44_run_adaptive_dispatch_and_engine_bench() -> Result<()> {
 
     // 2. Promoted W4A16 Pareto Policies (Compressed Deployment Mode!)
     for &(label, path) in &[
-        ("q1_quality_first_16w4", "docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json"),
-        ("b1_balanced_40w4", "docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json"),
-        ("m1_memory_speed_64w4", "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json"),
-        ("m2_max_memory_68w4_0fp8", "docs/campaign_vi/policies/m2_prot_top68_g32_lmbf16.json"),
+        (
+            "q1_quality_first_16w4",
+            "docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json",
+        ),
+        (
+            "b1_balanced_40w4",
+            "docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json",
+        ),
+        (
+            "m1_memory_speed_64w4",
+            "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json",
+        ),
+        (
+            "m2_max_memory_68w4_0fp8",
+            "docs/campaign_vi/policies/m2_prot_top68_g32_lmbf16.json",
+        ),
     ] {
         let w4_pol = load_w4_policy(path)?;
         let mut model = Lfm2Model::load(&runtime, &model_dir())?;
         let t0 = Instant::now();
-        let fp8_opt = if w4_pol.count_fp8_sites() > 0 { Some(&fp8_policy) } else { None };
-        let summary = model.install_w4_policy(&runtime, &w4_pol, fp8_opt, W4ResidencyMode::CompressedDeployment)?;
+        let fp8_opt = if w4_pol.count_fp8_sites() > 0 {
+            Some(&fp8_policy)
+        } else {
+            None
+        };
+        let summary = model.install_w4_policy(
+            &runtime,
+            &w4_pol,
+            fp8_opt,
+            W4ResidencyMode::CompressedDeployment,
+            false,
+        )?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        startup_quant_ms.push((label.into(), ms, summary.resident_weight_bytes as f64 / (1024.0 * 1024.0)));
+        startup_quant_ms.push((
+            label.into(),
+            ms,
+            summary.resident_weight_bytes as f64 / (1024.0 * 1024.0),
+        ));
 
         for &b in &[1usize, 2, 4, 8, 16] {
-            decode_rows.push(bench_graphed_decode(&runtime, &model, label, "compressed", KvPrecision::Bf16, b, 128)?);
+            decode_rows.push(bench_graphed_decode(
+                &runtime,
+                &model,
+                label,
+                "compressed",
+                KvPrecision::Bf16,
+                b,
+                128,
+            )?);
         }
         if label == "b1_balanced_40w4" || label == "m1_memory_speed_64w4" {
             for &ctx in &[8192usize, 16384] {
-                decode_rows.push(bench_graphed_decode(&runtime, &model, label, "compressed", KvPrecision::Bf16, 1, ctx)?);
+                decode_rows.push(bench_graphed_decode(
+                    &runtime,
+                    &model,
+                    label,
+                    "compressed",
+                    KvPrecision::Bf16,
+                    1,
+                    ctx,
+                )?);
             }
-            decode_rows.push(bench_graphed_decode(&runtime, &model, label, "compressed", KvPrecision::Fp8E4M3, 1, 16384)?);
+            decode_rows.push(bench_graphed_decode(
+                &runtime,
+                &model,
+                label,
+                "compressed",
+                KvPrecision::Fp8E4M3,
+                1,
+                16384,
+            )?);
         }
 
         // Sweep adaptive W4 prefill crossover threshold on `m1_memory_speed_64w4`!
-        let thresholds: &[usize] = if label == "m1_memory_speed_64w4" { &[16, 32, 64] } else { &[32] };
+        let thresholds: &[usize] = if label == "m1_memory_speed_64w4" {
+            &[16, 32, 64]
+        } else {
+            &[32]
+        };
         for &thr in thresholds {
             model.set_w4_dequant_prefill_threshold(thr);
             for &len in &[128usize, 512, 1825] {
@@ -467,19 +569,32 @@ fn m44_run_adaptive_dispatch_and_engine_bench() -> Result<()> {
         decode_rows,
         prefill_adaptive_rows,
     };
-    fs::write("docs/campaign_vi/m44_adaptive_engine_bench.json", serde_json::to_string_pretty(&report)?)?;
+    fs::write(
+        "docs/campaign_vi/m44_adaptive_engine_bench.json",
+        serde_json::to_string_pretty(&report)?,
+    )?;
 
     println!("=== M44 Startup Quantization & Resident Weight Memory ===");
     for (name, ms, mib) in &report.startup_quant_ms {
-        println!("  {:26} install={:6.1}ms  resident_weights={:6.1} MiB", name, ms, mib);
+        println!(
+            "  {:26} install={:6.1}ms  resident_weights={:6.1} MiB",
+            name, ms, mib
+        );
     }
     println!("=== M44 Graphed Full-Model Decode TPOT (B=1, 4, 8, 16 @ C=128 & 8K/16K) ===");
     for r in &report.decode_rows {
         if matches!(r.batch, 1 | 4 | 8 | 16) {
             println!(
                 "  {:24} B={:2} C={:5} kv={:8} mean={:5.2}ms p95={:5.2}ms tok/s={:7.1} res={:6.1}MiB vram={:4.0}MiB",
-                r.policy, r.batch, r.context, r.kv_precision, r.tpot_mean_ms, r.tpot_p95_ms,
-                r.agg_tok_s, r.resident_weight_mib, r.vram_used_mib
+                r.policy,
+                r.batch,
+                r.context,
+                r.kv_precision,
+                r.tpot_mean_ms,
+                r.tpot_p95_ms,
+                r.agg_tok_s,
+                r.resident_weight_mib,
+                r.vram_used_mib
             );
         }
     }

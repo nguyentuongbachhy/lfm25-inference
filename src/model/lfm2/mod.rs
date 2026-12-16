@@ -75,6 +75,7 @@ pub struct Lfm2Model {
     id: u64,
     config: Lfm2Config,
     model_sha256: String,
+    config_sha256: Option<String>,
     tokenizer_sha256: Option<String>,
     weights: Lfm2Weights,
     inv_freq: Tensor<f32>,
@@ -133,9 +134,8 @@ impl Lfm2Model {
         }
         let mut weight_store = WeightStore::load(runtime, model_dir)?;
         let model_sha256 = weight_store.model_sha256().to_string();
-        let tokenizer_sha256 = std::fs::read(model_dir.join("tokenizer.json"))
-            .ok()
-            .map(|bytes| {
+        let hash_file = |path: std::path::PathBuf| -> Option<String> {
+            std::fs::read(path).ok().map(|bytes| {
                 use sha2::{Digest as _, Sha256};
                 let digest = Sha256::digest(&bytes);
                 let mut hex = String::with_capacity(64);
@@ -144,7 +144,10 @@ impl Lfm2Model {
                     let _ = write!(&mut hex, "{byte:02x}");
                 }
                 hex
-            });
+            })
+        };
+        let config_sha256 = hash_file(model_dir.join("config.json"));
+        let tokenizer_sha256 = hash_file(model_dir.join("tokenizer.json"));
         ensure!(
             weight_store.len() == 148,
             "expected 148 tensors, loaded {}",
@@ -159,6 +162,7 @@ impl Lfm2Model {
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config,
             model_sha256,
+            config_sha256,
             tokenizer_sha256,
             weights,
             inv_freq,
@@ -189,7 +193,6 @@ impl Lfm2Model {
         self.decode_fp8_enabled
     }
 
-    #[allow(dead_code)]
     pub(crate) fn w4_enabled(&self) -> bool {
         self.w4_enabled
     }
@@ -210,11 +213,13 @@ impl Lfm2Model {
         w4_policy: &W4CompressionPolicy,
         fp8_policy_opt: Option<&Fp8PrecisionPolicy>,
         residency_mode: W4ResidencyMode,
+        require_fp8_v2_provenance: bool,
     ) -> Result<W4InstallSummary> {
         let valid_sites = self.config.valid_fp8_site_names();
         w4_policy.validate(
             &valid_sites,
             Some(&self.model_sha256),
+            self.config_sha256.as_deref(),
             self.tokenizer_sha256.as_deref(),
         )?;
         let need_fp8 = w4_policy.count_fp8_sites();
@@ -226,9 +231,14 @@ impl Lfm2Model {
             );
         }
 
-        // First install only the subset of FP8 sites explicitly requested by the W4 policy.
+        // Invalidate any cached CUDA Graphs before mutating weights.
+        self.w4_generation = self.w4_generation.wrapping_add(1);
+
+        // Only load/validate FP8 bank when the W4 policy explicitly assigns FP8 sites.
         let mut enabled_fp8 = 0usize;
-        if let Some(fp8_base) = fp8_policy_opt {
+        if need_fp8 > 0
+            && let Some(fp8_base) = fp8_policy_opt
+        {
             let mut filtered = fp8_base.clone();
             for site in &mut filtered.sites {
                 let assigned = w4_policy
@@ -243,9 +253,33 @@ impl Lfm2Model {
                 &filtered,
                 ActiveFp8Bank::Decode,
                 Fp8ExecutionDomain::DecodeOnly,
-                false,
+                require_fp8_v2_provenance,
                 1,
             )?;
+            ensure!(
+                enabled_fp8 == need_fp8,
+                "W4 policy '{}' requested {need_fp8} FP8 site(s) but supplied FP8 policy only enabled {enabled_fp8}",
+                w4_policy.name
+            );
+        } else {
+            // Clear any previously installed decode FP8 weights on 0-FP8 W4 policies.
+            self.weights.lm_head_decode_fp8 = None;
+            for layer in &mut self.weights.layers {
+                layer.feed_forward.gate_up.decode_fp8 = None;
+                layer.feed_forward.down.decode_fp8 = None;
+                match &mut layer.operator {
+                    OperatorWeights::Conv(c) => {
+                        c.input.decode_fp8 = None;
+                        c.output.decode_fp8 = None;
+                    }
+                    OperatorWeights::Attention(a) => {
+                        a.query.decode_fp8 = None;
+                        a.key.decode_fp8 = None;
+                        a.value.decode_fp8 = None;
+                        a.output.decode_fp8 = None;
+                    }
+                }
+            }
         }
 
         let drop_bf16 = residency_mode == W4ResidencyMode::CompressedDeployment;

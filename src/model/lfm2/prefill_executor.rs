@@ -83,6 +83,18 @@ impl PrefillWorkspace {
         self.capacity_tokens
     }
 
+    pub(crate) fn w4_dequant_scratch_elems(config: &Lfm2Config) -> usize {
+        let hidden = config.hidden_size;
+        let inter = config.effective_intermediate_size();
+        let max_n = (inter * 2).max(hidden * 3);
+        let max_k = inter.max(hidden);
+        (max_n * hidden).max(hidden * max_k)
+    }
+
+    pub(crate) fn w4_dequant_scratch_bytes(config: &Lfm2Config) -> usize {
+        Self::w4_dequant_scratch_elems(config).saturating_mul(std::mem::size_of::<bf16>())
+    }
+
     pub(crate) fn required_bytes(config: &Lfm2Config, capacity_tokens: usize) -> Result<usize> {
         let hidden_size = config.hidden_size;
         let intermediate = config.effective_intermediate_size();
@@ -261,12 +273,7 @@ impl Lfm2Model {
                 metadata.output_rows(),
                 &mut ws.operator_output,
             )?;
-            lm_head_dispatch(
-                runtime,
-                &ws.operator_output,
-                &self.weights,
-                precision,
-            )?
+            lm_head_dispatch(runtime, &ws.operator_output, &self.weights, precision)?
         };
         Ok(Some(logits))
     }
@@ -284,7 +291,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
-            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
+                w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             linear_dispatch_into(
                 runtime,
@@ -369,7 +376,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
-            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
+                w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             linear_dispatch_into(
                 runtime,
@@ -427,7 +434,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
-            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
+                w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             linear_dispatch_into(
                 runtime,
@@ -607,7 +614,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
-            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
+                w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             return linear_dispatch_into(
                 runtime,

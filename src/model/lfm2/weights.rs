@@ -438,8 +438,8 @@ pub(super) fn install_linear_w4_asym(
     use_mse_clip: bool,
     drop_bf16: bool,
 ) -> Result<(usize, usize)> {
-    weight.w4_asym = None;
     let Some(g) = group_size else {
+        weight.w4_asym = None;
         return Ok((0, 0));
     };
     let (n, k, bf16_numel, packed, scale_zeros) = {

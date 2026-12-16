@@ -174,7 +174,9 @@ fn benchmark_shape(
     })?;
 
     let fp8_total_us = time_cuda_us(runtime, 25, 120, || {
-        ops::linear_fp8_e4m3_into(runtime, &x, weight_fp8, act_scale, w_scale, &mut x_fp8, &mut out)
+        ops::linear_fp8_e4m3_into(
+            runtime, &x, weight_fp8, act_scale, w_scale, &mut x_fp8, &mut out,
+        )
     })?;
 
     let fp8_gemm_only_us = time_cuda_us(runtime, 25, 120, || {
@@ -343,7 +345,9 @@ fn measure_graphed_decode(
                 .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
                 .context("begin CUDA graph capture")?;
             let capture_res = executor.forward_prepared(model, runtime, &mut cache);
-            let ended = stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            let ended = stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
             capture_res?;
             let captured = ended?.context("CUDA graph capture returned None")?;
             captured.launch()?;
@@ -449,56 +453,105 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
     // 2. Enumerate exact 77 linear projections + non-linear weights.
     let mut projections = Vec::with_capacity(77);
     let mut non_linear_params = model.weights.final_norm.numel();
-    let mut add_proj = |site: String, layer: Option<usize>, family: &str, w_bf16: &Tensor<bf16>, has_fp8: bool| {
-        let n = w_bf16.dims()[0];
-        let k = w_bf16.dims()[1];
-        let params = n * k;
-        let bf16_bytes = params * 2;
-        let fp8_bytes = if has_fp8 { params } else { 0 };
-        let m1_bytes = if has_fp8 { params } else { params * 2 };
-        let (bf16_m1_us, fp8_m1_us) = m1_timings[&(n, k)];
-        let active_m1_us = if has_fp8 { fp8_m1_us } else { bf16_m1_us };
-        // W4A16 g=64 symmetric: 0.5 B/param + 2 B/64 params = 0.53125 B/param.
-        let w4_g64_bytes = params / 2 + (params / 64) * 2;
-        projections.push(ProjectionInventoryRow {
-            site,
-            layer,
-            family: family.to_string(),
-            n,
-            k,
-            params,
-            decode_precision: if has_fp8 { "FP8_E4M3" } else { "BF16" }.to_string(),
-            bf16_resident_bytes: bf16_bytes,
-            fp8_decode_resident_bytes: fp8_bytes,
-            total_resident_bytes: bf16_bytes + fp8_bytes,
-            m1_logical_bytes_read: m1_bytes,
-            bf16_m1_us,
-            fp8_m1_us,
-            active_m1_us,
-            active_m1_logical_gb_s: m1_bytes as f64 / (active_m1_us * 1e3),
-            potential_w4_bytes_saved_vs_active: m1_bytes.saturating_sub(w4_g64_bytes),
-            potential_w4_resident_bytes_saved_vs_bf16: bf16_bytes.saturating_sub(w4_g64_bytes),
-        });
-    };
+    let mut add_proj =
+        |site: String, layer: Option<usize>, family: &str, w_bf16: &Tensor<bf16>, has_fp8: bool| {
+            let n = w_bf16.dims()[0];
+            let k = w_bf16.dims()[1];
+            let params = n * k;
+            let bf16_bytes = params * 2;
+            let fp8_bytes = if has_fp8 { params } else { 0 };
+            let m1_bytes = if has_fp8 { params } else { params * 2 };
+            let (bf16_m1_us, fp8_m1_us) = m1_timings[&(n, k)];
+            let active_m1_us = if has_fp8 { fp8_m1_us } else { bf16_m1_us };
+            // W4A16 g=64 symmetric: 0.5 B/param + 2 B/64 params = 0.53125 B/param.
+            let w4_g64_bytes = params / 2 + (params / 64) * 2;
+            projections.push(ProjectionInventoryRow {
+                site,
+                layer,
+                family: family.to_string(),
+                n,
+                k,
+                params,
+                decode_precision: if has_fp8 { "FP8_E4M3" } else { "BF16" }.to_string(),
+                bf16_resident_bytes: bf16_bytes,
+                fp8_decode_resident_bytes: fp8_bytes,
+                total_resident_bytes: bf16_bytes + fp8_bytes,
+                m1_logical_bytes_read: m1_bytes,
+                bf16_m1_us,
+                fp8_m1_us,
+                active_m1_us,
+                active_m1_logical_gb_s: m1_bytes as f64 / (active_m1_us * 1e3),
+                potential_w4_bytes_saved_vs_active: m1_bytes.saturating_sub(w4_g64_bytes),
+                potential_w4_resident_bytes_saved_vs_bf16: bf16_bytes.saturating_sub(w4_g64_bytes),
+            });
+        };
 
     for (idx, layer) in model.weights.layers.iter().enumerate() {
         non_linear_params += layer.operator_norm.numel() + layer.ffn_norm.numel();
         match &layer.operator {
             OperatorWeights::Conv(c) => {
                 non_linear_params += c.convolution.numel();
-                add_proj(format!("layers.{idx}.conv.input"), Some(idx), "conv.input", c.input.bf16_ref()?, c.input.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.conv.output"), Some(idx), "conv.output", c.output.bf16_ref()?, c.output.decode_fp8.is_some());
+                add_proj(
+                    format!("layers.{idx}.conv.input"),
+                    Some(idx),
+                    "conv.input",
+                    c.input.bf16_ref()?,
+                    c.input.decode_fp8.is_some(),
+                );
+                add_proj(
+                    format!("layers.{idx}.conv.output"),
+                    Some(idx),
+                    "conv.output",
+                    c.output.bf16_ref()?,
+                    c.output.decode_fp8.is_some(),
+                );
             }
             OperatorWeights::Attention(a) => {
                 non_linear_params += a.query_norm.numel() + a.key_norm.numel();
-                add_proj(format!("layers.{idx}.attention.query"), Some(idx), "attention.query", a.query.bf16_ref()?, a.query.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.attention.key"), Some(idx), "attention.key", a.key.bf16_ref()?, a.key.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.attention.value"), Some(idx), "attention.value", a.value.bf16_ref()?, a.value.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.attention.output"), Some(idx), "attention.output", a.output.bf16_ref()?, a.output.decode_fp8.is_some());
+                add_proj(
+                    format!("layers.{idx}.attention.query"),
+                    Some(idx),
+                    "attention.query",
+                    a.query.bf16_ref()?,
+                    a.query.decode_fp8.is_some(),
+                );
+                add_proj(
+                    format!("layers.{idx}.attention.key"),
+                    Some(idx),
+                    "attention.key",
+                    a.key.bf16_ref()?,
+                    a.key.decode_fp8.is_some(),
+                );
+                add_proj(
+                    format!("layers.{idx}.attention.value"),
+                    Some(idx),
+                    "attention.value",
+                    a.value.bf16_ref()?,
+                    a.value.decode_fp8.is_some(),
+                );
+                add_proj(
+                    format!("layers.{idx}.attention.output"),
+                    Some(idx),
+                    "attention.output",
+                    a.output.bf16_ref()?,
+                    a.output.decode_fp8.is_some(),
+                );
             }
         }
-        add_proj(format!("layers.{idx}.mlp.gate_up"), Some(idx), "mlp.gate_up", layer.feed_forward.gate_up.bf16_ref()?, layer.feed_forward.gate_up.decode_fp8.is_some());
-        add_proj(format!("layers.{idx}.mlp.down"), Some(idx), "mlp.down", layer.feed_forward.down.bf16_ref()?, layer.feed_forward.down.decode_fp8.is_some());
+        add_proj(
+            format!("layers.{idx}.mlp.gate_up"),
+            Some(idx),
+            "mlp.gate_up",
+            layer.feed_forward.gate_up.bf16_ref()?,
+            layer.feed_forward.gate_up.decode_fp8.is_some(),
+        );
+        add_proj(
+            format!("layers.{idx}.mlp.down"),
+            Some(idx),
+            "mlp.down",
+            layer.feed_forward.down.bf16_ref()?,
+            layer.feed_forward.down.decode_fp8.is_some(),
+        );
     }
     add_proj(
         "lm_head".to_string(),
@@ -511,7 +564,10 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
     let total_m1_bytes: usize = projections.iter().map(|p| p.m1_logical_bytes_read).sum();
     let total_linear_params: usize = projections.iter().map(|p| p.params).sum();
     let total_bf16_bytes: usize = projections.iter().map(|p| p.bf16_resident_bytes).sum();
-    let total_fp8_bytes: usize = projections.iter().map(|p| p.fp8_decode_resident_bytes).sum();
+    let total_fp8_bytes: usize = projections
+        .iter()
+        .map(|p| p.fp8_decode_resident_bytes)
+        .sum();
     let active_m1_sum_linear_us: f64 = projections.iter().map(|p| p.active_m1_us).sum();
 
     let mut by_family: BTreeMap<String, Vec<&ProjectionInventoryRow>> = BTreeMap::new();
@@ -525,11 +581,17 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
         let fp8_b: usize = rows.iter().map(|r| r.fp8_decode_resident_bytes).sum();
         let m1_b: usize = rows.iter().map(|r| r.m1_logical_bytes_read).sum();
         let active_us: f64 = rows.iter().map(|r| r.active_m1_us).sum();
-        let w4_b: usize = rows.iter().map(|r| r.params / 2 + (r.params / 64) * 2).sum();
+        let w4_b: usize = rows
+            .iter()
+            .map(|r| r.params / 2 + (r.params / 64) * 2)
+            .sum();
         family_summaries.push(FamilySummary {
             family,
             site_count: rows.len(),
-            fp8_site_count: rows.iter().filter(|r| r.decode_precision == "FP8_E4M3").count(),
+            fp8_site_count: rows
+                .iter()
+                .filter(|r| r.decode_precision == "FP8_E4M3")
+                .count(),
             bf16_site_count: rows.iter().filter(|r| r.decode_precision == "BF16").count(),
             total_params: params,
             bf16_resident_mb: bf16_b as f64 / 1e6,
@@ -540,7 +602,11 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
             w4_g64_m1_traffic_mb: w4_b as f64 / 1e6,
         });
     }
-    family_summaries.sort_by(|a, b| b.active_m1_traffic_mb.partial_cmp(&a.active_m1_traffic_mb).unwrap());
+    family_summaries.sort_by(|a, b| {
+        b.active_m1_traffic_mb
+            .partial_cmp(&a.active_m1_traffic_mb)
+            .unwrap()
+    });
 
     // Drop temporary shape fp8 samples before engine decode benchmarks to keep VRAM clean.
     drop(shape_samples);
@@ -602,8 +668,14 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
         effective_intermediate_size: cfg.effective_intermediate_size(),
         raw_intermediate_size: cfg.intermediate_size,
         total_linear_sites: projections.len(),
-        fp8_decode_sites: projections.iter().filter(|p| p.decode_precision == "FP8_E4M3").count(),
-        bf16_decode_sites: projections.iter().filter(|p| p.decode_precision == "BF16").count(),
+        fp8_decode_sites: projections
+            .iter()
+            .filter(|p| p.decode_precision == "FP8_E4M3")
+            .count(),
+        bf16_decode_sites: projections
+            .iter()
+            .filter(|p| p.decode_precision == "BF16")
+            .count(),
         total_linear_params,
         non_linear_params,
         non_linear_bytes: non_linear_params * 2,
