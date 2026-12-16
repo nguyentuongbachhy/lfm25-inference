@@ -1958,6 +1958,8 @@ mod m34_persistent_prefill_tests;
 #[cfg(test)]
 mod m39_weight_inventory_tests;
 #[cfg(test)]
+mod m40_primitive_screening_tests;
+#[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]
 mod prefill_flash_production_tests;

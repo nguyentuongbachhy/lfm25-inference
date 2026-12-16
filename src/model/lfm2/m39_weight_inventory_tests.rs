@@ -1,3 +1,5 @@
+#![allow(clippy::type_complexity)]
+
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -426,9 +428,9 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
     for w_bf16 in shape_weights {
         let dims = w_bf16.dims();
         let key = (dims[0], dims[1]);
-        if !shape_samples.contains_key(&key) {
+        if let std::collections::btree_map::Entry::Vacant(e) = shape_samples.entry(key) {
             let fp8 = ops::quantize_weight_e4m3(&runtime, w_bf16, dummy_scale)?;
-            shape_samples.insert(key, (w_bf16, fp8));
+            e.insert((w_bf16, fp8));
         }
     }
 
