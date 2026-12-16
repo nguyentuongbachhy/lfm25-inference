@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
   "name": "q1_prot_top16_g32_cvfp8",
-  "policy_class": "quality_first",
+  "policy_class": "conservative_experimental_quality_tradeoff",
+  "acceptance_tier": "experimental_quality_tradeoff",
+  "quality_tradeoff_note": "Conservative experimental quality-trade-off (16 W4 g=32): failed M47 4,224-token strict gate (mean_kl=0.0303 > 0.025, top1=0.916 < 0.920, worst_seq=+10.31% > +8.0%); passed balanced gate (PPL +2.06%, 2K/4K needle PASS, 4/4 JSON). Opt-in only; default remains Campaign V FP8.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",

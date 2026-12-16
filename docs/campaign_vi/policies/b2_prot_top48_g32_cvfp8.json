@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
   "name": "b2_prot_top48_g32_cvfp8",
-  "policy_class": "balanced",
+  "policy_class": "balanced_experimental_quality_tradeoff",
+  "acceptance_tier": "experimental_quality_tradeoff",
+  "quality_tradeoff_note": "Balanced experimental quality-trade-off Pareto candidate (48 W4 g=32): not promoted to strict quality-accepted opt-in. Opt-in only; default remains Campaign V FP8.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",

@@ -109,6 +109,10 @@ pub struct W4CompressionPolicy {
     pub schema_version: u32,
     pub name: String,
     pub policy_class: String,
+    #[serde(default)]
+    pub acceptance_tier: Option<String>,
+    #[serde(default)]
+    pub quality_tradeoff_note: Option<String>,
     pub model_id: String,
     pub model_weights_sha256_prefix: String,
     pub config_sha256_prefix: String,
@@ -211,6 +215,30 @@ impl W4CompressionPolicy {
             .values()
             .filter(|p| **p == W4SitePrecision::Fp8E4m3)
             .count()
+    }
+
+    pub fn effective_acceptance_tier(&self) -> &str {
+        self.acceptance_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("experimental_quality_tradeoff")
+    }
+
+    pub fn startup_warning(&self) -> String {
+        let tier = self.effective_acceptance_tier();
+        let detail = self
+            .quality_tradeoff_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(
+                "opt-in experimental sub-8-bit W4A16 policy does not satisfy the strict 4K BF16/FP8 quality gate; omit --w4-policy to keep default Campaign V FP8 decode + BF16 prefill",
+            );
+        format!(
+            "EXPERIMENTAL W4A16 policy '{}' [class={}, tier={}]: {}",
+            self.name, self.policy_class, tier, detail
+        )
     }
 }
 
@@ -1072,7 +1100,9 @@ mod tests {
         let pol = W4CompressionPolicy {
             schema_version: 1,
             name: "test_w4".into(),
-            policy_class: "balanced".into(),
+            policy_class: "balanced_experimental_quality_tradeoff".into(),
+            acceptance_tier: Some("experimental_quality_tradeoff".into()),
+            quality_tradeoff_note: Some("experimental trade-off test note".into()),
             model_id: "LFM2.5-1.2B-Instruct".into(),
             model_weights_sha256_prefix: "1ba63d9a".into(),
             config_sha256_prefix: "15d6157f".into(),
@@ -1156,5 +1186,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn shipped_w4_policies_declare_experimental_tradeoffs() {
+        let cases = [
+            (
+                "docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json",
+                "conservative_experimental_quality_tradeoff",
+                "strict gate",
+            ),
+            (
+                "docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json",
+                "balanced_experimental_quality_tradeoff",
+                "strict gate",
+            ),
+            (
+                "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json",
+                "aggressive_experimental_quality_tradeoff",
+                "FAILED BOTH",
+            ),
+        ];
+        for (path, expected_class, expected_warning_fragment) in cases {
+            let raw = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
+            let pol: W4CompressionPolicy = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("failed to parse {path}: {e}"));
+            assert_eq!(pol.policy_class, expected_class, "wrong class in {path}");
+            assert_eq!(
+                pol.effective_acceptance_tier(),
+                "experimental_quality_tradeoff",
+                "wrong acceptance_tier in {path}"
+            );
+            let warn = pol.startup_warning();
+            assert!(
+                warn.contains("EXPERIMENTAL W4A16") && warn.contains(expected_warning_fragment),
+                "startup warning missing expected disclaimer for {path}: {warn}"
+            );
+        }
     }
 }

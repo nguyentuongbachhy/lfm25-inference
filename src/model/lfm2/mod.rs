@@ -38,6 +38,9 @@ pub(crate) use prefill_executor::PrefillWorkspace;
 #[derive(Debug, Clone)]
 pub struct W4InstallSummary {
     pub policy_name: String,
+    pub policy_class: String,
+    pub acceptance_tier: String,
+    pub quality_warning: String,
     pub w4_sites: usize,
     pub fp8_sites: usize,
     pub bf16_sites: usize,
@@ -371,6 +374,9 @@ impl Lfm2Model {
 
         Ok(W4InstallSummary {
             policy_name: w4_policy.name.clone(),
+            policy_class: w4_policy.policy_class.clone(),
+            acceptance_tier: w4_policy.effective_acceptance_tier().to_string(),
+            quality_warning: w4_policy.startup_warning(),
             w4_sites: enabled_w4,
             fp8_sites: enabled_fp8,
             bf16_sites: valid_sites.len().saturating_sub(enabled_w4 + enabled_fp8),
@@ -2202,6 +2208,8 @@ mod m41_m42_sensitivity_and_policy_tests;
 mod m43_m44_runtime_and_adaptive_tests;
 #[cfg(test)]
 mod m45_heldout_quality_tests;
+#[cfg(test)]
+mod m47_acceptance_tests;
 #[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]

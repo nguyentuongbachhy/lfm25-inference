@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
   "name": "m1_prot_top64_g32_lmfp8",
-  "policy_class": "memory_first",
+  "policy_class": "aggressive_experimental_quality_tradeoff",
+  "acceptance_tier": "experimental_quality_tradeoff",
+  "quality_tradeoff_note": "Aggressive experimental quality-trade-off (64 W4 g=32): FAILED BOTH M47 4,224-token strict and balanced quality gates (mean_kl=0.0877, top1=0.867, AR-32=32.0%, source_code_rust_cuda PPL +13.43%, worst_seq +24.11%). Not recommended for code or fidelity-sensitive workloads; opt-in only.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",

@@ -526,8 +526,10 @@ mod cli {
                 args.fp8_policy_auto,
             )?;
             eprintln!(
-                "installed opt-in W4A16 policy '{}' ({} W4, {} FP8, {} BF16; residency={}, dropped_bf16={:.1} MiB, resident={:.1} MiB)",
+                "installed opt-in W4A16 policy '{}' [class={}, tier={}] ({} W4, {} FP8, {} BF16; residency={}, dropped_bf16={:.1} MiB, resident={:.1} MiB)",
                 summary.policy_name,
+                summary.policy_class,
+                summary.acceptance_tier,
                 summary.w4_sites,
                 summary.fp8_sites,
                 summary.bf16_sites,
@@ -535,6 +537,7 @@ mod cli {
                 summary.dropped_bf16_bytes as f64 / (1024.0 * 1024.0),
                 summary.resident_weight_bytes as f64 / (1024.0 * 1024.0),
             );
+            eprintln!("warning: {}", summary.quality_warning);
         } else if let Some(policy) = &args.fp8_policy {
             if args.fp8_policy_auto {
                 match engine.install_default_fp8_policy(policy) {

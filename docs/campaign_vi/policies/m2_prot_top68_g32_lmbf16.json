@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
   "name": "m2_prot_top68_g32_lmbf16",
-  "policy_class": "memory_first",
+  "policy_class": "aggressive_experimental_quality_tradeoff",
+  "acceptance_tier": "experimental_quality_tradeoff",
+  "quality_tradeoff_note": "Aggressive experimental quality-trade-off (68 W4 g=32, 0 FP8): exceeds M1 compression and does not satisfy expanded quality gates. Not recommended for fidelity-sensitive workloads; opt-in only.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",
