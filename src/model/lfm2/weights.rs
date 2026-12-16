@@ -12,7 +12,7 @@ use crate::{
     weights::WeightStore,
 };
 
-use super::super::quantization::{Fp8LinearWeight, Mxfp8LinearWeight};
+use super::super::quantization::{Fp8LinearWeight, Mxfp8LinearWeight, W4AsymLinearWeight};
 
 pub(super) struct FeedForwardWeights {
     pub(super) gate_up: LinearWeight,
@@ -35,20 +35,44 @@ pub(super) struct AttentionWeights {
 }
 
 pub(super) struct LinearWeight {
-    pub(super) bf16: Tensor<bf16>,
+    pub(super) bf16: Option<Tensor<bf16>>,
+    pub(super) n: usize,
+    pub(super) k: usize,
     pub(super) decode_fp8: Option<Fp8LinearWeight>,
     pub(super) prefill_fp8: Option<Fp8LinearWeight>,
     pub(super) prefill_mxfp8: Option<Mxfp8LinearWeight>,
+    pub(super) w4_asym: Option<W4AsymLinearWeight>,
 }
 
 impl LinearWeight {
     pub(super) fn bf16(weight: Tensor<bf16>) -> Self {
+        let dims = weight.dims();
+        let (n, k) = if dims.len() == 2 {
+            (dims[0], dims[1])
+        } else {
+            (0, 0)
+        };
         Self {
-            bf16: weight,
+            bf16: Some(weight),
+            n,
+            k,
             decode_fp8: None,
             prefill_fp8: None,
             prefill_mxfp8: None,
+            w4_asym: None,
         }
+    }
+
+    #[inline]
+    pub(super) fn dims(&self) -> [usize; 2] {
+        [self.n, self.k]
+    }
+
+    #[inline]
+    pub(super) fn bf16_ref(&self) -> Result<&Tensor<bf16>> {
+        self.bf16
+            .as_ref()
+            .context("BF16 weight tensor was released under compressed W4 deployment residency")
     }
 
     #[inline]
@@ -77,6 +101,7 @@ pub(super) struct Lfm2Weights {
     pub(super) embedding: Tensor<bf16>,
     pub(super) lm_head_decode_fp8: Option<Fp8LinearWeight>,
     pub(super) lm_head_prefill_fp8: Option<Fp8LinearWeight>,
+    pub(super) lm_head_w4_asym: Option<W4AsymLinearWeight>,
     pub(super) layers: Vec<LayerWeights>,
     pub(super) final_norm: Tensor<bf16>,
 }
@@ -157,6 +182,7 @@ impl Lfm2Weights {
             embedding,
             lm_head_decode_fp8: None,
             lm_head_prefill_fp8: None,
+            lm_head_w4_asym: None,
             layers,
             final_norm,
         })
@@ -192,18 +218,34 @@ impl Lfm2Weights {
             }
             total
         }
+        fn add_w4(seen: &mut HashSet<usize>, opt: Option<&W4AsymLinearWeight>) -> usize {
+            let Some(w4) = opt else {
+                return 0;
+            };
+            let ptr = Arc::as_ptr(&w4.packed) as usize;
+            if seen.insert(ptr) {
+                w4.resident_bytes()
+            } else {
+                0
+            }
+        }
         fn linear_bytes(seen: &mut HashSet<usize>, weight: &LinearWeight) -> usize {
-            tensor_bf16_bytes(&weight.bf16)
+            weight
+                .bf16
+                .as_ref()
+                .map_or(0, tensor_bf16_bytes)
                 .saturating_add(add_fp8(seen, weight.decode_fp8.as_ref()))
                 .saturating_add(add_fp8(seen, weight.prefill_fp8.as_ref()))
                 .saturating_add(add_mxfp8(seen, weight.prefill_mxfp8.as_ref()))
+                .saturating_add(add_w4(seen, weight.w4_asym.as_ref()))
         }
         let mut seen = HashSet::new();
         let mut bytes = tensor_bf16_bytes(&self.embedding)
             .saturating_add(tensor_bf16_bytes(&self.final_norm))
             .saturating_add(inv_freq.numel().saturating_mul(std::mem::size_of::<f32>()))
             .saturating_add(add_fp8(&mut seen, self.lm_head_decode_fp8.as_ref()))
-            .saturating_add(add_fp8(&mut seen, self.lm_head_prefill_fp8.as_ref()));
+            .saturating_add(add_fp8(&mut seen, self.lm_head_prefill_fp8.as_ref()))
+            .saturating_add(add_w4(&mut seen, self.lm_head_w4_asym.as_ref()));
         for layer in &self.layers {
             bytes = bytes
                 .saturating_add(tensor_bf16_bytes(&layer.operator_norm))
@@ -264,7 +306,8 @@ pub(super) fn install_linear_mxfp8(
     if !enabled {
         return Ok(0);
     }
-    let (data, scales) = ops::quantize_weight_mxfp8_block32(runtime, &weight.bf16)?;
+    let bf16_w = weight.bf16_ref()?;
+    let (data, scales) = ops::quantize_weight_mxfp8_block32(runtime, bf16_w)?;
     weight.prefill_mxfp8 = Some(Mxfp8LinearWeight {
         data: Arc::new(data),
         scales: Arc::new(scales),
@@ -288,9 +331,10 @@ pub(super) fn install_linear_fp8_bank(
     let Some(site) = site.filter(|site| site.enabled) else {
         return Ok(0);
     };
-    ensure!(weight.bf16.rank() == 2, "FP8 weight must be rank 2");
-    let n = weight.bf16.dims()[0];
-    let k = weight.bf16.dims()[1];
+    let bf16_w = weight.bf16_ref()?;
+    ensure!(bf16_w.rank() == 2, "FP8 weight must be rank 2");
+    let n = bf16_w.dims()[0];
+    let k = bf16_w.dims()[1];
     runtime
         .blaslt()
         .prepare_linear_fp8(prepare_m, n, k, Fp8ScaleMode::Tensorwide)?;
@@ -315,7 +359,7 @@ pub(super) fn install_linear_fp8_bank(
         Some(shared) => shared,
         None => Arc::new(ops::quantize_weight_e4m3(
             runtime,
-            &weight.bf16,
+            bf16_w,
             site.weight_scale,
         )?),
     };
@@ -384,5 +428,67 @@ pub(super) fn install_lm_head_fp8_bank(
         ActiveFp8Bank::Prefill => weights.lm_head_prefill_fp8 = Some(installed),
         ActiveFp8Bank::None => unreachable!(),
     }
+    Ok(1)
+}
+
+pub(super) fn install_linear_w4_asym(
+    runtime: &CudaRuntime,
+    weight: &mut LinearWeight,
+    group_size: Option<usize>,
+    use_mse_clip: bool,
+    drop_bf16: bool,
+) -> Result<(usize, usize)> {
+    weight.w4_asym = None;
+    let Some(g) = group_size else {
+        return Ok((0, 0));
+    };
+    let (n, k, bf16_numel, packed, scale_zeros) = {
+        let bf16_w = weight.bf16_ref()?;
+        let n = bf16_w.dims()[0];
+        let k = bf16_w.dims()[1];
+        let (packed, scale_zeros) = ops::quantize_weight_w4_asym(runtime, bf16_w, g, use_mse_clip)?;
+        (n, k, bf16_w.numel(), packed, scale_zeros)
+    };
+    weight.w4_asym = Some(W4AsymLinearWeight {
+        packed: Arc::new(packed),
+        scale_zeros: Arc::new(scale_zeros),
+        n,
+        k,
+        group_size: g,
+    });
+    // Clear any stale decode FP8 shadow copy on a W4-assigned site so it doesn't waste VRAM.
+    weight.decode_fp8 = None;
+    let dropped_bytes = if drop_bf16 {
+        let bytes = bf16_numel.saturating_mul(std::mem::size_of::<bf16>());
+        weight.bf16 = None;
+        bytes
+    } else {
+        0
+    };
+    Ok((1, dropped_bytes))
+}
+
+pub(super) fn install_lm_head_w4_asym(
+    runtime: &CudaRuntime,
+    weights: &mut Lfm2Weights,
+    group_size: Option<usize>,
+    use_mse_clip: bool,
+) -> Result<usize> {
+    weights.lm_head_w4_asym = None;
+    let Some(g) = group_size else {
+        return Ok(0);
+    };
+    let n = weights.embedding.dims()[0];
+    let k = weights.embedding.dims()[1];
+    let (packed, scale_zeros) =
+        ops::quantize_weight_w4_asym(runtime, &weights.embedding, g, use_mse_clip)?;
+    weights.lm_head_w4_asym = Some(W4AsymLinearWeight {
+        packed: Arc::new(packed),
+        scale_zeros: Arc::new(scale_zeros),
+        n,
+        k,
+        group_size: g,
+    });
+    weights.lm_head_decode_fp8 = None;
     Ok(1)
 }

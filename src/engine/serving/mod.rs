@@ -498,7 +498,12 @@ impl Engine {
         let decode_executor_bytes =
             crate::model::DecodeExecutor::required_bytes(model_cfg, config.maximum_request_slots)?;
         let prefill_workspace_bytes =
-            crate::model::PrefillWorkspace::required_bytes(model_cfg, config.maximum_batch_tokens)?;
+            crate::model::PrefillWorkspace::required_bytes(model_cfg, config.maximum_batch_tokens)?
+                .saturating_add(if self.model.uses_compressed_w4_residency() {
+                    64 * 1024 * 1024
+                } else {
+                    0
+                });
         let sampling_workspace_bytes = crate::ops::SamplingWorkspace::required_bytes(
             config.maximum_request_slots + 1,
             model_cfg.vocab_size,

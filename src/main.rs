@@ -22,7 +22,7 @@ mod cli {
         engine::{Engine, EngineConfig, GenerationOptions},
         generation::SamplingConfig,
         model::DecodeProfileMode,
-        precision::PrefillPrecisionMode,
+        precision::{PrefillPrecisionMode, W4ResidencyMode},
         scheduler, server,
     };
 
@@ -48,6 +48,8 @@ mod cli {
         fp8_eval_max_tokens: usize,
         fp8_policy: Option<PathBuf>,
         fp8_policy_auto: bool,
+        w4_policy: Option<PathBuf>,
+        w4_residency: W4ResidencyMode,
         max_new_tokens: usize,
         device: usize,
         page_size: KvPageSize,
@@ -94,6 +96,16 @@ mod cli {
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from);
             let mut disable_fp8_policy = false;
+            let mut w4_policy = env::var("LFM25_W4_POLICY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from);
+            let mut w4_residency = env::var("LFM25_W4_RESIDENCY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| W4ResidencyMode::parse(&v))
+                .transpose()?
+                .unwrap_or(W4ResidencyMode::CompressedDeployment);
             let mut max_new_tokens = 64usize;
             let mut device = 0usize;
             let mut page_size = KvPageSize::P16;
@@ -252,6 +264,13 @@ mod cli {
                             &mut args,
                             "--prefill-precision",
                         )?)?;
+                    }
+                    "--w4-policy" => {
+                        w4_policy = Some(PathBuf::from(next_value(&mut args, "--w4-policy")?));
+                    }
+                    "--w4-residency" => {
+                        w4_residency =
+                            W4ResidencyMode::parse(&next_value(&mut args, "--w4-residency")?)?;
                     }
                     "--temperature" => {
                         temperature = next_value(&mut args, "--temperature")?
@@ -415,6 +434,8 @@ mod cli {
                 fp8_eval_max_tokens,
                 fp8_policy,
                 fp8_policy_auto,
+                w4_policy,
+                w4_residency,
                 max_new_tokens,
                 device,
                 page_size,
@@ -478,7 +499,23 @@ mod cli {
                 metadata_scratch: args.metadata_scratch,
             },
         )?;
-        if let Some(policy) = &args.fp8_policy {
+        if let Some(w4_path) = &args.w4_policy {
+            let summary = engine.install_w4_policy(
+                w4_path,
+                args.fp8_policy.as_deref(),
+                args.w4_residency,
+            )?;
+            eprintln!(
+                "installed opt-in W4A16 policy '{}' ({} W4, {} FP8, {} BF16; residency={}, dropped_bf16={:.1} MiB, resident={:.1} MiB)",
+                summary.policy_name,
+                summary.w4_sites,
+                summary.fp8_sites,
+                summary.bf16_sites,
+                summary.residency_mode.as_str(),
+                summary.dropped_bf16_bytes as f64 / (1024.0 * 1024.0),
+                summary.resident_weight_bytes as f64 / (1024.0 * 1024.0),
+            );
+        } else if let Some(policy) = &args.fp8_policy {
             if args.fp8_policy_auto {
                 match engine.install_default_fp8_policy(policy) {
                     Ok(enabled) => eprintln!(

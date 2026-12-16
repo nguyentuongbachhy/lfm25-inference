@@ -409,18 +409,18 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
     };
     let mut shape_weights: Vec<&Tensor<bf16>> = Vec::new();
     for layer in &model.weights.layers {
-        shape_weights.push(&layer.feed_forward.gate_up.bf16);
-        shape_weights.push(&layer.feed_forward.down.bf16);
+        shape_weights.push(layer.feed_forward.gate_up.bf16_ref()?);
+        shape_weights.push(layer.feed_forward.down.bf16_ref()?);
         match &layer.operator {
             OperatorWeights::Conv(c) => {
-                shape_weights.push(&c.input.bf16);
-                shape_weights.push(&c.output.bf16);
+                shape_weights.push(c.input.bf16_ref()?);
+                shape_weights.push(c.output.bf16_ref()?);
             }
             OperatorWeights::Attention(a) => {
-                shape_weights.push(&a.query.bf16);
-                shape_weights.push(&a.key.bf16);
-                shape_weights.push(&a.value.bf16);
-                shape_weights.push(&a.output.bf16);
+                shape_weights.push(a.query.bf16_ref()?);
+                shape_weights.push(a.key.bf16_ref()?);
+                shape_weights.push(a.value.bf16_ref()?);
+                shape_weights.push(a.output.bf16_ref()?);
             }
         }
     }
@@ -486,19 +486,19 @@ fn m39_run_weight_inventory_and_baseline() -> Result<()> {
         match &layer.operator {
             OperatorWeights::Conv(c) => {
                 non_linear_params += c.convolution.numel();
-                add_proj(format!("layers.{idx}.conv.input"), Some(idx), "conv.input", &c.input.bf16, c.input.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.conv.output"), Some(idx), "conv.output", &c.output.bf16, c.output.decode_fp8.is_some());
+                add_proj(format!("layers.{idx}.conv.input"), Some(idx), "conv.input", c.input.bf16_ref()?, c.input.decode_fp8.is_some());
+                add_proj(format!("layers.{idx}.conv.output"), Some(idx), "conv.output", c.output.bf16_ref()?, c.output.decode_fp8.is_some());
             }
             OperatorWeights::Attention(a) => {
                 non_linear_params += a.query_norm.numel() + a.key_norm.numel();
-                add_proj(format!("layers.{idx}.attention.query"), Some(idx), "attention.query", &a.query.bf16, a.query.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.attention.key"), Some(idx), "attention.key", &a.key.bf16, a.key.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.attention.value"), Some(idx), "attention.value", &a.value.bf16, a.value.decode_fp8.is_some());
-                add_proj(format!("layers.{idx}.attention.output"), Some(idx), "attention.output", &a.output.bf16, a.output.decode_fp8.is_some());
+                add_proj(format!("layers.{idx}.attention.query"), Some(idx), "attention.query", a.query.bf16_ref()?, a.query.decode_fp8.is_some());
+                add_proj(format!("layers.{idx}.attention.key"), Some(idx), "attention.key", a.key.bf16_ref()?, a.key.decode_fp8.is_some());
+                add_proj(format!("layers.{idx}.attention.value"), Some(idx), "attention.value", a.value.bf16_ref()?, a.value.decode_fp8.is_some());
+                add_proj(format!("layers.{idx}.attention.output"), Some(idx), "attention.output", a.output.bf16_ref()?, a.output.decode_fp8.is_some());
             }
         }
-        add_proj(format!("layers.{idx}.mlp.gate_up"), Some(idx), "mlp.gate_up", &layer.feed_forward.gate_up.bf16, layer.feed_forward.gate_up.decode_fp8.is_some());
-        add_proj(format!("layers.{idx}.mlp.down"), Some(idx), "mlp.down", &layer.feed_forward.down.bf16, layer.feed_forward.down.decode_fp8.is_some());
+        add_proj(format!("layers.{idx}.mlp.gate_up"), Some(idx), "mlp.gate_up", layer.feed_forward.gate_up.bf16_ref()?, layer.feed_forward.gate_up.decode_fp8.is_some());
+        add_proj(format!("layers.{idx}.mlp.down"), Some(idx), "mlp.down", layer.feed_forward.down.bf16_ref()?, layer.feed_forward.down.decode_fp8.is_some());
     }
     add_proj(
         "lm_head".to_string(),

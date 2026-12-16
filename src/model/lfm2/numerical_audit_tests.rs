@@ -145,11 +145,11 @@ fn m14_speculative_layerwise_differential_trace_bf16() -> Result<()> {
     let OperatorWeights::Conv(conv0) = &model.weights.layers[0].operator else {
         anyhow::bail!("expected layer 0 to be conv");
     };
-    let proj_m4 = ops::linear_bf16(&runtime, &norm_m4, &conv0.input.bf16)?;
-    let proj_m1 = ops::linear_bf16(&runtime, &norm_m1, &conv0.input.bf16)?;
+    let proj_m4 = ops::linear_bf16(&runtime, &norm_m4, conv0.input.bf16_ref()?)?;
+    let proj_m1 = ops::linear_bf16(&runtime, &norm_m1, conv0.input.bf16_ref()?)?;
     let proj_m4_host = runtime.download(&proj_m4)?;
     let proj_m1_host = runtime.download(&proj_m1)?;
-    let out_dim = conv0.input.bf16.dims()[0];
+    let out_dim = conv0.input.dims()[0];
     let gemm_diff = max_abs_diff_bf16(&proj_m4_host[..out_dim], &proj_m1_host);
     let gemm_bit_diff = proj_m4_host[..out_dim]
         .iter()

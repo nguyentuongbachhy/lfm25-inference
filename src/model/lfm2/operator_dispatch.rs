@@ -5,10 +5,63 @@ use crate::{
     cuda::CudaRuntime,
     ops,
     precision::{ActivationQuantization, ActiveFp8Bank, ResolvedStepPrecision},
-    tensor::Tensor,
+    tensor::{Shape, Tensor},
 };
 
-use super::weights::{Lfm2Weights, LinearWeight};
+use super::{
+    super::quantization::W4AsymLinearWeight,
+    weights::{Lfm2Weights, LinearWeight},
+};
+
+fn ensure_w4_dequant_scratch<'a>(
+    runtime: &CudaRuntime,
+    slot: &'a mut Option<Tensor<bf16>>,
+    needed_elems: usize,
+) -> Result<&'a mut Tensor<bf16>> {
+    let realloc = slot
+        .as_ref()
+        .is_none_or(|t| t.storage_capacity() < needed_elems);
+    if realloc {
+        // Allocate at least the max LFM2.5 linear matrix (16384 * 2048 = 33.5M BF16 = 64 MiB)
+        // once so subsequent layers never reallocate.
+        let alloc_elems = needed_elems.max(16_384 * 2_048);
+        *slot = Some(runtime.alloc_uninit::<bf16>(Shape::new([alloc_elems]))?);
+    }
+    Ok(slot.as_mut().expect("w4_dequant_scratch initialized"))
+}
+
+fn dispatch_w4_alloc(
+    runtime: &CudaRuntime,
+    input: &Tensor<bf16>,
+    w4: &W4AsymLinearWeight,
+    bf16_opt: Option<&Tensor<bf16>>,
+    threshold: usize,
+) -> Result<Tensor<bf16>> {
+    let m = input.numel() / w4.k;
+    if m <= threshold {
+        ops::linear_w4_asym(runtime, input, &w4.packed, &w4.scale_zeros, w4.n, w4.k, w4.group_size)
+    } else if let Some(bf16_w) = bf16_opt {
+        ops::linear_bf16(runtime, input, bf16_w)
+    } else {
+        let mut deq = runtime.alloc_uninit::<bf16>(Shape::new([w4.n, w4.k]))?;
+        let mut out_dims = input.dims().to_vec();
+        let last = out_dims.len() - 1;
+        out_dims[last] = w4.n;
+        let mut out = runtime.alloc_bf16(Shape::new(out_dims))?;
+        ops::linear_w4_asym_dequant_bf16_into(
+            runtime,
+            input,
+            &w4.packed,
+            &w4.scale_zeros,
+            w4.n,
+            w4.k,
+            w4.group_size,
+            &mut deq,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+}
 
 #[inline]
 pub(super) fn linear_dispatch(
@@ -22,6 +75,17 @@ pub(super) fn linear_dispatch(
         && let Some(mx) = weight.prefill_mxfp8.as_ref()
     {
         return ops::linear_mxfp8_block32(runtime, input, &mx.data, &mx.scales);
+    }
+    if precision.w4_enabled
+        && let Some(w4) = weight.w4_asym.as_ref()
+    {
+        return dispatch_w4_alloc(
+            runtime,
+            input,
+            w4,
+            weight.bf16.as_ref(),
+            precision.w4_dequant_prefill_threshold,
+        );
     }
     match weight.fp8_for_bank(precision.fp8_bank) {
         Some(fp8)
@@ -37,7 +101,17 @@ pub(super) fn linear_dispatch(
             fp8.activation_scale,
             fp8.weight_scale,
         ),
-        None => ops::linear_bf16(runtime, input, &weight.bf16),
+        None => match (&weight.bf16, &weight.w4_asym) {
+            (Some(bf16_w), _) => ops::linear_bf16(runtime, input, bf16_w),
+            (None, Some(w4)) => dispatch_w4_alloc(
+                runtime,
+                input,
+                w4,
+                None,
+                precision.w4_dequant_prefill_threshold,
+            ),
+            (None, None) => anyhow::bail!("LinearWeight has neither BF16 nor W4 storage"),
+        },
     }
 }
 
@@ -56,6 +130,19 @@ pub(super) fn linear_dispatch_input(
         let input =
             input_bf16.context("linear_dispatch requires BF16 input for MXFP8 Block32 GEMM")?;
         return ops::linear_mxfp8_block32(runtime, input, &mx.data, &mx.scales);
+    }
+    if precision.w4_enabled
+        && let Some(w4) = weight.w4_asym.as_ref()
+    {
+        let input =
+            input_bf16.context("linear_dispatch requires BF16 input for W4A16 linear")?;
+        return dispatch_w4_alloc(
+            runtime,
+            input,
+            w4,
+            weight.bf16.as_ref(),
+            precision.w4_dequant_prefill_threshold,
+        );
     }
     match (weight.fp8_for_bank(precision.fp8_bank), input_fp8) {
         (Some(fp8), Some(quantized)) => ops::linear_fp8_e4m3_from_fp8(
@@ -87,7 +174,17 @@ pub(super) fn linear_dispatch_input(
         (None, _) => {
             let input =
                 input_bf16.context("linear_dispatch requires BF16 input for non-FP8 GEMM")?;
-            ops::linear_bf16(runtime, input, &weight.bf16)
+            match (&weight.bf16, &weight.w4_asym) {
+                (Some(bf16_w), _) => ops::linear_bf16(runtime, input, bf16_w),
+                (None, Some(w4)) => dispatch_w4_alloc(
+                    runtime,
+                    input,
+                    w4,
+                    None,
+                    precision.w4_dequant_prefill_threshold,
+                ),
+                (None, None) => anyhow::bail!("LinearWeight has neither BF16 nor W4 storage"),
+            }
         }
     }
 }
@@ -97,6 +194,46 @@ pub(super) struct LinearWorkspaceScratch<'a> {
     pub(super) mxfp8_scales: &'a mut Tensor<u8>,
     pub(super) amax_scratch: &'a mut Tensor<u32>,
     pub(super) dyn_scale: &'a mut Tensor<f32>,
+    pub(super) w4_dequant_scratch: &'a mut Option<Tensor<bf16>>,
+}
+
+fn dispatch_w4_into(
+    runtime: &CudaRuntime,
+    input: &Tensor<bf16>,
+    w4: &W4AsymLinearWeight,
+    bf16_opt: Option<&Tensor<bf16>>,
+    threshold: usize,
+    scratch: &mut LinearWorkspaceScratch<'_>,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
+    let m = input.numel() / w4.k;
+    if m <= threshold {
+        ops::linear_w4_asym_into(
+            runtime,
+            input,
+            &w4.packed,
+            &w4.scale_zeros,
+            w4.n,
+            w4.k,
+            w4.group_size,
+            output,
+        )
+    } else if let Some(bf16_w) = bf16_opt {
+        ops::linear_bf16_into(runtime, input, bf16_w, output)
+    } else {
+        let deq = ensure_w4_dequant_scratch(runtime, scratch.w4_dequant_scratch, w4.n * w4.k)?;
+        ops::linear_w4_asym_dequant_bf16_into(
+            runtime,
+            input,
+            &w4.packed,
+            &w4.scale_zeros,
+            w4.n,
+            w4.k,
+            w4.group_size,
+            deq,
+            output,
+        )
+    }
 }
 
 #[inline]
@@ -119,6 +256,19 @@ pub(super) fn linear_dispatch_into(
             &mx.scales,
             scratch.fp8_act,
             scratch.mxfp8_scales,
+            output,
+        );
+    }
+    if precision.w4_enabled
+        && let Some(w4) = weight.w4_asym.as_ref()
+    {
+        return dispatch_w4_into(
+            runtime,
+            input,
+            w4,
+            weight.bf16.as_ref(),
+            precision.w4_dequant_prefill_threshold,
+            scratch,
             output,
         );
     }
@@ -147,7 +297,19 @@ pub(super) fn linear_dispatch_into(
             scratch.fp8_act,
             output,
         ),
-        None => ops::linear_bf16_into(runtime, input, &weight.bf16, output),
+        None => match (&weight.bf16, &weight.w4_asym) {
+            (Some(bf16_w), _) => ops::linear_bf16_into(runtime, input, bf16_w, output),
+            (None, Some(w4)) => dispatch_w4_into(
+                runtime,
+                input,
+                w4,
+                None,
+                precision.w4_dequant_prefill_threshold,
+                scratch,
+                output,
+            ),
+            (None, None) => anyhow::bail!("LinearWeight has neither BF16 nor W4 storage"),
+        },
     }
 }
 
@@ -156,9 +318,25 @@ pub(super) fn lm_head_dispatch(
     runtime: &CudaRuntime,
     logits_input: &Tensor<bf16>,
     weights: &Lfm2Weights,
-    bank: ActiveFp8Bank,
+    precision: ResolvedStepPrecision,
 ) -> Result<Tensor<bf16>> {
-    match weights.lm_head_fp8_for_bank(bank) {
+    if precision.w4_enabled
+        && let Some(w4) = weights.lm_head_w4_asym.as_ref()
+    {
+        let m = logits_input.numel() / w4.k;
+        if m <= precision.w4_dequant_prefill_threshold {
+            return ops::linear_w4_asym(
+                runtime,
+                logits_input,
+                &w4.packed,
+                &w4.scale_zeros,
+                w4.n,
+                w4.k,
+                w4.group_size,
+            );
+        }
+    }
+    match weights.lm_head_fp8_for_bank(precision.fp8_bank) {
         Some(fp8) => ops::linear_fp8_e4m3(
             runtime,
             logits_input,
@@ -175,9 +353,22 @@ pub(super) fn lm_head_last_row_dispatch(
     runtime: &CudaRuntime,
     normalized: &Tensor<bf16>,
     weights: &Lfm2Weights,
-    bank: ActiveFp8Bank,
+    precision: ResolvedStepPrecision,
 ) -> Result<Tensor<bf16>> {
-    match weights.lm_head_fp8_for_bank(bank) {
+    if precision.w4_enabled
+        && let Some(w4) = weights.lm_head_w4_asym.as_ref()
+    {
+        return ops::linear_last_row_w4_asym(
+            runtime,
+            normalized,
+            &w4.packed,
+            &w4.scale_zeros,
+            w4.n,
+            w4.k,
+            w4.group_size,
+        );
+    }
+    match weights.lm_head_fp8_for_bank(precision.fp8_bank) {
         Some(fp8) => ops::linear_last_row_fp8_e4m3(
             runtime,
             normalized,

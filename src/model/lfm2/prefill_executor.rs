@@ -38,6 +38,7 @@ pub(crate) struct PrefillWorkspace {
     mxfp8_scales: Tensor<u8>,
     amax_scratch: Tensor<u32>,
     dyn_scale: Tensor<f32>,
+    w4_dequant_scratch: Option<Tensor<bf16>>,
 }
 
 impl PrefillWorkspace {
@@ -74,6 +75,7 @@ impl PrefillWorkspace {
             mxfp8_scales: runtime.alloc_uninit::<u8>(Shape::new([scale_len]))?,
             amax_scratch: runtime.alloc_uninit::<u32>(Shape::new([1]))?,
             dyn_scale: runtime.alloc_uninit::<f32>(Shape::new([1]))?,
+            w4_dequant_scratch: None,
         })
     }
 
@@ -251,7 +253,7 @@ impl Lfm2Model {
         }
 
         let logits = if single_last_row_output {
-            lm_head_last_row_dispatch(runtime, &ws.normalized, &self.weights, precision.fp8_bank)?
+            lm_head_last_row_dispatch(runtime, &ws.normalized, &self.weights, precision)?
         } else {
             ops::gather_rows_bf16_into(
                 runtime,
@@ -263,7 +265,7 @@ impl Lfm2Model {
                 runtime,
                 &ws.operator_output,
                 &self.weights,
-                precision.fp8_bank,
+                precision,
             )?
         };
         Ok(Some(logits))
@@ -282,6 +284,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             linear_dispatch_into(
                 runtime,
@@ -339,6 +342,7 @@ impl Lfm2Model {
             mxfp8_scales: &mut ws.mxfp8_scales,
             amax_scratch: &mut ws.amax_scratch,
             dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
         };
         linear_dispatch_into(
             runtime,
@@ -365,6 +369,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             linear_dispatch_into(
                 runtime,
@@ -389,6 +394,7 @@ impl Lfm2Model {
             mxfp8_scales: &mut ws.mxfp8_scales,
             amax_scratch: &mut ws.amax_scratch,
             dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
         };
         linear_dispatch_into(
             runtime,
@@ -421,6 +427,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             linear_dispatch_into(
                 runtime,
@@ -600,6 +607,7 @@ impl Lfm2Model {
                 mxfp8_scales: &mut ws.mxfp8_scales,
                 amax_scratch: &mut ws.amax_scratch,
                 dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
             };
             return linear_dispatch_into(
                 runtime,
@@ -618,6 +626,7 @@ impl Lfm2Model {
             mxfp8_scales: &mut ws.mxfp8_scales,
             amax_scratch: &mut ws.amax_scratch,
             dyn_scale: &mut ws.dyn_scale,
+            w4_dequant_scratch: &mut ws.w4_dequant_scratch,
         };
         linear_dispatch_into(
             runtime,

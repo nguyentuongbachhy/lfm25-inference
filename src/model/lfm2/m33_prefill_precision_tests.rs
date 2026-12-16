@@ -658,19 +658,19 @@ fn m33_prefill_precision_and_mxfp8_study() -> Result<()> {
         let site_weights: Vec<(&str, &Tensor<bf16>)> = vec![
             (
                 "layers.0.mlp.gate_up",
-                &model.weights.layers[0].feed_forward.gate_up.bf16,
+                model.weights.layers[0].feed_forward.gate_up.bf16_ref()?,
             ),
             (
                 "layers.0.mlp.down",
-                &model.weights.layers[0].feed_forward.down.bf16,
+                model.weights.layers[0].feed_forward.down.bf16_ref()?,
             ),
             (
                 "layers.8.mlp.gate_up",
-                &model.weights.layers[8].feed_forward.gate_up.bf16,
+                model.weights.layers[8].feed_forward.gate_up.bf16_ref()?,
             ),
             (
                 "layers.15.mlp.down",
-                &model.weights.layers[15].feed_forward.down.bf16,
+                model.weights.layers[15].feed_forward.down.bf16_ref()?,
             ),
         ];
         for (site_name, w) in site_weights {

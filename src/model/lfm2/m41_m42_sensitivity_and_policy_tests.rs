@@ -406,18 +406,18 @@ fn enumerate_77_sites(model: &Lfm2Model) -> Vec<(String, String, usize, usize)> 
     for (idx, layer) in model.weights.layers.iter().enumerate() {
         match &layer.operator {
             OperatorWeights::Conv(c) => {
-                sites.push((format!("layers.{idx}.conv.input"), "conv.input".into(), c.input.bf16.dims()[0], c.input.bf16.dims()[1]));
-                sites.push((format!("layers.{idx}.conv.output"), "conv.output".into(), c.output.bf16.dims()[0], c.output.bf16.dims()[1]));
+                sites.push((format!("layers.{idx}.conv.input"), "conv.input".into(), c.input.dims()[0], c.input.dims()[1]));
+                sites.push((format!("layers.{idx}.conv.output"), "conv.output".into(), c.output.dims()[0], c.output.dims()[1]));
             }
             OperatorWeights::Attention(a) => {
-                sites.push((format!("layers.{idx}.attention.query"), "attention.query".into(), a.query.bf16.dims()[0], a.query.bf16.dims()[1]));
-                sites.push((format!("layers.{idx}.attention.key"), "attention.key".into(), a.key.bf16.dims()[0], a.key.bf16.dims()[1]));
-                sites.push((format!("layers.{idx}.attention.value"), "attention.value".into(), a.value.bf16.dims()[0], a.value.bf16.dims()[1]));
-                sites.push((format!("layers.{idx}.attention.output"), "attention.output".into(), a.output.bf16.dims()[0], a.output.bf16.dims()[1]));
+                sites.push((format!("layers.{idx}.attention.query"), "attention.query".into(), a.query.dims()[0], a.query.dims()[1]));
+                sites.push((format!("layers.{idx}.attention.key"), "attention.key".into(), a.key.dims()[0], a.key.dims()[1]));
+                sites.push((format!("layers.{idx}.attention.value"), "attention.value".into(), a.value.dims()[0], a.value.dims()[1]));
+                sites.push((format!("layers.{idx}.attention.output"), "attention.output".into(), a.output.dims()[0], a.output.dims()[1]));
             }
         }
-        sites.push((format!("layers.{idx}.mlp.gate_up"), "mlp.gate_up".into(), layer.feed_forward.gate_up.bf16.dims()[0], layer.feed_forward.gate_up.bf16.dims()[1]));
-        sites.push((format!("layers.{idx}.mlp.down"), "mlp.down".into(), layer.feed_forward.down.bf16.dims()[0], layer.feed_forward.down.bf16.dims()[1]));
+        sites.push((format!("layers.{idx}.mlp.gate_up"), "mlp.gate_up".into(), layer.feed_forward.gate_up.dims()[0], layer.feed_forward.gate_up.dims()[1]));
+        sites.push((format!("layers.{idx}.mlp.down"), "mlp.down".into(), layer.feed_forward.down.dims()[0], layer.feed_forward.down.dims()[1]));
     }
     let e = model.weights.embedding.dims();
     sites.push(("lm_head".into(), "lm_head".into(), e[0], e[1]));
@@ -590,8 +590,8 @@ fn evaluate_policy_assignment(
                     lm_head_w4_group = Some(g);
                 } else {
                     let lw = get_body_weight_mut(model, site)?;
-                    let (deq, _, _) = quantize_dequant_w4_asym_bf16(runtime, &lw.bf16, g)?;
-                    let orig = std::mem::replace(&mut lw.bf16, deq);
+                    let (deq, _, _) = quantize_dequant_w4_asym_bf16(runtime, lw.bf16_ref()?, g)?;
+                    let orig = lw.bf16.replace(deq).context("missing bf16")?;
                     backups.push((site.clone(), orig));
                 }
             }
@@ -624,7 +624,7 @@ fn evaluate_policy_assignment(
     // Restore original BF16 body weights & clear FP8 bank!
     for (site, orig) in backups {
         let lw = get_body_weight_mut(model, &site)?;
-        lw.bf16 = orig;
+        lw.bf16 = Some(orig);
     }
     if !enabled_fp8_sites.is_empty() {
         let mut empty_policy = fp8_policy.clone();
@@ -701,11 +701,11 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
             // g=64
             let (deq64, wn64, _) = {
                 let lw = get_body_weight_mut(&mut model, site)?;
-                quantize_dequant_w4_asym_bf16(&runtime, &lw.bf16, 64)?
+                quantize_dequant_w4_asym_bf16(&runtime, lw.bf16_ref()?, 64)?
             };
             let orig = {
                 let lw = get_body_weight_mut(&mut model, site)?;
-                std::mem::replace(&mut lw.bf16, deq64)
+                lw.bf16.replace(deq64).context("missing bf16")?
             };
             let (l64, _) = run_batched_teacher_forced(&runtime, &model, &dev.prompts, decode_steps)?;
             let m64 = eval_logits(&dev, &l64)?;
@@ -713,14 +713,14 @@ fn m41_m42_run_sensitivity_and_policy_search() -> Result<()> {
             let (deq32, wn32, _) = quantize_dequant_w4_asym_bf16(&runtime, &orig, 32)?;
             {
                 let lw = get_body_weight_mut(&mut model, site)?;
-                lw.bf16 = deq32;
+                lw.bf16 = Some(deq32);
             }
             let (l32, _) = run_batched_teacher_forced(&runtime, &model, &dev.prompts, decode_steps)?;
             let m32 = eval_logits(&dev, &l32)?;
             // Restore original BF16
             {
                 let lw = get_body_weight_mut(&mut model, site)?;
-                lw.bf16 = orig;
+                lw.bf16 = Some(orig);
             }
             (m64, wn64, m32, wn32)
         };

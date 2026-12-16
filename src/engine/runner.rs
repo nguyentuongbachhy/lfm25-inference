@@ -194,6 +194,32 @@ impl Engine {
         self.prefill_precision
     }
 
+    pub fn install_w4_policy(
+        &mut self,
+        w4_policy_path: &Path,
+        fp8_policy_path: Option<&Path>,
+        residency_mode: crate::precision::W4ResidencyMode,
+    ) -> Result<crate::model::W4InstallSummary> {
+        let raw = std::fs::read_to_string(w4_policy_path).with_context(|| {
+            format!("failed to read W4 compression policy {}", w4_policy_path.display())
+        })?;
+        let w4_policy: crate::precision::W4CompressionPolicy =
+            serde_json::from_str(&raw).with_context(|| {
+                format!("failed to parse W4 compression policy {}", w4_policy_path.display())
+            })?;
+        let fp8_policy = match fp8_policy_path {
+            Some(path) if path.exists() => Some(load_fp8_policy(path)?),
+            _ => None,
+        };
+        let summary = self.model.install_w4_policy(
+            &self.runtime,
+            &w4_policy,
+            fp8_policy.as_ref(),
+            residency_mode,
+        )?;
+        Ok(summary)
+    }
+
     pub fn generate(&self, prompt: &str, options: GenerationOptions) -> Result<GenerationResult> {
         self.generate_impl(prompt, options, false)
     }

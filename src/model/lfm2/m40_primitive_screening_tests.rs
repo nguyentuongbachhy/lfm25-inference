@@ -588,12 +588,12 @@ fn m40_run_primitive_screening() -> Result<()> {
     // 3. Real LFM2.5 checkpoint local quantization error: Sym vs Asym vs NF4, with & without MSE clip!
     let model = Lfm2Model::load(&runtime, &model_dir())?;
     let rep_sites: Vec<(String, String, &Tensor<bf16>)> = vec![
-        ("layers.0.conv.input".into(), "conv.input".into(), match &model.weights.layers[0].operator { OperatorWeights::Conv(c) => &c.input.bf16, _ => unreachable!() }),
-        ("layers.0.conv.output".into(), "conv.output".into(), match &model.weights.layers[0].operator { OperatorWeights::Conv(c) => &c.output.bf16, _ => unreachable!() }),
-        ("layers.2.attention.query".into(), "attention.query".into(), match &model.weights.layers[2].operator { OperatorWeights::Attention(a) => &a.query.bf16, _ => unreachable!() }),
-        ("layers.2.attention.output".into(), "attention.output".into(), match &model.weights.layers[2].operator { OperatorWeights::Attention(a) => &a.output.bf16, _ => unreachable!() }),
-        ("layers.8.mlp.gate_up".into(), "mlp.gate_up".into(), &model.weights.layers[8].feed_forward.gate_up.bf16),
-        ("layers.8.mlp.down".into(), "mlp.down".into(), &model.weights.layers[8].feed_forward.down.bf16),
+        ("layers.0.conv.input".into(), "conv.input".into(), match &model.weights.layers[0].operator { OperatorWeights::Conv(c) => c.input.bf16_ref()?, _ => unreachable!() }),
+        ("layers.0.conv.output".into(), "conv.output".into(), match &model.weights.layers[0].operator { OperatorWeights::Conv(c) => c.output.bf16_ref()?, _ => unreachable!() }),
+        ("layers.2.attention.query".into(), "attention.query".into(), match &model.weights.layers[2].operator { OperatorWeights::Attention(a) => a.query.bf16_ref()?, _ => unreachable!() }),
+        ("layers.2.attention.output".into(), "attention.output".into(), match &model.weights.layers[2].operator { OperatorWeights::Attention(a) => a.output.bf16_ref()?, _ => unreachable!() }),
+        ("layers.8.mlp.gate_up".into(), "mlp.gate_up".into(), model.weights.layers[8].feed_forward.gate_up.bf16_ref()?),
+        ("layers.8.mlp.down".into(), "mlp.down".into(), model.weights.layers[8].feed_forward.down.bf16_ref()?),
         ("lm_head".into(), "lm_head".into(), &model.weights.embedding),
     ];
 

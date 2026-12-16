@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,158 @@ pub enum WeightPrecision {
     Bf16,
     SelectiveFp8E4M3,
     SelectiveMxfp8Block32,
+    SelectiveW4A16Asym,
+}
+
+/// Per-site weight precision choice in a sensitivity-aware W4A16 mixed-precision policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum W4SitePrecision {
+    Bf16,
+    Fp8E4m3,
+    W4AsymG32,
+    W4AsymG64,
+}
+
+impl W4SitePrecision {
+    #[inline]
+    pub const fn w4_group_size(self) -> Option<usize> {
+        match self {
+            Self::W4AsymG32 => Some(32),
+            Self::W4AsymG64 => Some(64),
+            Self::Bf16 | Self::Fp8E4m3 => None,
+        }
+    }
+}
+
+/// Resident weight storage strategy when a W4A16 policy is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum W4ResidencyMode {
+    /// Drop BF16 copies of W4-compressed body sites after startup quantization,
+    /// reducing resident VRAM and expanding usable physical KV pages.
+    #[default]
+    CompressedDeployment,
+    /// Keep original BF16 weights resident alongside W4 copies for instant
+    /// BF16 prefill or reference comparison.
+    RetainBf16Reference,
+}
+
+impl W4ResidencyMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compressed" | "compressed_deployment" | "compressed-deployment" => {
+                Ok(Self::CompressedDeployment)
+            }
+            "retain" | "retain-bf16" | "retain_bf16" | "retain_bf16_reference" => {
+                Ok(Self::RetainBf16Reference)
+            }
+            other => anyhow::bail!(
+                "invalid --w4-residency '{other}'; expected 'compressed' or 'retain-bf16'"
+            ),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompressedDeployment => "compressed",
+            Self::RetainBf16Reference => "retain-bf16",
+        }
+    }
+}
+
+/// Provenance-bound sensitivity-aware mixed-precision W4A16 policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct W4CompressionPolicy {
+    pub schema_version: u32,
+    pub name: String,
+    pub policy_class: String,
+    pub model_id: String,
+    pub model_weights_sha256_prefix: String,
+    pub config_sha256_prefix: String,
+    pub tokenizer_sha256_prefix: String,
+    pub hardware_target: String,
+    pub quantization_recipe: String,
+    #[serde(default = "default_mse_clip_grid")]
+    pub mse_clip_grid: usize,
+    pub dev_validation_split_sha256: String,
+    #[serde(default)]
+    pub supported_execution_regimes: Vec<String>,
+    pub site_assignments: BTreeMap<String, W4SitePrecision>,
+}
+
+const fn default_mse_clip_grid() -> usize {
+    8
+}
+
+impl W4CompressionPolicy {
+    pub fn validate(
+        &self,
+        valid_sites: &[String],
+        expected_model_sha256: Option<&str>,
+        expected_tokenizer_sha256: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            self.schema_version == 1,
+            "unsupported W4 policy schema_version {} (expected 1)",
+            self.schema_version
+        );
+        ensure!(
+            !self.name.trim().is_empty(),
+            "W4 policy name must be non-empty"
+        );
+        ensure!(
+            self.quantization_recipe == "w4a16_asymmetric_bf16_scale_zero_mse_clip",
+            "unsupported W4 quantization_recipe '{}'",
+            self.quantization_recipe
+        );
+        ensure!(
+            !self.site_assignments.is_empty(),
+            "W4 policy contains no site_assignments"
+        );
+        if let Some(actual) = expected_model_sha256
+            && !self.model_weights_sha256_prefix.is_empty()
+        {
+            ensure!(
+                actual.starts_with(&self.model_weights_sha256_prefix),
+                "W4 policy weights provenance mismatch: policy expects prefix '{}', loaded model is '{}'",
+                self.model_weights_sha256_prefix,
+                &actual[..actual.len().min(12)]
+            );
+        }
+        if let Some(actual) = expected_tokenizer_sha256
+            && !self.tokenizer_sha256_prefix.is_empty()
+        {
+            ensure!(
+                actual.starts_with(&self.tokenizer_sha256_prefix),
+                "W4 policy tokenizer provenance mismatch: policy expects prefix '{}', loaded tokenizer is '{}'",
+                self.tokenizer_sha256_prefix,
+                &actual[..actual.len().min(12)]
+            );
+        }
+        let valid_set: HashSet<&str> = valid_sites.iter().map(String::as_str).collect();
+        for site in self.site_assignments.keys() {
+            ensure!(
+                valid_set.contains(site.as_str()),
+                "W4 policy references unknown projection site '{site}'"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn count_w4_sites(&self) -> usize {
+        self.site_assignments
+            .values()
+            .filter(|p| p.w4_group_size().is_some())
+            .count()
+    }
+
+    pub fn count_fp8_sites(&self) -> usize {
+        self.site_assignments
+            .values()
+            .filter(|p| **p == W4SitePrecision::Fp8E4m3)
+            .count()
+    }
 }
 
 /// Activation quantization representation for linear projections.
@@ -82,6 +234,10 @@ pub enum ActiveFp8Bank {
     Prefill,
 }
 
+/// Default M threshold above which W4A16 sites without resident BF16 switch
+/// from fused W4A16 WMMA to reusable-scratch dequantization + cuBLASLt BF16.
+pub const DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD: usize = 32;
+
 /// Resolved precision configuration for a single forward execution step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResolvedStepPrecision {
@@ -89,6 +245,8 @@ pub struct ResolvedStepPrecision {
     pub fp8_bank: ActiveFp8Bank,
     pub activation_quantization: ActivationQuantization,
     pub gemm_algorithm: GemmAlgorithmPolicy,
+    pub w4_enabled: bool,
+    pub w4_dequant_prefill_threshold: usize,
 }
 
 impl ResolvedStepPrecision {
@@ -99,12 +257,19 @@ impl ResolvedStepPrecision {
             fp8_bank: ActiveFp8Bank::None,
             activation_quantization: ActivationQuantization::Bf16,
             gemm_algorithm: GemmAlgorithmPolicy::DefaultHeuristic,
+            w4_enabled: false,
+            w4_dequant_prefill_threshold: DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD,
         }
     }
 
     #[inline]
     pub const fn uses_fp8(self) -> bool {
         !matches!(self.fp8_bank, ActiveFp8Bank::None)
+    }
+
+    #[inline]
+    pub const fn uses_w4(self) -> bool {
+        self.w4_enabled
     }
 }
 
@@ -131,10 +296,19 @@ impl DomainPrecisionConfig {
     }
 
     #[inline]
+    pub fn w4_active_for(&self, token_count: usize) -> bool {
+        self.weight_precision == WeightPrecision::SelectiveW4A16Asym
+            && token_count >= self.min_batch_tokens
+            && self.max_batch_tokens.is_none_or(|max| token_count <= max)
+    }
+
+    #[inline]
     pub fn fp8_active_for(&self, token_count: usize) -> bool {
         matches!(
             self.weight_precision,
-            WeightPrecision::SelectiveFp8E4M3 | WeightPrecision::SelectiveMxfp8Block32
+            WeightPrecision::SelectiveFp8E4M3
+                | WeightPrecision::SelectiveMxfp8Block32
+                | WeightPrecision::SelectiveW4A16Asym
         ) && self.activation_quantization != ActivationQuantization::Bf16
             && token_count >= self.min_batch_tokens
             && self.max_batch_tokens.is_none_or(|max| token_count <= max)
@@ -150,6 +324,12 @@ pub struct ExecutionPrecisionPolicy {
     pub mixed: DomainPrecisionConfig,
     pub speculative_verify: DomainPrecisionConfig,
     pub kv_fp8_enabled: bool,
+    #[serde(default = "default_w4_threshold")]
+    pub w4_dequant_prefill_threshold: usize,
+}
+
+const fn default_w4_threshold() -> usize {
+    DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD
 }
 
 impl Default for ExecutionPrecisionPolicy {
@@ -166,62 +346,40 @@ impl ExecutionPrecisionPolicy {
             mixed: DomainPrecisionConfig::bf16_reference(),
             speculative_verify: DomainPrecisionConfig::bf16_reference(),
             kv_fp8_enabled: false,
+            w4_dequant_prefill_threshold: DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD,
         }
     }
 
-    /// Resolves exact linear precision and FP8 weight bank for a step from its
+    /// Resolves exact linear precision and FP8/W4 weight bank for a step from its
     /// explicit logical `ExecutionPhase` and token count. Decode policies never
     /// bleed into `PurePrefill`, `MixedPrefillDecode`, or `SpeculativeVerify`.
     #[inline]
     pub fn resolve(&self, phase: ExecutionPhase, token_count: usize) -> ResolvedStepPrecision {
-        match phase {
-            ExecutionPhase::PureDecode => {
-                if self.decode.fp8_active_for(token_count) {
-                    ResolvedStepPrecision {
-                        phase,
-                        fp8_bank: ActiveFp8Bank::Decode,
-                        activation_quantization: self.decode.activation_quantization,
-                        gemm_algorithm: self.decode.gemm_algorithm,
-                    }
+        let (domain, bank_if_fp8) = match phase {
+            ExecutionPhase::PureDecode => (&self.decode, ActiveFp8Bank::Decode),
+            ExecutionPhase::PurePrefill => (&self.prefill, ActiveFp8Bank::Prefill),
+            ExecutionPhase::MixedPrefillDecode => (&self.mixed, ActiveFp8Bank::Prefill),
+            ExecutionPhase::SpeculativeVerify => (&self.speculative_verify, ActiveFp8Bank::Decode),
+        };
+        let fp8_on = domain.fp8_active_for(token_count);
+        let w4_on = domain.w4_active_for(token_count);
+        if fp8_on || w4_on {
+            ResolvedStepPrecision {
+                phase,
+                fp8_bank: if fp8_on { bank_if_fp8 } else { ActiveFp8Bank::None },
+                activation_quantization: if fp8_on {
+                    domain.activation_quantization
                 } else {
-                    ResolvedStepPrecision::bf16(phase)
-                }
+                    ActivationQuantization::Bf16
+                },
+                gemm_algorithm: domain.gemm_algorithm,
+                w4_enabled: w4_on,
+                w4_dequant_prefill_threshold: self.w4_dequant_prefill_threshold,
             }
-            ExecutionPhase::PurePrefill => {
-                if self.prefill.fp8_active_for(token_count) {
-                    ResolvedStepPrecision {
-                        phase,
-                        fp8_bank: ActiveFp8Bank::Prefill,
-                        activation_quantization: self.prefill.activation_quantization,
-                        gemm_algorithm: self.prefill.gemm_algorithm,
-                    }
-                } else {
-                    ResolvedStepPrecision::bf16(phase)
-                }
-            }
-            ExecutionPhase::MixedPrefillDecode => {
-                if self.mixed.fp8_active_for(token_count) {
-                    ResolvedStepPrecision {
-                        phase,
-                        fp8_bank: ActiveFp8Bank::Prefill,
-                        activation_quantization: self.mixed.activation_quantization,
-                        gemm_algorithm: self.mixed.gemm_algorithm,
-                    }
-                } else {
-                    ResolvedStepPrecision::bf16(phase)
-                }
-            }
-            ExecutionPhase::SpeculativeVerify => {
-                if self.speculative_verify.fp8_active_for(token_count) {
-                    ResolvedStepPrecision {
-                        phase,
-                        fp8_bank: ActiveFp8Bank::Decode,
-                        activation_quantization: self.speculative_verify.activation_quantization,
-                        gemm_algorithm: self.speculative_verify.gemm_algorithm,
-                    }
-                } else {
-                    ResolvedStepPrecision::bf16(phase)
-                }
+        } else {
+            ResolvedStepPrecision {
+                w4_dequant_prefill_threshold: self.w4_dequant_prefill_threshold,
+                ..ResolvedStepPrecision::bf16(phase)
             }
         }
     }
@@ -862,6 +1020,61 @@ mod tests {
         assert!(
             prefill_pol
                 .validate_for_domain(Fp8ExecutionDomain::DecodeOnly, &valid_sites, expected, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn w4_policy_provenance_and_residency_validation() {
+        assert_eq!(
+            W4ResidencyMode::parse("compressed").unwrap(),
+            W4ResidencyMode::CompressedDeployment
+        );
+        assert_eq!(
+            W4ResidencyMode::parse("retain-bf16").unwrap(),
+            W4ResidencyMode::RetainBf16Reference
+        );
+        assert!(W4ResidencyMode::parse("invalid").is_err());
+
+        let mut sites = BTreeMap::new();
+        sites.insert("layers.8.mlp.gate_up".to_string(), W4SitePrecision::W4AsymG32);
+        sites.insert("lm_head".to_string(), W4SitePrecision::Fp8E4m3);
+        let pol = W4CompressionPolicy {
+            schema_version: 1,
+            name: "test_w4".into(),
+            policy_class: "balanced".into(),
+            model_id: "LFM2.5-1.2B-Instruct".into(),
+            model_weights_sha256_prefix: "1ba63d9a".into(),
+            config_sha256_prefix: "15d6157f".into(),
+            tokenizer_sha256_prefix: "df1d8d5e".into(),
+            hardware_target: "RTX5060-Laptop-SM120-CUDA12.8".into(),
+            quantization_recipe: "w4a16_asymmetric_bf16_scale_zero_mse_clip".into(),
+            mse_clip_grid: 8,
+            dev_validation_split_sha256: "abc".into(),
+            supported_execution_regimes: vec!["pure_decode".into()],
+            site_assignments: sites,
+        };
+        let valid_sites = vec![
+            "layers.8.mlp.gate_up".to_string(),
+            "lm_head".to_string(),
+        ];
+        assert!(
+            pol.validate(&valid_sites, Some("1ba63d9a999"), Some("df1d8d5e888"))
+                .is_ok()
+        );
+        // Reject mismatched checkpoint weights hash.
+        assert!(
+            pol.validate(&valid_sites, Some("deadbeef000"), Some("df1d8d5e888"))
+                .is_err()
+        );
+        // Reject mismatched tokenizer hash.
+        assert!(
+            pol.validate(&valid_sites, Some("1ba63d9a999"), Some("badcafe000"))
+                .is_err()
+        );
+        // Reject unknown projection site.
+        assert!(
+            pol.validate(&["lm_head".to_string()], Some("1ba63d9a999"), None)
                 .is_err()
         );
     }
