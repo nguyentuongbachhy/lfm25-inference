@@ -547,12 +547,13 @@ impl Engine {
         let affordable_pages = available_for_kv / bytes_per_page;
         ensure!(
             affordable_pages >= minimum_warmup_pages,
-            "insufficient GPU memory for serving KV cache: free={} MiB, required non-KV overhead={} MiB (conv_state={} MiB, checkpoints={} MiB, decode_executor={} MiB, sampling={} MiB, batch_meta={} MiB, temp_pool={} MiB, graphs={} MiB, safety={} MiB), affordable_kv_pages={affordable_pages} < minimum_warmup_pages={minimum_warmup_pages}",
+            "insufficient GPU memory for serving KV cache: free={} MiB, required non-KV overhead={} MiB (conv_state={} MiB, checkpoints={} MiB, decode_executor={} MiB, prefill_workspace={} MiB, sampling={} MiB, batch_meta={} MiB, temp_pool={} MiB, graphs={} MiB, safety={} MiB), affordable_kv_pages={affordable_pages} < minimum_warmup_pages={minimum_warmup_pages}",
             free_bytes / (1024 * 1024),
             reserved_non_kv_bytes / (1024 * 1024),
             conv_state_bytes / (1024 * 1024),
             conv_checkpoint_bytes / (1024 * 1024),
             decode_executor_bytes / (1024 * 1024),
+            prefill_workspace_bytes / (1024 * 1024),
             sampling_workspace_bytes / (1024 * 1024),
             gpu_batch_metadata_bytes / (1024 * 1024),
             temp_pool_budget_bytes / (1024 * 1024),
@@ -654,6 +655,38 @@ fn warm_serving_path(
     drop(logits);
     for slot in 0..config.maximum_request_slots {
         cache.release(&engine.runtime, slot)?;
+    }
+    if matches!(
+        engine.prefill_precision_mode(),
+        crate::precision::PrefillPrecisionMode::Mxfp8Mlp
+            | crate::precision::PrefillPrecisionMode::Mxfp8All
+    ) {
+        // Pre-warm standard 128-aligned MXFP8 prefill shapes before /health becomes ready so
+        // the first live request never pays inline cuBLASLt autotuning latency.
+        for &warm_m in &[128usize, 256, 384, 512] {
+            if warm_m > config.maximum_batch_tokens {
+                continue;
+            }
+            cache.reserve(0, warm_m)?;
+            let w_toks = vec![42u32; warm_m];
+            let w_pos: Vec<u32> = (0..warm_m as u32).collect();
+            let w_slots = vec![0u32; warm_m];
+            engine.model.forward_ragged_batch_no_logits(
+                &engine.runtime,
+                cache,
+                RaggedBatchInput {
+                    token_ids: &w_toks,
+                    positions: &w_pos,
+                    request_slots: &w_slots,
+                    segment_offsets: &[0, warm_m as u32],
+                    segment_slots: &[0],
+                    output_rows: &[(warm_m - 1) as u32],
+                    execution_phase: crate::precision::ExecutionPhase::PurePrefill,
+                },
+            )?;
+            engine.runtime.synchronize()?;
+            cache.release(&engine.runtime, 0)?;
+        }
     }
     if engine.model.decode_fp8_enabled() {
         cache.reserve(0, 1)?;

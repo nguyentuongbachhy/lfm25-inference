@@ -51,7 +51,7 @@ impl PrefillWorkspace {
             "prefill workspace requires positive token capacity"
         );
         let hidden_size = config.hidden_size;
-        let intermediate = config.intermediate_size;
+        let intermediate = config.effective_intermediate_size();
         let wide_width = (intermediate * 2).max(hidden_size * 3);
         let q_width = config.num_attention_heads * config.head_dim();
         let kv_width = config.num_key_value_heads * config.head_dim();
@@ -83,7 +83,7 @@ impl PrefillWorkspace {
 
     pub(crate) fn required_bytes(config: &Lfm2Config, capacity_tokens: usize) -> Result<usize> {
         let hidden_size = config.hidden_size;
-        let intermediate = config.intermediate_size;
+        let intermediate = config.effective_intermediate_size();
         let wide_width = (intermediate * 2).max(hidden_size * 3);
         let q_width = config.num_attention_heads * config.head_dim();
         let kv_width = config.num_key_value_heads * config.head_dim();

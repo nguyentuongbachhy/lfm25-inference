@@ -951,7 +951,9 @@ impl Lfm2Model {
                 _ => anyhow::bail!("model/cache layer type mismatch at layer {layer}"),
             };
 
-            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled {
+            let static_fp8 = precision.activation_quantization
+                == crate::precision::ActivationQuantization::StaticTensorwideE4M3;
+            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled && static_fp8 {
                 weights
                     .feed_forward
                     .gate_up
@@ -1008,7 +1010,7 @@ impl Lfm2Model {
                 &self.weights.final_norm
             };
 
-            let lm_fp8_opt = if is_last_layer && self.fused_rms_fp8_enabled {
+            let lm_fp8_opt = if is_last_layer && self.fused_rms_fp8_enabled && static_fp8 {
                 self.weights.lm_head_fp8_for_bank(precision.fp8_bank)
             } else {
                 None
@@ -1476,15 +1478,20 @@ impl Lfm2Model {
                 _ => anyhow::bail!("model/cache layer type mismatch at layer {layer}"),
             };
 
-            let gate_up_fp8_opt =
-                if self.fused_rms_fp8_enabled && calibration.is_none() && capture.is_none() {
-                    weights
-                        .feed_forward
-                        .gate_up
-                        .fp8_for_bank(precision.fp8_bank)
-                } else {
-                    None
-                };
+            let static_fp8 = precision.activation_quantization
+                == crate::precision::ActivationQuantization::StaticTensorwideE4M3;
+            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled
+                && static_fp8
+                && calibration.is_none()
+                && capture.is_none()
+            {
+                weights
+                    .feed_forward
+                    .gate_up
+                    .fp8_for_bank(precision.fp8_bank)
+            } else {
+                None
+            };
 
             let (post_operator, ffn_input_bf16, ffn_input_fp8) =
                 if let Some(gate_up_fp8) = gate_up_fp8_opt {
@@ -1573,6 +1580,7 @@ impl Lfm2Model {
 
             let lm_fp8_opt = if is_last_layer
                 && self.fused_rms_fp8_enabled
+                && static_fp8
                 && capture.is_none()
                 && calibration.is_none()
             {
@@ -1743,7 +1751,11 @@ impl Lfm2Model {
         )?;
 
         let ffn_down_weight = &weights.feed_forward.down;
-        let down_fp8_opt = if self.fused_swiglu_fp8_enabled && calibration.is_none() {
+        let down_fp8_opt = if self.fused_swiglu_fp8_enabled
+            && precision.activation_quantization
+                == crate::precision::ActivationQuantization::StaticTensorwideE4M3
+            && calibration.is_none()
+        {
             ffn_down_weight.fp8_for_bank(precision.fp8_bank)
         } else {
             None
@@ -1943,6 +1955,8 @@ mod m31_prefill_baseline_tests;
 mod m33_prefill_precision_tests;
 #[cfg(test)]
 mod m34_persistent_prefill_tests;
+#[cfg(test)]
+mod m39_weight_inventory_tests;
 #[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]
