@@ -1,4 +1,5 @@
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <mma.h>
 #include <math.h>
 #include <stddef.h>
@@ -159,7 +160,7 @@ __launch_bounds__(256)
 void quantize_bf16_w4_asym(
     const __nv_bfloat16* __restrict__ weight,
     uint32_t* __restrict__ packed_out,
-    __nv_bfloat162* __restrict__ scale_zeros_out,
+    __half2* __restrict__ scale_zeros_out,
     int n,
     int k,
     int group_size,
@@ -201,9 +202,9 @@ void quantize_bf16_w4_asym(
         float best_err = 3.402823466e+38f;
         for (int c = 0; c < 8; ++c) {
             const float ratio = 1.0f - 0.03f * static_cast<float>(c);
-            const float c_min = __bfloat162float(__float2bfloat16(mid - half_span * ratio));
+            const float c_min = __half2float(__float2half(mid - half_span * ratio));
             const float c_max = mid + half_span * ratio;
-            const float c_scale = __bfloat162float(__float2bfloat16(fmaxf(c_max - c_min, 0.0f) / 15.0f));
+            const float c_scale = __half2float(__float2half(fmaxf(c_max - c_min, 0.0f) / 15.0f));
             const float inv_s = (c_scale > 0.0f) ? (1.0f / c_scale) : 0.0f;
             float err = 0.0f;
             for (int i = lane; i < group_size; i += 32) {
@@ -225,15 +226,15 @@ void quantize_bf16_w4_asym(
         }
     }
 
-    const __nv_bfloat16 zero_bf16 = __float2bfloat16(best_min);
-    const float zero = __bfloat162float(zero_bf16);
+    const __half zero_f16 = __float2half(best_min);
+    const float zero = __half2float(zero_f16);
     const float span = fmaxf(best_max - zero, 0.0f);
-    const __nv_bfloat16 scale_bf16 = __float2bfloat16(span / 15.0f);
-    const float scale = __bfloat162float(scale_bf16);
+    const __half scale_f16 = __float2half(span / 15.0f);
+    const float scale = __half2float(scale_f16);
     const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
 
     if (lane == 0) {
-        scale_zeros_out[warp_global] = __halves2bfloat162(scale_bf16, zero_bf16);
+        scale_zeros_out[warp_global] = __halves2half2(scale_f16, zero_f16);
     }
 
     const int words_per_group = group_size >> 3;
@@ -377,7 +378,7 @@ extern "C" __global__
 __launch_bounds__(256)
 void dequant_w4_asym_to_bf16(
     const uint32_t* __restrict__ packed,
-    const __nv_bfloat162* __restrict__ scale_zeros,
+    const __half2* __restrict__ scale_zeros,
     __nv_bfloat16* __restrict__ out,
     int n,
     int k,
@@ -395,7 +396,7 @@ void dequant_w4_asym_to_bf16(
         const int row = static_cast<int>(w_global / k_words);
         const int col_word = static_cast<int>(w_global - static_cast<size_t>(row) * k_words);
         const int g = col_word / words_per_group;
-        const float2 sz = __bfloat1622float2(scale_zeros[static_cast<size_t>(row) * groups_per_row + g]);
+        const float2 sz = __half22float2(scale_zeros[static_cast<size_t>(row) * groups_per_row + g]);
         const uint32_t p = packed[w_global];
 
         __nv_bfloat16 vals[8];
@@ -483,8 +484,8 @@ __device__ __forceinline__ void w4_gemv_core(
     const __nv_bfloat16* sym_scales_row = (MODE != 1)
         ? (reinterpret_cast<const __nv_bfloat16*>(meta) + static_cast<size_t>(row_n) * groups_per_row)
         : nullptr;
-    const __nv_bfloat162* asym_sz_row = (MODE == 1)
-        ? (reinterpret_cast<const __nv_bfloat162*>(meta) + static_cast<size_t>(row_n) * groups_per_row)
+    const __half2* asym_sz_row = (MODE == 1)
+        ? (reinterpret_cast<const __half2*>(meta) + static_cast<size_t>(row_n) * groups_per_row)
         : nullptr;
 
     // Zero __syncthreads(), zero shared memory bank conflicts! X fits in L1 cache (<= 16 KB).
@@ -498,7 +499,7 @@ __device__ __forceinline__ void w4_gemv_core(
             w4 = __ldg(reinterpret_cast<const uint4*>(w_row + (k_lane >> 3)));
             const int g_idx = k_lane >> group_shift;
             if constexpr (MODE == 1) {
-                const float2 sz = __bfloat1622float2(__ldg(&asym_sz_row[g_idx]));
+                const float2 sz = __half22float2(__ldg(&asym_sz_row[g_idx]));
                 scale = sz.x;
                 zero = sz.y;
             } else {
@@ -635,7 +636,7 @@ __device__ __forceinline__ void w4_wmma_gemm_core(
     const int k_words = k_total >> 3;
     const int groups_per_row = k_total >> group_shift;
     const __nv_bfloat16* sym_scales = (MODE != 1) ? reinterpret_cast<const __nv_bfloat16*>(meta) : nullptr;
-    const __nv_bfloat162* asym_sz = (MODE == 1) ? reinterpret_cast<const __nv_bfloat162*>(meta) : nullptr;
+    const __half2* asym_sz = (MODE == 1) ? reinterpret_cast<const __half2*>(meta) : nullptr;
 
     for (int k_base = 0; k_base < k_total; k_base += WMMA_BK) {
         // 1. Cooperative load of X[m_block..m_block+16, k_base..k_base+128]:
@@ -676,7 +677,7 @@ __device__ __forceinline__ void w4_wmma_gemm_core(
                 ));
                 const int g_idx = gk >> group_shift;
                 if constexpr (MODE == 1) {
-                    const float2 sz = __bfloat1622float2(
+                    const float2 sz = __half22float2(
                         __ldg(&asym_sz[static_cast<size_t>(gn) * groups_per_row + g_idx])
                     );
                     scale = sz.x;

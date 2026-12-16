@@ -1,0 +1,148 @@
+{
+  "rows": [
+    {
+      "name": "frozen_cv_fp8_bf16kv",
+      "kv_total_pages": 13208,
+      "kv_token_capacity": 211328,
+      "vram_mib": 6037,
+      "prefix_cold_ms": 140.0,
+      "prefix_warm_ms": 96.1,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "frozen_cv_fp8_fp8kv",
+      "kv_total_pages": 24862,
+      "kv_token_capacity": 397792,
+      "vram_mib": 5877,
+      "prefix_cold_ms": 140.5,
+      "prefix_warm_ms": 97.3,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "cvi_q1_16w4_bf16kv",
+      "kv_total_pages": 16023,
+      "kv_token_capacity": 256368,
+      "vram_mib": 6005,
+      "prefix_cold_ms": 122.5,
+      "prefix_warm_ms": 74.2,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "cvi_b1_40w4_bf16kv",
+      "kv_total_pages": 18924,
+      "kv_token_capacity": 302784,
+      "vram_mib": 6037,
+      "prefix_cold_ms": 111.9,
+      "prefix_warm_ms": 62.0,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "cvi_m1_64w4_bf16kv",
+      "kv_total_pages": 20802,
+      "kv_token_capacity": 332832,
+      "vram_mib": 6069,
+      "prefix_cold_ms": 97.4,
+      "prefix_warm_ms": 50.6,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "cvi_m1_64w4_fp8kv",
+      "kv_total_pages": 39157,
+      "kv_token_capacity": 626512,
+      "vram_mib": 5813,
+      "prefix_cold_ms": 99.4,
+      "prefix_warm_ms": 51.4,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "cvi_m2_68w4_0fp8_bf16kv",
+      "kv_total_pages": 23191,
+      "kv_token_capacity": 371056,
+      "vram_mib": 6037,
+      "prefix_cold_ms": 105.1,
+      "prefix_warm_ms": 55.9,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    },
+    {
+      "name": "cvi_m2_68w4_0fp8_fp8kv",
+      "kv_total_pages": 43333,
+      "kv_token_capacity": 693328,
+      "vram_mib": 5877,
+      "prefix_cold_ms": 105.9,
+      "prefix_warm_ms": 54.8,
+      "radix_hits": null,
+      "radix_matched_tokens": null,
+      "metrics_keys_sample": [
+        "rejected_kv_exhausted",
+        "rejected_prefix_attach",
+        "kv_allocated_pages",
+        "kv_reserved_pages",
+        "kv_total_pages",
+        "radix_cached_pages"
+      ]
+    }
+  ]
+}

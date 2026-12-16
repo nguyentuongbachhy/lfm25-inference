@@ -1,0 +1,380 @@
+{
+  "runs": [
+    {
+      "name": "A1_frozen_cv_fp8",
+      "binary": "target/baseline/lfm25-inference-campaign-v-prebuilt",
+      "extra_args": [],
+      "idle_vram_mib": 6037,
+      "peak_vram_mib": 6043,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": null,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 14.6,
+        "ttft_p95_ms": 14.73,
+        "tpot_mean_ms": 5.35,
+        "tpot_p95_ms": 5.37,
+        "agg_tok_s": 156.9,
+        "peak_vram_mib": 6037
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 43.99,
+        "ttft_p95_ms": 57.13,
+        "tpot_mean_ms": 5.71,
+        "tpot_p95_ms": 5.85,
+        "agg_tok_s": 1123.9,
+        "peak_vram_mib": 6039
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 43.06,
+        "ttft_p95_ms": 48.69,
+        "tpot_mean_ms": 6.0,
+        "tpot_p95_ms": 6.14,
+        "agg_tok_s": 2158.8,
+        "peak_vram_mib": 6039
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 46.74,
+        "warm_ttft_ms": 45.63,
+        "warm_speedup": 1.02
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 7.75,
+        "prefill_ttft_mean_ms": 126.23,
+        "goodput_req_s": 11.78
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
+    },
+    {
+      "name": "B1_cvi_w4_m1_64w4_bf16kv",
+      "binary": "target/release/lfm25-inference",
+      "extra_args": [
+        "--w4-policy",
+        "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json",
+        "--w4-residency",
+        "compressed"
+      ],
+      "idle_vram_mib": 6069,
+      "peak_vram_mib": 6073,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": 1099.4,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 11.12,
+        "ttft_p95_ms": 11.24,
+        "tpot_mean_ms": 2.75,
+        "tpot_p95_ms": 2.75,
+        "agg_tok_s": 297.9,
+        "peak_vram_mib": 6069
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 36.49,
+        "ttft_p95_ms": 39.54,
+        "tpot_mean_ms": 4.57,
+        "tpot_p95_ms": 4.61,
+        "agg_tok_s": 1431.0,
+        "peak_vram_mib": 6069
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 53.0,
+        "ttft_p95_ms": 65.89,
+        "tpot_mean_ms": 4.91,
+        "tpot_p95_ms": 5.24,
+        "agg_tok_s": 2469.1,
+        "peak_vram_mib": 6071
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 47.89,
+        "warm_ttft_ms": 48.59,
+        "warm_speedup": 0.99
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 6.3,
+        "prefill_ttft_mean_ms": 110.88,
+        "goodput_req_s": 13.93
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
+    },
+    {
+      "name": "B2_cvi_w4_b1_40w4_bf16kv",
+      "binary": "target/release/lfm25-inference",
+      "extra_args": [
+        "--w4-policy",
+        "docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json",
+        "--w4-residency",
+        "compressed"
+      ],
+      "idle_vram_mib": 6037,
+      "peak_vram_mib": 6041,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": 1298.7,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 11.64,
+        "ttft_p95_ms": 11.83,
+        "tpot_mean_ms": 3.42,
+        "tpot_p95_ms": 3.43,
+        "agg_tok_s": 226.3,
+        "peak_vram_mib": 6037
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 46.92,
+        "ttft_p95_ms": 59.34,
+        "tpot_mean_ms": 4.79,
+        "tpot_p95_ms": 4.8,
+        "agg_tok_s": 1293.6,
+        "peak_vram_mib": 6037
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 51.81,
+        "ttft_p95_ms": 63.3,
+        "tpot_mean_ms": 5.05,
+        "tpot_p95_ms": 5.13,
+        "agg_tok_s": 2398.6,
+        "peak_vram_mib": 6039
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 49.46,
+        "warm_ttft_ms": 48.2,
+        "warm_speedup": 1.03
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 6.64,
+        "prefill_ttft_mean_ms": 117.05,
+        "goodput_req_s": 13.86
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
+    },
+    {
+      "name": "B3_cvi_w4_m1_64w4_fp8kv",
+      "binary": "target/release/lfm25-inference",
+      "extra_args": [
+        "--w4-policy",
+        "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json",
+        "--w4-residency",
+        "compressed",
+        "--kv-fp8"
+      ],
+      "idle_vram_mib": 5813,
+      "peak_vram_mib": 5815,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": 1099.4,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 11.18,
+        "ttft_p95_ms": 11.33,
+        "tpot_mean_ms": 2.76,
+        "tpot_p95_ms": 2.76,
+        "agg_tok_s": 298.2,
+        "peak_vram_mib": 5813
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 35.46,
+        "ttft_p95_ms": 37.49,
+        "tpot_mean_ms": 4.64,
+        "tpot_p95_ms": 4.67,
+        "agg_tok_s": 1418.2,
+        "peak_vram_mib": 5813
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 52.45,
+        "ttft_p95_ms": 62.41,
+        "tpot_mean_ms": 4.87,
+        "tpot_p95_ms": 5.0,
+        "agg_tok_s": 2372.4,
+        "peak_vram_mib": 5813
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 48.18,
+        "warm_ttft_ms": 48.25,
+        "warm_speedup": 1.0
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 6.36,
+        "prefill_ttft_mean_ms": 116.19,
+        "goodput_req_s": 13.83
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
+    },
+    {
+      "name": "C1_cvi_default_fp8",
+      "binary": "target/release/lfm25-inference",
+      "extra_args": [],
+      "idle_vram_mib": 6037,
+      "peak_vram_mib": 6041,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": null,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 15.0,
+        "ttft_p95_ms": 15.04,
+        "tpot_mean_ms": 5.32,
+        "tpot_p95_ms": 5.38,
+        "agg_tok_s": 163.0,
+        "peak_vram_mib": 6037
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 45.76,
+        "ttft_p95_ms": 57.59,
+        "tpot_mean_ms": 5.53,
+        "tpot_p95_ms": 5.62,
+        "agg_tok_s": 1141.7,
+        "peak_vram_mib": 6039
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 42.94,
+        "ttft_p95_ms": 51.02,
+        "tpot_mean_ms": 5.98,
+        "tpot_p95_ms": 6.13,
+        "agg_tok_s": 2153.7,
+        "peak_vram_mib": 6039
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 46.76,
+        "warm_ttft_ms": 45.81,
+        "warm_speedup": 1.02
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 7.76,
+        "prefill_ttft_mean_ms": 124.0,
+        "goodput_req_s": 11.88
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
+    },
+    {
+      "name": "A2_frozen_cv_fp8",
+      "binary": "target/baseline/lfm25-inference-campaign-v-prebuilt",
+      "extra_args": [],
+      "idle_vram_mib": 6037,
+      "peak_vram_mib": 6041,
+      "kv_total_pages": null,
+      "kv_token_capacity": null,
+      "resident_weight_mib": null,
+      "c1_decode": {
+        "offered": 6,
+        "ok": 6,
+        "err": 0,
+        "ttft_mean_ms": 14.56,
+        "ttft_p95_ms": 14.63,
+        "tpot_mean_ms": 5.33,
+        "tpot_p95_ms": 5.37,
+        "agg_tok_s": 159.8,
+        "peak_vram_mib": 6037
+      },
+      "c8_decode": {
+        "offered": 16,
+        "ok": 16,
+        "err": 0,
+        "ttft_mean_ms": 42.53,
+        "ttft_p95_ms": 54.0,
+        "tpot_mean_ms": 5.46,
+        "tpot_p95_ms": 5.53,
+        "agg_tok_s": 1220.1,
+        "peak_vram_mib": 6039
+      },
+      "c16_decode": {
+        "offered": 32,
+        "ok": 32,
+        "err": 0,
+        "ttft_mean_ms": 42.56,
+        "ttft_p95_ms": 48.9,
+        "tpot_mean_ms": 5.61,
+        "tpot_p95_ms": 5.65,
+        "agg_tok_s": 2287.8,
+        "peak_vram_mib": 6039
+      },
+      "prefix_reuse": {
+        "cold_ttft_ms": 47.26,
+        "warm_ttft_ms": 45.02,
+        "warm_speedup": 1.05
+      },
+      "mixed_serving": {
+        "offered": 6,
+        "completed": 6,
+        "slo_compliant": 6,
+        "offered_slo_pct": 100.0,
+        "decode_tpot_mean_ms": 7.7,
+        "prefill_ttft_mean_ms": 122.31,
+        "goodput_req_s": 12.01
+      },
+      "stochastic_ok": true,
+      "json_valid": 4,
+      "json_total": 4
+    }
+  ]
+}

@@ -2167,6 +2167,8 @@ mod m41_m42_sensitivity_and_policy_tests;
 #[cfg(test)]
 mod m43_m44_runtime_and_adaptive_tests;
 #[cfg(test)]
+mod m45_heldout_quality_tests;
+#[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]
 mod prefill_flash_production_tests;
