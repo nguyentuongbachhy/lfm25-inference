@@ -830,6 +830,203 @@ void hybrid_ragged_gqa_lfm2_fp8_e4m3_ps32(
     );
 }
 
+constexpr uint32_t FLASH_TILE_K = 32U;
+
+struct __align__(16) FlashSharedWorkspace {
+    union {
+        __nv_bfloat16 s_Q[4][TILE_Q * LFM2_HEAD_DIM];
+        struct {
+            __nv_bfloat16 s_K[FLASH_TILE_K * LFM2_HEAD_DIM];
+            __nv_bfloat16 s_V[FLASH_TILE_K * LFM2_HEAD_DIM];
+        } kv;
+    } qkv;
+    float s_S[4][2][TILE_Q * TILE_K];
+    __nv_bfloat16 s_P[4][2][TILE_Q * TILE_K];
+    float s_O_tile[4][TILE_Q * 16];
+};
+
+// Shared Blackwell WMMA TILE_K=32 step (preloaded q_frag[4] in registers, 2x 16x16 QK^T,
+// single online softmax across 32 keys, single O_acc rescale, fused 2-subtile PV accumulation).
+__device__ __forceinline__ void flash_wmma_tile32_step(
+    FlashSharedWorkspace& smem,
+    const fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag[4],
+    float O_acc[32],
+    float& M_run,
+    float& L_run,
+    uint32_t warp,
+    uint32_t r,
+    uint32_t d_half,
+    uint32_t d_base,
+    size_t k_pos_base,
+    size_t q_pos,
+    size_t kv_len,
+    bool q_valid,
+    bool full_causal_tile
+) {
+    // 1. S_sub0 = Q * K_sub0^T, S_sub1 = Q * K_sub1^T
+    #pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> k_frag;
+        fragment<accumulator, 16, 16, 16, float> s_frag;
+        fill_fragment(s_frag, 0.0f);
+        const __nv_bfloat16* k_ptr = &smem.qkv.kv.s_K[sub * (TILE_K * LFM2_HEAD_DIM)];
+        #pragma unroll
+        for (int k_step = 0; k_step < 4; ++k_step) {
+            load_matrix_sync(k_frag, k_ptr + k_step * 16, LFM2_HEAD_DIM);
+            mma_sync(s_frag, q_frag[k_step], k_frag, s_frag);
+        }
+        store_matrix_sync(&smem.s_S[warp][sub][0], s_frag, 16, mem_row_major);
+    }
+    __syncwarp();
+
+    // 2. Online softmax over all 32 keys in this tile
+    float m_curr = -INFINITY;
+    if (full_causal_tile && q_valid) {
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float score = smem.s_S[warp][sub][r * 16 + j] * LFM2_ATTN_SCALE;
+                m_curr = fmaxf(m_curr, score);
+            }
+        }
+    } else if (q_valid) {
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const size_t sub_base = k_pos_base + static_cast<size_t>(sub) * 16U;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const size_t k_pos = sub_base + static_cast<size_t>(j);
+                if (k_pos <= q_pos && k_pos < kv_len) {
+                    const float score = smem.s_S[warp][sub][r * 16 + j] * LFM2_ATTN_SCALE;
+                    m_curr = fmaxf(m_curr, score);
+                }
+            }
+        }
+    }
+
+    const float m_new = fmaxf(M_run, m_curr);
+    const float alpha = (M_run == -INFINITY) ? 0.0f : __expf(M_run - m_new);
+    float l_curr = 0.0f;
+
+    if (full_causal_tile && q_valid) {
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float p = __expf(smem.s_S[warp][sub][r * 16 + j] * LFM2_ATTN_SCALE - m_new);
+                if (d_half == 0U) {
+                    smem.s_P[warp][sub][r * 16 + j] = __float2bfloat16_rn(p);
+                }
+                l_curr += p;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const size_t sub_base = k_pos_base + static_cast<size_t>(sub) * 16U;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const size_t k_pos = sub_base + static_cast<size_t>(j);
+                float p = 0.0f;
+                if (q_valid && k_pos <= q_pos && k_pos < kv_len && m_curr != -INFINITY) {
+                    p = __expf(smem.s_S[warp][sub][r * 16 + j] * LFM2_ATTN_SCALE - m_new);
+                }
+                if (d_half == 0U) {
+                    smem.s_P[warp][sub][r * 16 + j] = __float2bfloat16_rn(p);
+                }
+                l_curr += p;
+            }
+        }
+    }
+
+    L_run = L_run * alpha + l_curr;
+    M_run = m_new;
+
+    #pragma unroll
+    for (int d = 0; d < 32; ++d) {
+        O_acc[d] *= alpha;
+    }
+    __syncwarp();
+
+    // 3. O_tile = P_sub0 * V_sub0 + P_sub1 * V_sub1 (accumulated in registers before 1 smem store)
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> p_frag0;
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> p_frag1;
+    load_matrix_sync(p_frag0, &smem.s_P[warp][0][0], 16);
+    load_matrix_sync(p_frag1, &smem.s_P[warp][1][0], 16);
+
+    #pragma unroll
+    for (int d_tile = 0; d_tile < 4; ++d_tile) {
+        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, row_major> v_frag0;
+        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, row_major> v_frag1;
+        fragment<accumulator, 16, 16, 16, float> o_frag;
+        fill_fragment(o_frag, 0.0f);
+        load_matrix_sync(v_frag0, &smem.qkv.kv.s_V[d_tile * 16], LFM2_HEAD_DIM);
+        mma_sync(o_frag, p_frag0, v_frag0, o_frag);
+        load_matrix_sync(v_frag1, &smem.qkv.kv.s_V[TILE_K * LFM2_HEAD_DIM + d_tile * 16], LFM2_HEAD_DIM);
+        mma_sync(o_frag, p_frag1, v_frag1, o_frag);
+        store_matrix_sync(&smem.s_O_tile[warp][0], o_frag, 16, mem_row_major);
+        __syncwarp();
+
+        const int global_d0 = d_tile * 16;
+        if (global_d0 >= static_cast<int>(d_base) && global_d0 < static_cast<int>(d_base) + 32) {
+            const int local_base = global_d0 - static_cast<int>(d_base);
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                O_acc[local_base + d] += smem.s_O_tile[warp][r * 16 + d];
+            }
+        }
+        __syncwarp();
+    }
+}
+
+__device__ __forceinline__ void flash_load_q_tile_vec8(
+    FlashSharedWorkspace& smem,
+    const __nv_bfloat16* __restrict__ query,
+    size_t q_tok_start,
+    size_t seg_end,
+    size_t total_tokens,
+    uint32_t kv_head
+) {
+    // 4 Q heads * 16 tokens * 64 dims = 512 uint4 vectors; 128 threads -> 4 uint4 per thread.
+    const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
+    #pragma unroll
+    for (uint32_t iter = 0U; iter < 4U; ++iter) {
+        const uint32_t vec_idx = iter * 128U + threadIdx.x; // 0..511
+        const uint32_t h = vec_idx >> 7U;                   // 0..3
+        const uint32_t rem = vec_idx & 127U;
+        const uint32_t t = rem >> 3U;                       // 0..15
+        const uint32_t d_vec = rem & 7U;                    // 0..7 (x8 bf16)
+        const size_t token = q_tok_start + static_cast<size_t>(t);
+        uint4* dst = reinterpret_cast<uint4*>(&smem.qkv.s_Q[h][0]);
+        if (token < seg_end && token < total_tokens) {
+            const uint32_t q_head = kv_head * LFM2_Q_PER_KV + h;
+            const size_t src_elem = (token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM;
+            const uint4* src = reinterpret_cast<const uint4*>(query + src_elem);
+            dst[rem] = src[d_vec];
+        } else {
+            dst[rem] = zero4;
+        }
+    }
+}
+
+__device__ __forceinline__ void flash_store_output_vec(
+    __nv_bfloat16* __restrict__ output,
+    const float O_acc[32],
+    float L_run,
+    size_t q_token,
+    uint32_t q_head,
+    uint32_t d_base
+) {
+    const size_t out_base = (q_token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM + d_base;
+    const float inv_L = (L_run > 0.0f) ? (1.0f / L_run) : 0.0f;
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(output + out_base);
+    #pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        out2[d] = __floats2bfloat162_rn(O_acc[d * 2] * inv_L, O_acc[d * 2 + 1] * inv_L);
+    }
+}
+
 extern "C" __global__
 __launch_bounds__(ATTENTION_FLASH_BLOCK_SIZE)
 void prefill_gqa_lfm2_bf16_flash(
@@ -842,40 +1039,29 @@ void prefill_gqa_lfm2_bf16_flash(
     const size_t q_tile_idx = blockIdx.x / LFM2_NUM_KV_HEADS;
     const uint32_t kv_head = blockIdx.x % LFM2_NUM_KV_HEADS;
     const size_t q_start = q_tile_idx * TILE_Q;
-
-    const uint32_t lane = threadIdx.x & 31U;
-    const uint32_t warp = threadIdx.x >> 5U; // 0..3 (4 warps = 128 threads)
-
-    __shared__ __align__(16) __nv_bfloat16 s_Q[4][TILE_Q * LFM2_HEAD_DIM]; // 4 * 16 * 64
-    __shared__ __align__(16) __nv_bfloat16 s_K[TILE_K * LFM2_HEAD_DIM];     // 16 * 64
-    __shared__ __align__(16) __nv_bfloat16 s_V[TILE_K * LFM2_HEAD_DIM];     // 16 * 64
-
-    __shared__ __align__(16) float s_S[4][TILE_Q * TILE_K];                 // 4 * 16 * 16 floats
-    __shared__ __align__(16) __nv_bfloat16 s_P[4][TILE_Q * TILE_K];         // 4 * 16 * 16 bf16
-    __shared__ __align__(16) float s_O_tile[4][TILE_Q * 16];                // 4 * 16 * 16 floats
-
-    // Load Q into shared memory: 4 heads * 16 tokens * 64 dims = 4096 elements
-    for (size_t elem = threadIdx.x; elem < 4 * TILE_Q * LFM2_HEAD_DIM; elem += blockDim.x) {
-        const size_t h = elem / (TILE_Q * LFM2_HEAD_DIM);
-        const size_t rem = elem % (TILE_Q * LFM2_HEAD_DIM);
-        const size_t t = rem / LFM2_HEAD_DIM;
-        const size_t d = rem % LFM2_HEAD_DIM;
-        const size_t token = q_start + t;
-        const uint32_t q_head = kv_head * LFM2_Q_PER_KV + h;
-        if (token < num_tokens) {
-            const size_t src = (token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM + d;
-            s_Q[h][t * LFM2_HEAD_DIM + d] = query[src];
-        } else {
-            s_Q[h][t * LFM2_HEAD_DIM + d] = __float2bfloat16_rn(0.0f);
-        }
+    if (q_start >= num_tokens) {
+        return;
     }
 
-    // Running state per thread:
-    // Thread lane in warp handles row r = lane / 2.
-    // Dims 0..31 if (lane & 1) == 0, dims 32..63 if (lane & 1) == 1.
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t warp = threadIdx.x >> 5U;
+    __shared__ FlashSharedWorkspace smem;
+
+    flash_load_q_tile_vec8(smem, query, q_start, num_tokens, num_tokens, kv_head);
+    __syncthreads();
+
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag[4];
+    #pragma unroll
+    for (int k_step = 0; k_step < 4; ++k_step) {
+        load_matrix_sync(q_frag[k_step], &smem.qkv.s_Q[warp][k_step * 16], LFM2_HEAD_DIM);
+    }
+    __syncthreads();
+
     const uint32_t r = lane >> 1U;
     const uint32_t d_half = lane & 1U;
     const uint32_t d_base = d_half * 32U;
+    const size_t q_pos = q_start + r;
+    const bool q_valid = q_pos < num_tokens;
 
     float O_acc[32];
     #pragma unroll
@@ -885,125 +1071,42 @@ void prefill_gqa_lfm2_bf16_flash(
     float M_run = -INFINITY;
     float L_run = 0.0f;
 
-    __syncthreads();
+    const size_t kv_len = (q_start + TILE_Q < num_tokens) ? (q_start + TILE_Q) : num_tokens;
+    const size_t k_tiles_32 = (kv_len + FLASH_TILE_K - 1U) / FLASH_TILE_K;
+    const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
+    const uint32_t t_local = threadIdx.x >> 3U; // 0..15
+    const uint32_t d_vec = threadIdx.x & 7U;    // 0..7
 
-    // Loop over Key/Value tiles
-    const size_t num_k_tiles = (q_start + TILE_Q - 1 < num_tokens ? q_start + TILE_Q : num_tokens);
-    const size_t k_tiles_end = (num_k_tiles + TILE_K - 1) / TILE_K;
-
-    for (size_t k_tile = 0; k_tile < k_tiles_end; ++k_tile) {
-        const size_t k_start = k_tile * TILE_K;
-
-        // Load K and V for this tile: 16 * 64 = 1024 elements
-        for (size_t elem = threadIdx.x; elem < TILE_K * LFM2_HEAD_DIM; elem += blockDim.x) {
-            const size_t t = elem / LFM2_HEAD_DIM;
-            const size_t d = elem % LFM2_HEAD_DIM;
-            const size_t token = k_start + t;
-            if (token < num_tokens) {
-                const size_t src = (token * LFM2_NUM_KV_HEADS + kv_head) * LFM2_HEAD_DIM + d;
-                s_K[elem] = key[src];
-                s_V[elem] = value[src];
+    for (size_t k_tile = 0; k_tile < k_tiles_32; ++k_tile) {
+        const size_t k_base = k_tile * FLASH_TILE_K;
+        uint4* s_k4 = reinterpret_cast<uint4*>(smem.qkv.kv.s_K);
+        uint4* s_v4 = reinterpret_cast<uint4*>(smem.qkv.kv.s_V);
+        #pragma unroll
+        for (uint32_t sub = 0U; sub < 2U; ++sub) {
+            const size_t tok = k_base + static_cast<size_t>(sub) * 16U + t_local;
+            const uint32_t dst_idx = sub * 128U + threadIdx.x;
+            if (tok < kv_len) {
+                const size_t src_elem = (tok * LFM2_NUM_KV_HEADS + kv_head) * LFM2_HEAD_DIM;
+                s_k4[dst_idx] = reinterpret_cast<const uint4*>(key + src_elem)[d_vec];
+                s_v4[dst_idx] = reinterpret_cast<const uint4*>(value + src_elem)[d_vec];
             } else {
-                s_K[elem] = __float2bfloat16_rn(0.0f);
-                s_V[elem] = __float2bfloat16_rn(0.0f);
+                s_k4[dst_idx] = zero4;
+                s_v4[dst_idx] = zero4;
             }
         }
         __syncthreads();
 
-        // Warp computes Q * K^T
-        fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag;
-        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> k_frag;
-        fragment<accumulator, 16, 16, 16, float> s_frag;
-        fill_fragment(s_frag, 0.0f);
-
-        #pragma unroll
-        for (int k_step = 0; k_step < 4; ++k_step) {
-            load_matrix_sync(q_frag, &s_Q[warp][k_step * 16], LFM2_HEAD_DIM);
-            load_matrix_sync(k_frag, &s_K[k_step * 16], LFM2_HEAD_DIM);
-            mma_sync(s_frag, q_frag, k_frag, s_frag);
-        }
-        store_matrix_sync(&s_S[warp][0], s_frag, 16, mem_row_major);
-        __syncwarp();
-
-        // Softmax reduction for row r
-        float m_curr = -INFINITY;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const size_t k_token = k_start + j;
-            const size_t q_token = q_start + r;
-            if (k_token <= q_token && k_token < num_tokens && q_token < num_tokens) {
-                const float score = s_S[warp][r * 16 + j] * LFM2_ATTN_SCALE;
-                if (score > m_curr) m_curr = score;
-            }
-        }
-
-        const float m_new = fmaxf(M_run, m_curr);
-        const float alpha = (M_run == -INFINITY) ? 0.0f : __expf(M_run - m_new);
-        float l_curr = 0.0f;
-
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const size_t k_token = k_start + j;
-            const size_t q_token = q_start + r;
-            float p = 0.0f;
-            if (k_token <= q_token && k_token < num_tokens && q_token < num_tokens && m_curr != -INFINITY) {
-                p = __expf(s_S[warp][r * 16 + j] * LFM2_ATTN_SCALE - m_new);
-            }
-            if (d_half == 0) {
-                s_P[warp][r * 16 + j] = __float2bfloat16_rn(p);
-            }
-            l_curr += p;
-        }
-
-        L_run = L_run * alpha + l_curr;
-        M_run = m_new;
-
-        // Scale running accumulator by alpha ONCE per tile
-        #pragma unroll
-        for (int d = 0; d < 32; ++d) {
-            O_acc[d] *= alpha;
-        }
-
-        __syncwarp();
-
-        // Compute P * V
-        fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> p_frag;
-        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, row_major> v_frag;
-        load_matrix_sync(p_frag, &s_P[warp][0], 16);
-
-        #pragma unroll
-        for (int d_tile = 0; d_tile < 4; ++d_tile) {
-            fragment<accumulator, 16, 16, 16, float> o_frag;
-            fill_fragment(o_frag, 0.0f);
-            load_matrix_sync(v_frag, &s_V[d_tile * 16], LFM2_HEAD_DIM);
-            mma_sync(o_frag, p_frag, v_frag, o_frag);
-            store_matrix_sync(&s_O_tile[warp][0], o_frag, 16, mem_row_major);
-            __syncwarp();
-
-            #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                const int global_d = d_tile * 16 + d;
-                if (global_d >= (int)d_base && global_d < (int)d_base + 32) {
-                    const int local_idx = global_d - (int)d_base;
-                    O_acc[local_idx] += s_O_tile[warp][r * 16 + d];
-                }
-            }
-            __syncwarp();
-        }
-
+        const bool full_causal = (k_base + FLASH_TILE_K <= q_start) && (k_base + FLASH_TILE_K <= kv_len);
+        flash_wmma_tile32_step(
+            smem, q_frag, O_acc, M_run, L_run,
+            warp, r, d_half, d_base,
+            k_base, q_pos, kv_len, q_valid, full_causal
+        );
         __syncthreads();
     }
 
-    // Write final normalized output to global memory
-    if (q_start + r < num_tokens) {
-        const size_t q_token = q_start + r;
-        const uint32_t q_head = kv_head * LFM2_Q_PER_KV + warp;
-        const size_t out_base = (q_token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM + d_base;
-        const float inv_L = (L_run > 0.0f) ? (1.0f / L_run) : 0.0f;
-        #pragma unroll
-        for (int d = 0; d < 32; ++d) {
-            output[out_base + d] = __float2bfloat16_rn(O_acc[d] * inv_L);
-        }
+    if (q_valid) {
+        flash_store_output_vec(output, O_acc, L_run, q_pos, kv_head * LFM2_Q_PER_KV + warp, d_base);
     }
 }
 
@@ -1033,37 +1136,28 @@ void segmented_prefill_gqa_lfm2_bf16_flash(
     if (q_tile_in_seg * TILE_Q >= seq_len) {
         return;
     }
-    const size_t q_start = seg_start + q_tile_in_seg * TILE_Q;
+    const size_t q_start_rel = q_tile_in_seg * TILE_Q;
+    const size_t q_tok_start = seg_start + q_start_rel;
 
     const uint32_t lane = threadIdx.x & 31U;
-    const uint32_t warp = threadIdx.x >> 5U; // 0..3 (4 warps = 128 threads)
+    const uint32_t warp = threadIdx.x >> 5U;
+    __shared__ FlashSharedWorkspace smem;
 
-    __shared__ __align__(16) __nv_bfloat16 s_Q[4][TILE_Q * LFM2_HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat16 s_K[TILE_K * LFM2_HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat16 s_V[TILE_K * LFM2_HEAD_DIM];
+    flash_load_q_tile_vec8(smem, query, q_tok_start, seg_end, total_tokens, kv_head);
+    __syncthreads();
 
-    __shared__ __align__(16) float s_S[4][TILE_Q * TILE_K];
-    __shared__ __align__(16) __nv_bfloat16 s_P[4][TILE_Q * TILE_K];
-    __shared__ __align__(16) float s_O_tile[4][TILE_Q * 16];
-
-    for (size_t elem = threadIdx.x; elem < 4 * TILE_Q * LFM2_HEAD_DIM; elem += blockDim.x) {
-        const size_t h = elem / (TILE_Q * LFM2_HEAD_DIM);
-        const size_t rem = elem % (TILE_Q * LFM2_HEAD_DIM);
-        const size_t t = rem / LFM2_HEAD_DIM;
-        const size_t d = rem % LFM2_HEAD_DIM;
-        const size_t token = q_start + t;
-        const uint32_t q_head = kv_head * LFM2_Q_PER_KV + h;
-        if (token < seg_end && token < total_tokens) {
-            const size_t src = (token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM + d;
-            s_Q[h][t * LFM2_HEAD_DIM + d] = query[src];
-        } else {
-            s_Q[h][t * LFM2_HEAD_DIM + d] = __float2bfloat16_rn(0.0f);
-        }
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag[4];
+    #pragma unroll
+    for (int k_step = 0; k_step < 4; ++k_step) {
+        load_matrix_sync(q_frag[k_step], &smem.qkv.s_Q[warp][k_step * 16], LFM2_HEAD_DIM);
     }
+    __syncthreads();
 
     const uint32_t r = lane >> 1U;
     const uint32_t d_half = lane & 1U;
     const uint32_t d_base = d_half * 32U;
+    const size_t q_pos_rel = q_start_rel + r;
+    const bool q_valid = (q_tok_start + r < seg_end) && (q_tok_start + r < total_tokens);
 
     float O_acc[32];
     #pragma unroll
@@ -1073,119 +1167,403 @@ void segmented_prefill_gqa_lfm2_bf16_flash(
     float M_run = -INFINITY;
     float L_run = 0.0f;
 
+    const size_t kv_len = (q_start_rel + TILE_Q < seq_len) ? (q_start_rel + TILE_Q) : seq_len;
+    const size_t k_tiles_32 = (kv_len + FLASH_TILE_K - 1U) / FLASH_TILE_K;
+    const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
+    const uint32_t t_local = threadIdx.x >> 3U;
+    const uint32_t d_vec = threadIdx.x & 7U;
+
+    for (size_t k_tile = 0; k_tile < k_tiles_32; ++k_tile) {
+        const size_t k_base_rel = k_tile * FLASH_TILE_K;
+        uint4* s_k4 = reinterpret_cast<uint4*>(smem.qkv.kv.s_K);
+        uint4* s_v4 = reinterpret_cast<uint4*>(smem.qkv.kv.s_V);
+        #pragma unroll
+        for (uint32_t sub = 0U; sub < 2U; ++sub) {
+            const size_t rel_tok = k_base_rel + static_cast<size_t>(sub) * 16U + t_local;
+            const size_t abs_tok = seg_start + rel_tok;
+            const uint32_t dst_idx = sub * 128U + threadIdx.x;
+            if (rel_tok < kv_len && abs_tok < seg_end && abs_tok < total_tokens) {
+                const size_t src_elem = (abs_tok * LFM2_NUM_KV_HEADS + kv_head) * LFM2_HEAD_DIM;
+                s_k4[dst_idx] = reinterpret_cast<const uint4*>(key + src_elem)[d_vec];
+                s_v4[dst_idx] = reinterpret_cast<const uint4*>(value + src_elem)[d_vec];
+            } else {
+                s_k4[dst_idx] = zero4;
+                s_v4[dst_idx] = zero4;
+            }
+        }
+        __syncthreads();
+
+        const bool full_causal =
+            (k_base_rel + FLASH_TILE_K <= q_start_rel) && (k_base_rel + FLASH_TILE_K <= kv_len);
+        flash_wmma_tile32_step(
+            smem, q_frag, O_acc, M_run, L_run,
+            warp, r, d_half, d_base,
+            k_base_rel, q_pos_rel, kv_len, q_valid, full_causal
+        );
+        __syncthreads();
+    }
+
+    if (q_valid) {
+        flash_store_output_vec(
+            output, O_acc, L_run, q_tok_start + r, kv_head * LFM2_Q_PER_KV + warp, d_base
+        );
+    }
+}
+
+// Unified Paged-KV Hybrid Ragged Tensor Core FlashAttention (BF16 KV):
+// Handles cold contiguous, cold segmented, chunked prefill, cached-prefix extension,
+// and mixed prefill+decode directly from the paged KV arena (after K/V write).
+template <int PAGE_SIZE>
+__device__ __forceinline__ void paged_hybrid_ragged_gqa_lfm2_bf16_flash_body(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ key_cache,
+    const __nv_bfloat16* __restrict__ value_cache,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_segments,
+    size_t total_tokens,
+    size_t num_pages,
+    size_t block_table_stride
+) {
+    const uint32_t seg_idx = blockIdx.y;
+    if (seg_idx >= num_segments) {
+        return;
+    }
+    const size_t seg_start = segment_offsets[seg_idx];
+    const size_t seg_end = segment_offsets[seg_idx + 1];
+    if (seg_end <= seg_start || seg_start >= total_tokens) {
+        return;
+    }
+    const size_t seq_len = seg_end - seg_start;
+    const size_t q_tile_in_seg = blockIdx.x / LFM2_NUM_KV_HEADS;
+    const uint32_t kv_head = blockIdx.x % LFM2_NUM_KV_HEADS;
+    if (q_tile_in_seg * TILE_Q >= seq_len) {
+        return;
+    }
+    const size_t q_tok_start = seg_start + q_tile_in_seg * TILE_Q;
+    const size_t pos_start = static_cast<size_t>(position_ids[seg_start]);
+    const size_t q_pos_start = pos_start + q_tile_in_seg * TILE_Q;
+    const size_t pos_end = pos_start + seq_len;
+    const size_t kv_len = (q_pos_start + TILE_Q < pos_end) ? (q_pos_start + TILE_Q) : pos_end;
+    const size_t request_slot = static_cast<size_t>(request_slots[seg_start]);
+    const uint32_t* __restrict__ token_block_table =
+        block_table + request_slot * block_table_stride;
+
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t warp = threadIdx.x >> 5U;
+    __shared__ FlashSharedWorkspace smem;
+
+    flash_load_q_tile_vec8(smem, query, q_tok_start, seg_end, total_tokens, kv_head);
     __syncthreads();
 
-    const size_t q_token_max = (q_start + TILE_Q < seg_end) ? (q_start + TILE_Q) : seg_end;
-    const size_t k_tiles_end = (q_token_max - seg_start + TILE_K - 1) / TILE_K;
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag[4];
+    #pragma unroll
+    for (int k_step = 0; k_step < 4; ++k_step) {
+        load_matrix_sync(q_frag[k_step], &smem.qkv.s_Q[warp][k_step * 16], LFM2_HEAD_DIM);
+    }
+    __syncthreads();
 
-    for (size_t k_tile = 0; k_tile < k_tiles_end; ++k_tile) {
-        const size_t k_start = seg_start + k_tile * TILE_K;
+    const uint32_t r = lane >> 1U;
+    const uint32_t d_half = lane & 1U;
+    const uint32_t d_base = d_half * 32U;
+    const size_t q_pos = q_pos_start + r;
+    const bool q_valid = (q_tok_start + r < seg_end) && (q_tok_start + r < total_tokens);
 
-        for (size_t elem = threadIdx.x; elem < TILE_K * LFM2_HEAD_DIM; elem += blockDim.x) {
-            const size_t t = elem / LFM2_HEAD_DIM;
-            const size_t d = elem % LFM2_HEAD_DIM;
-            const size_t token = k_start + t;
-            if (token < seg_end && token < total_tokens) {
-                const size_t src = (token * LFM2_NUM_KV_HEADS + kv_head) * LFM2_HEAD_DIM + d;
-                s_K[elem] = key[src];
-                s_V[elem] = value[src];
+    float O_acc[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        O_acc[i] = 0.0f;
+    }
+    float M_run = -INFINITY;
+    float L_run = 0.0f;
+
+    const size_t k_tiles_32 = (kv_len + FLASH_TILE_K - 1U) / FLASH_TILE_K;
+    const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
+    const uint32_t t_local = threadIdx.x >> 3U; // 0..15
+    const uint32_t d_vec = threadIdx.x & 7U;    // 0..7
+
+    for (size_t k_tile = 0; k_tile < k_tiles_32; ++k_tile) {
+        const size_t k_base = k_tile * FLASH_TILE_K;
+        uint4* s_k4 = reinterpret_cast<uint4*>(smem.qkv.kv.s_K);
+        uint4* s_v4 = reinterpret_cast<uint4*>(smem.qkv.kv.s_V);
+        #pragma unroll
+        for (uint32_t sub = 0U; sub < 2U; ++sub) {
+            const size_t sub_start = k_base + static_cast<size_t>(sub) * 16U;
+            const uint32_t dst_idx = sub * 128U + threadIdx.x;
+            if (sub_start < kv_len) {
+                const size_t logical_page = sub_start / PAGE_SIZE;
+                const size_t page_sub_offset = sub_start % PAGE_SIZE;
+                const size_t phys_page = (logical_page < block_table_stride)
+                    ? static_cast<size_t>(token_block_table[logical_page])
+                    : num_pages;
+                const size_t k_pos = sub_start + t_local;
+                if (phys_page < num_pages && k_pos < kv_len) {
+                    const size_t base_elem = cache_index<PAGE_SIZE>(
+                        phys_page, kv_head, page_sub_offset + t_local, 0U
+                    );
+                    s_k4[dst_idx] = reinterpret_cast<const uint4*>(key_cache + base_elem)[d_vec];
+                    s_v4[dst_idx] = reinterpret_cast<const uint4*>(value_cache + base_elem)[d_vec];
+                } else {
+                    s_k4[dst_idx] = zero4;
+                    s_v4[dst_idx] = zero4;
+                }
             } else {
-                s_K[elem] = __float2bfloat16_rn(0.0f);
-                s_V[elem] = __float2bfloat16_rn(0.0f);
+                s_k4[dst_idx] = zero4;
+                s_v4[dst_idx] = zero4;
             }
         }
         __syncthreads();
 
-        fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag;
-        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> k_frag;
-        fragment<accumulator, 16, 16, 16, float> s_frag;
-        fill_fragment(s_frag, 0.0f);
+        const bool full_causal =
+            (k_base + FLASH_TILE_K <= q_pos_start) && (k_base + FLASH_TILE_K <= kv_len);
+        flash_wmma_tile32_step(
+            smem, q_frag, O_acc, M_run, L_run,
+            warp, r, d_half, d_base,
+            k_base, q_pos, kv_len, q_valid, full_causal
+        );
+        __syncthreads();
+    }
 
+    if (q_valid) {
+        flash_store_output_vec(
+            output, O_acc, L_run, q_tok_start + r, kv_head * LFM2_Q_PER_KV + warp, d_base
+        );
+    }
+}
+
+// Unified Paged-KV Hybrid Ragged Tensor Core FlashAttention (FP8 E4M3 KV):
+template <int PAGE_SIZE>
+__device__ __forceinline__ void paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_body(
+    const __nv_bfloat16* __restrict__ query,
+    const uint8_t* __restrict__ key_cache_fp8,
+    const uint8_t* __restrict__ value_cache_fp8,
+    const float* __restrict__ key_scales,
+    const float* __restrict__ value_scales,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_segments,
+    size_t total_tokens,
+    size_t num_pages,
+    size_t block_table_stride
+) {
+    const uint32_t seg_idx = blockIdx.y;
+    if (seg_idx >= num_segments) {
+        return;
+    }
+    const size_t seg_start = segment_offsets[seg_idx];
+    const size_t seg_end = segment_offsets[seg_idx + 1];
+    if (seg_end <= seg_start || seg_start >= total_tokens) {
+        return;
+    }
+    const size_t seq_len = seg_end - seg_start;
+    const size_t q_tile_in_seg = blockIdx.x / LFM2_NUM_KV_HEADS;
+    const uint32_t kv_head = blockIdx.x % LFM2_NUM_KV_HEADS;
+    if (q_tile_in_seg * TILE_Q >= seq_len) {
+        return;
+    }
+    const size_t q_tok_start = seg_start + q_tile_in_seg * TILE_Q;
+    const size_t pos_start = static_cast<size_t>(position_ids[seg_start]);
+    const size_t q_pos_start = pos_start + q_tile_in_seg * TILE_Q;
+    const size_t pos_end = pos_start + seq_len;
+    const size_t kv_len = (q_pos_start + TILE_Q < pos_end) ? (q_pos_start + TILE_Q) : pos_end;
+    const size_t request_slot = static_cast<size_t>(request_slots[seg_start]);
+    const uint32_t* __restrict__ token_block_table =
+        block_table + request_slot * block_table_stride;
+
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t warp = threadIdx.x >> 5U;
+    __shared__ FlashSharedWorkspace smem;
+
+    flash_load_q_tile_vec8(smem, query, q_tok_start, seg_end, total_tokens, kv_head);
+    __syncthreads();
+
+    fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> q_frag[4];
+    #pragma unroll
+    for (int k_step = 0; k_step < 4; ++k_step) {
+        load_matrix_sync(q_frag[k_step], &smem.qkv.s_Q[warp][k_step * 16], LFM2_HEAD_DIM);
+    }
+    __syncthreads();
+
+    const uint32_t r = lane >> 1U;
+    const uint32_t d_half = lane & 1U;
+    const uint32_t d_base = d_half * 32U;
+    const size_t q_pos = q_pos_start + r;
+    const bool q_valid = (q_tok_start + r < seg_end) && (q_tok_start + r < total_tokens);
+
+    float O_acc[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        O_acc[i] = 0.0f;
+    }
+    float M_run = -INFINITY;
+    float L_run = 0.0f;
+
+    const size_t k_tiles_32 = (kv_len + FLASH_TILE_K - 1U) / FLASH_TILE_K;
+    const uint32_t t_local = threadIdx.x >> 3U; // 0..15
+    const uint32_t d_vec = threadIdx.x & 7U;    // 0..7 (8 elements per thread)
+
+    for (size_t k_tile = 0; k_tile < k_tiles_32; ++k_tile) {
+        const size_t k_base = k_tile * FLASH_TILE_K;
         #pragma unroll
-        for (int k_step = 0; k_step < 4; ++k_step) {
-            load_matrix_sync(q_frag, &s_Q[warp][k_step * 16], LFM2_HEAD_DIM);
-            load_matrix_sync(k_frag, &s_K[k_step * 16], LFM2_HEAD_DIM);
-            mma_sync(s_frag, q_frag, k_frag, s_frag);
-        }
-        store_matrix_sync(&s_S[warp][0], s_frag, 16, mem_row_major);
-        __syncwarp();
-
-        float m_curr = -INFINITY;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const size_t k_token = k_start + j;
-            const size_t q_token = q_start + r;
-            if (k_token >= seg_start && k_token <= q_token && k_token < seg_end && q_token < seg_end) {
-                const float score = s_S[warp][r * 16 + j] * LFM2_ATTN_SCALE;
-                if (score > m_curr) m_curr = score;
-            }
-        }
-
-        const float m_new = fmaxf(M_run, m_curr);
-        const float alpha = (M_run == -INFINITY) ? 0.0f : __expf(M_run - m_new);
-        float l_curr = 0.0f;
-
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const size_t k_token = k_start + j;
-            const size_t q_token = q_start + r;
-            float p = 0.0f;
-            if (k_token >= seg_start && k_token <= q_token && k_token < seg_end && q_token < seg_end && m_curr != -INFINITY) {
-                p = __expf(s_S[warp][r * 16 + j] * LFM2_ATTN_SCALE - m_new);
-            }
-            if (d_half == 0) {
-                s_P[warp][r * 16 + j] = __float2bfloat16_rn(p);
-            }
-            l_curr += p;
-        }
-
-        L_run = L_run * alpha + l_curr;
-        M_run = m_new;
-
-        #pragma unroll
-        for (int d = 0; d < 32; ++d) {
-            O_acc[d] *= alpha;
-        }
-
-        __syncwarp();
-
-        fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> p_frag;
-        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, row_major> v_frag;
-        load_matrix_sync(p_frag, &s_P[warp][0], 16);
-
-        #pragma unroll
-        for (int d_tile = 0; d_tile < 4; ++d_tile) {
-            fragment<accumulator, 16, 16, 16, float> o_frag;
-            fill_fragment(o_frag, 0.0f);
-            load_matrix_sync(v_frag, &s_V[d_tile * 16], LFM2_HEAD_DIM);
-            mma_sync(o_frag, p_frag, v_frag, o_frag);
-            store_matrix_sync(&s_O_tile[warp][0], o_frag, 16, mem_row_major);
-            __syncwarp();
-
-            #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                const int global_d = d_tile * 16 + d;
-                if (global_d >= (int)d_base && global_d < (int)d_base + 32) {
-                    const int local_idx = global_d - (int)d_base;
-                    O_acc[local_idx] += s_O_tile[warp][r * 16 + d];
+        for (uint32_t sub = 0U; sub < 2U; ++sub) {
+            const size_t sub_start = k_base + static_cast<size_t>(sub) * 16U;
+            const size_t dst_elem = (static_cast<size_t>(sub) * 16U + t_local) * LFM2_HEAD_DIM + d_vec * 8U;
+            if (sub_start < kv_len) {
+                const size_t logical_page = sub_start / PAGE_SIZE;
+                const size_t page_sub_offset = sub_start % PAGE_SIZE;
+                const size_t phys_page = (logical_page < block_table_stride)
+                    ? static_cast<size_t>(token_block_table[logical_page])
+                    : num_pages;
+                const size_t k_pos = sub_start + t_local;
+                if (phys_page < num_pages && k_pos < kv_len) {
+                    const size_t vec_idx =
+                        (phys_page * LFM2_NUM_KV_HEADS + kv_head) * PAGE_SIZE + page_sub_offset + t_local;
+                    const float ks = key_scales[vec_idx];
+                    const float vs = value_scales[vec_idx];
+                    const size_t src_elem = vec_idx * LFM2_HEAD_DIM + d_vec * 8U;
+                    #pragma unroll
+                    for (uint32_t j = 0U; j < 8U; ++j) {
+                        const float kv = __half2float(
+                            __nv_cvt_fp8_to_halfraw(key_cache_fp8[src_elem + j], __NV_E4M3)
+                        ) * ks;
+                        const float vv = __half2float(
+                            __nv_cvt_fp8_to_halfraw(value_cache_fp8[src_elem + j], __NV_E4M3)
+                        ) * vs;
+                        smem.qkv.kv.s_K[dst_elem + j] = __float2bfloat16_rn(kv);
+                        smem.qkv.kv.s_V[dst_elem + j] = __float2bfloat16_rn(vv);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t j = 0U; j < 8U; ++j) {
+                        smem.qkv.kv.s_K[dst_elem + j] = __float2bfloat16_rn(0.0f);
+                        smem.qkv.kv.s_V[dst_elem + j] = __float2bfloat16_rn(0.0f);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    smem.qkv.kv.s_K[dst_elem + j] = __float2bfloat16_rn(0.0f);
+                    smem.qkv.kv.s_V[dst_elem + j] = __float2bfloat16_rn(0.0f);
                 }
             }
-            __syncwarp();
         }
+        __syncthreads();
 
+        const bool full_causal =
+            (k_base + FLASH_TILE_K <= q_pos_start) && (k_base + FLASH_TILE_K <= kv_len);
+        flash_wmma_tile32_step(
+            smem, q_frag, O_acc, M_run, L_run,
+            warp, r, d_half, d_base,
+            k_base, q_pos, kv_len, q_valid, full_causal
+        );
         __syncthreads();
     }
 
-    if (q_start + r < seg_end && q_start + r < total_tokens) {
-        const size_t q_token = q_start + r;
-        const uint32_t q_head = kv_head * LFM2_Q_PER_KV + warp;
-        const size_t out_base = (q_token * LFM2_NUM_Q_HEADS + q_head) * LFM2_HEAD_DIM + d_base;
-        const float inv_L = (L_run > 0.0f) ? (1.0f / L_run) : 0.0f;
-        #pragma unroll
-        for (int d = 0; d < 32; ++d) {
-            output[out_base + d] = __float2bfloat16_rn(O_acc[d] * inv_L);
-        }
+    if (q_valid) {
+        flash_store_output_vec(
+            output, O_acc, L_run, q_tok_start + r, kv_head * LFM2_Q_PER_KV + warp, d_base
+        );
     }
+}
+
+extern "C" __global__
+__launch_bounds__(ATTENTION_FLASH_BLOCK_SIZE)
+void paged_hybrid_ragged_gqa_lfm2_bf16_flash_ps16(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ key_cache,
+    const __nv_bfloat16* __restrict__ value_cache,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_segments,
+    size_t total_tokens,
+    size_t num_pages,
+    size_t block_table_stride
+) {
+    paged_hybrid_ragged_gqa_lfm2_bf16_flash_body<16>(
+        query, key_cache, value_cache, block_table, request_slots, position_ids,
+        segment_offsets, output, num_segments, total_tokens, num_pages, block_table_stride
+    );
+}
+
+extern "C" __global__
+__launch_bounds__(ATTENTION_FLASH_BLOCK_SIZE)
+void paged_hybrid_ragged_gqa_lfm2_bf16_flash_ps32(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ key_cache,
+    const __nv_bfloat16* __restrict__ value_cache,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_segments,
+    size_t total_tokens,
+    size_t num_pages,
+    size_t block_table_stride
+) {
+    paged_hybrid_ragged_gqa_lfm2_bf16_flash_body<32>(
+        query, key_cache, value_cache, block_table, request_slots, position_ids,
+        segment_offsets, output, num_segments, total_tokens, num_pages, block_table_stride
+    );
+}
+
+extern "C" __global__
+__launch_bounds__(ATTENTION_FLASH_BLOCK_SIZE)
+void paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_ps16(
+    const __nv_bfloat16* __restrict__ query,
+    const uint8_t* __restrict__ key_cache_fp8,
+    const uint8_t* __restrict__ value_cache_fp8,
+    const float* __restrict__ key_scales,
+    const float* __restrict__ value_scales,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_segments,
+    size_t total_tokens,
+    size_t num_pages,
+    size_t block_table_stride
+) {
+    paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_body<16>(
+        query, key_cache_fp8, value_cache_fp8, key_scales, value_scales,
+        block_table, request_slots, position_ids, segment_offsets, output,
+        num_segments, total_tokens, num_pages, block_table_stride
+    );
+}
+
+extern "C" __global__
+__launch_bounds__(ATTENTION_FLASH_BLOCK_SIZE)
+void paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_ps32(
+    const __nv_bfloat16* __restrict__ query,
+    const uint8_t* __restrict__ key_cache_fp8,
+    const uint8_t* __restrict__ value_cache_fp8,
+    const float* __restrict__ key_scales,
+    const float* __restrict__ value_scales,
+    const uint32_t* __restrict__ block_table,
+    const uint32_t* __restrict__ request_slots,
+    const uint32_t* __restrict__ position_ids,
+    const uint32_t* __restrict__ segment_offsets,
+    __nv_bfloat16* __restrict__ output,
+    size_t num_segments,
+    size_t total_tokens,
+    size_t num_pages,
+    size_t block_table_stride
+) {
+    paged_hybrid_ragged_gqa_lfm2_fp8_e4m3_flash_body<32>(
+        query, key_cache_fp8, value_cache_fp8, key_scales, value_scales,
+        block_table, request_slots, position_ids, segment_offsets, output,
+        num_segments, total_tokens, num_pages, block_table_stride
+    );
 }
 
 

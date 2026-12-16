@@ -82,6 +82,7 @@ pub(crate) fn fused_paged_attention_decode_lfm2_bf16_into(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn fused_ragged_paged_attention_decode_lfm2_bf16(
     runtime: &CudaRuntime,
     input: FusedRaggedAttentionInput<'_>,

@@ -96,6 +96,7 @@ fn prefill_cache(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase: crate::precision::ExecutionPhase::PurePrefill,
         },
     )?;
     Ok(cache)
@@ -169,6 +170,7 @@ fn warm_decode_path(runtime: &CudaRuntime, model: &Lfm2Model) -> Result<()> {
         segment_offsets: &segment_offsets,
         segment_slots: &segment_slots,
         output_rows: &output_rows,
+        execution_phase: crate::precision::ExecutionPhase::PureDecode,
     };
     ensure!(
         executor.eligible(&input),
@@ -207,6 +209,7 @@ fn run_decode_pass(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase: crate::precision::ExecutionPhase::PureDecode,
         };
         ensure!(
             executor.eligible(&input),

@@ -32,6 +32,7 @@ pub struct GpuMemoryBudget {
     pub conv_state_bytes: usize,
     pub conv_checkpoint_bytes: usize,
     pub decode_executor_bytes: usize,
+    pub prefill_workspace_bytes: usize,
     pub sampling_workspace_bytes: usize,
     pub gpu_batch_metadata_bytes: usize,
     pub temp_pool_budget_bytes: usize,
@@ -79,6 +80,9 @@ pub struct AdmissionDiagnostics {
     pub regime_scale_bits: [AtomicU64; crate::scheduler::DecodeRegime::COUNT],
     pub regime_samples: [AtomicU64; crate::scheduler::DecodeRegime::COUNT],
     pub regime_mean_err_bits: [AtomicU64; crate::scheduler::DecodeRegime::COUNT],
+    pub prefill_regime_scale_bits: [AtomicU64; crate::scheduler::PrefillRegime::COUNT],
+    pub prefill_regime_samples: [AtomicU64; crate::scheduler::PrefillRegime::COUNT],
+    pub prefill_regime_mean_err_bits: [AtomicU64; crate::scheduler::PrefillRegime::COUNT],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +146,9 @@ impl AdmissionDiagnostics {
             regime_scale_bits: std::array::from_fn(|_| AtomicU64::new(one_bits)),
             regime_samples: std::array::from_fn(|_| AtomicU64::new(0)),
             regime_mean_err_bits: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefill_regime_scale_bits: std::array::from_fn(|_| AtomicU64::new(one_bits)),
+            prefill_regime_samples: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefill_regime_mean_err_bits: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -162,13 +169,29 @@ impl AdmissionDiagnostics {
             "long_high_batch",
             "large_batch_short",
         ];
-        let mut regime_calibration = Vec::with_capacity(names.len());
+        let mut regime_calibration =
+            Vec::with_capacity(names.len() + crate::scheduler::PrefillRegime::COUNT);
         for (i, name) in names.iter().enumerate() {
             let samples = self.regime_samples[i].load(Ordering::Relaxed);
             let scale = f64::from_bits(self.regime_scale_bits[i].load(Ordering::Relaxed));
             let err = f64::from_bits(self.regime_mean_err_bits[i].load(Ordering::Relaxed));
             regime_calibration.push(RegimeCalibrationSnapshot {
                 regime: name,
+                scale,
+                samples,
+                mean_abs_err_ms: (samples > 0).then_some(err),
+            });
+        }
+        for regime in [
+            crate::scheduler::PrefillRegime::PurePrefill,
+            crate::scheduler::PrefillRegime::MixedPrefillDecode,
+        ] {
+            let i = regime as usize;
+            let samples = self.prefill_regime_samples[i].load(Ordering::Relaxed);
+            let scale = f64::from_bits(self.prefill_regime_scale_bits[i].load(Ordering::Relaxed));
+            let err = f64::from_bits(self.prefill_regime_mean_err_bits[i].load(Ordering::Relaxed));
+            regime_calibration.push(RegimeCalibrationSnapshot {
+                regime: regime.name(),
                 scale,
                 samples,
                 mean_abs_err_ms: (samples > 0).then_some(err),
@@ -444,6 +467,7 @@ impl Engine {
         );
         let model_cfg = self.model.config();
         let mut config = ContinuousEngineConfig::from_cost_model(cost_model)?;
+        config.scheduler.prefill_precision = self.prefill_precision_mode();
         config.maximum_sequence_tokens = config
             .maximum_sequence_tokens
             .min(model_cfg.max_position_embeddings);
@@ -473,6 +497,8 @@ impl Engine {
         )?;
         let decode_executor_bytes =
             crate::model::DecodeExecutor::required_bytes(model_cfg, config.maximum_request_slots)?;
+        let prefill_workspace_bytes =
+            crate::model::PrefillWorkspace::required_bytes(model_cfg, config.maximum_batch_tokens)?;
         let sampling_workspace_bytes = crate::ops::SamplingWorkspace::required_bytes(
             config.maximum_request_slots + 1,
             model_cfg.vocab_size,
@@ -490,6 +516,7 @@ impl Engine {
         let reserved_non_kv_bytes = conv_state_bytes
             .saturating_add(conv_checkpoint_bytes)
             .saturating_add(decode_executor_bytes)
+            .saturating_add(prefill_workspace_bytes)
             .saturating_add(sampling_workspace_bytes)
             .saturating_add(gpu_batch_metadata_bytes)
             .saturating_add(temp_pool_budget_bytes)
@@ -549,6 +576,7 @@ impl Engine {
             conv_state_bytes,
             conv_checkpoint_bytes,
             decode_executor_bytes,
+            prefill_workspace_bytes,
             sampling_workspace_bytes,
             gpu_batch_metadata_bytes,
             temp_pool_budget_bytes,
@@ -617,6 +645,7 @@ fn warm_serving_path(
             segment_offsets: &segment_offsets,
             segment_slots: &segment_slots,
             output_rows: &output_rows,
+            execution_phase: crate::precision::ExecutionPhase::MixedPrefillDecode,
         },
     )?;
     let sampled = ops::argmax_rows_bf16(&engine.runtime, &logits)?;
@@ -809,7 +838,10 @@ mod tests {
     #[test]
     fn admission_diagnostics_default_initializes_unit_regime_scales() {
         let snap = AdmissionDiagnostics::default().snapshot();
-        assert_eq!(snap.regime_calibration.len(), 4);
+        assert_eq!(
+            snap.regime_calibration.len(),
+            crate::scheduler::DecodeRegime::COUNT + crate::scheduler::PrefillRegime::COUNT
+        );
         for entry in &snap.regime_calibration {
             assert_eq!(entry.scale, 1.0);
             assert_eq!(entry.samples, 0);

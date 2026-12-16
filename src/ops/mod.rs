@@ -31,25 +31,34 @@ mod splitk_policy;
 
 #[cfg(test)]
 pub(crate) use attention::paged_attention_lfm2_bf16_sync;
-pub(crate) use attention::{HybridRaggedAttentionInput, hybrid_ragged_attention_lfm2_bf16};
+pub(crate) use attention::{
+    HybridRaggedAttentionInput, PagedHybridFlashAttentionInput, hybrid_ragged_attention_lfm2_bf16,
+    paged_hybrid_ragged_flash_attention_lfm2_bf16_into,
+};
 pub use attention::{prefill_attention_lfm2_bf16, segmented_prefill_attention_lfm2_bf16};
+#[cfg(test)]
+pub(crate) use attention_async_fast::paged_ragged_attention_fast_lfm2_bf16;
 pub(crate) use attention_async_fast::{
     FastRaggedAttentionInput, paged_attention_fast_lfm2_bf16, paged_attention_splitk_lfm2_bf16,
-    paged_ragged_attention_fast_lfm2_bf16, paged_ragged_attention_fast_lfm2_bf16_into,
-    paged_ragged_attention_splitk_lfm2_bf16_into, splitk_workspace_elements,
+    paged_ragged_attention_fast_lfm2_bf16_into, paged_ragged_attention_splitk_lfm2_bf16_into,
+    splitk_workspace_elements,
 };
+#[cfg(test)]
+pub(crate) use attention_fused::fused_ragged_paged_attention_decode_lfm2_bf16;
 pub(crate) use attention_fused::{
     FusedAttentionInput, FusedPagedAttentionInput, FusedRaggedAttentionInput,
-    fused_paged_attention_decode_lfm2_bf16, fused_ragged_paged_attention_decode_lfm2_bf16,
-    fused_ragged_paged_attention_decode_lfm2_bf16_into,
+    fused_paged_attention_decode_lfm2_bf16, fused_ragged_paged_attention_decode_lfm2_bf16_into,
 };
 pub use embedding::embedding_bf16;
 pub(crate) use embedding::embedding_bf16_into;
 pub use gather::gather_rows_bf16;
+pub(crate) use gather::gather_rows_bf16_into;
 pub use linear::{linear_bf16, linear_last_row_bf16};
 pub(crate) use linear::{
-    linear_bf16_into, linear_fp8_e4m3, linear_fp8_e4m3_from_fp8, linear_last_row_fp8_e4m3,
-    quantize_weight_e4m3,
+    linear_bf16_into, linear_fp8_e4m3, linear_fp8_e4m3_dynamic, linear_fp8_e4m3_dynamic_into,
+    linear_fp8_e4m3_from_fp8, linear_fp8_e4m3_from_fp8_into, linear_fp8_e4m3_into,
+    linear_last_row_fp8_e4m3, linear_mxfp8_block32, linear_mxfp8_block32_into,
+    linear_mxfp8_prequantized_into, quantize_weight_e4m3, quantize_weight_mxfp8_block32,
 };
 pub(crate) use mok_dispatch::should_use_mok_one_kernel;
 pub(crate) use qk_postprocess::{
@@ -73,5 +82,6 @@ pub use short_conv::{
 pub use silu_mul::silu_mul_packed_bf16;
 pub(crate) use silu_mul::{
     silu_mul_packed_bf16_into, silu_mul_packed_bf16_to_e4m3, silu_mul_packed_bf16_to_e4m3_into,
+    silu_mul_packed_bf16_to_mxfp8_vec32_into,
 };
 pub(crate) use splitk_policy::splitk_decode_splits;

@@ -25,7 +25,7 @@ use attention::AttentionKernels;
 pub(crate) use attention::RaggedAttentionLaunch;
 pub(crate) use attention::{
     HybridAttentionFp8Launch, HybridAttentionLaunch, PagedAttentionLaunch,
-    SegmentedFlashPrefillLaunch,
+    PagedHybridFlashFp8Launch, PagedHybridFlashLaunch, SegmentedFlashPrefillLaunch,
 };
 use attention_async_fast::AsyncAttentionFastKernels;
 pub(crate) use attention_async_fast::{
@@ -40,6 +40,8 @@ pub(crate) use attention_fused::{
 use embedding::EmbeddingKernels;
 pub(crate) use embedding::EmbeddingLaunch;
 use fp8_quantize::Fp8QuantizeKernels;
+#[allow(unused_imports)]
+pub(crate) use fp8_quantize::mxfp8_scale_storage_len;
 use gather::GatherKernels;
 pub(crate) use gather::GatherLaunch;
 use kernel_set::KernelSet;

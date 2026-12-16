@@ -198,6 +198,7 @@ fn bench_ragged_flash_production_abba() -> Result<()> {
                     segment_offsets: &segment_offsets,
                     segment_slots: &segment_slots,
                     output_rows: &output_rows,
+                    execution_phase: crate::precision::ExecutionPhase::PurePrefill,
                 },
             )?
         };
@@ -222,6 +223,7 @@ fn bench_ragged_flash_production_abba() -> Result<()> {
                     segment_offsets: &segment_offsets,
                     segment_slots: &segment_slots,
                     output_rows: &output_rows,
+                    execution_phase: crate::precision::ExecutionPhase::PurePrefill,
                 },
             )?
         };
@@ -294,6 +296,7 @@ fn bench_ragged_flash_production_abba() -> Result<()> {
                         segment_offsets: &segment_offsets,
                         segment_slots: &segment_slots,
                         output_rows: &output_rows,
+                        execution_phase: crate::precision::ExecutionPhase::PurePrefill,
                     },
                 )?;
                 Ok(())
@@ -315,6 +318,7 @@ fn bench_ragged_flash_production_abba() -> Result<()> {
                         segment_offsets: &segment_offsets,
                         segment_slots: &segment_slots,
                         output_rows: &output_rows,
+                        execution_phase: crate::precision::ExecutionPhase::PurePrefill,
                     },
                 )?;
                 Ok(())

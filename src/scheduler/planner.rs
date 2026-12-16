@@ -1,6 +1,8 @@
 use anyhow::{Result, ensure};
 
-use super::{HardwareCostModel, RequestPhase, RequestSlotId, RequestSlots};
+use crate::precision::PrefillPrecisionMode;
+
+use super::{HardwareCostModel, PrefillStepFeatures, RequestPhase, RequestSlotId, RequestSlots};
 
 const DECODE_TAIL_CONTEXT_THRESHOLD: usize = 1536;
 const DECODE_TAIL_QUEUE_THRESHOLD: usize = 24;
@@ -11,6 +13,7 @@ pub struct SchedulerConfig {
     pub ttft_slo_us: u64,
     pub tpot_slo_us: u64,
     pub fp8_decode: bool,
+    pub prefill_precision: PrefillPrecisionMode,
     pub maximum_prefill_tokens: usize,
 }
 
@@ -21,6 +24,7 @@ impl Default for SchedulerConfig {
             ttft_slo_us: 400_000,
             tpot_slo_us: 50_000,
             fp8_decode: true,
+            prefill_precision: PrefillPrecisionMode::Bf16,
             maximum_prefill_tokens: 512,
         }
     }
@@ -62,6 +66,26 @@ impl DecodeRegime {
     }
 }
 
+/// Separate online EWMA calibration regimes for prefill and mixed execution (M35.4).
+/// Strictly isolated from `DecodeRegime` so pure decode calibration is never contaminated
+/// by prefill or mixed-workload steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillRegime {
+    PurePrefill = 0,
+    MixedPrefillDecode = 1,
+}
+
+impl PrefillRegime {
+    pub const COUNT: usize = 2;
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PurePrefill => "pure_prefill",
+            Self::MixedPrefillDecode => "mixed_prefill_decode",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct BatchPlan {
     work: Vec<ScheduledWork>,
@@ -69,6 +93,7 @@ pub struct BatchPlan {
     pub decode_count: usize,
     pub prefill_tokens: usize,
     pub decode_regime: DecodeRegime,
+    pub prefill_regime: Option<PrefillRegime>,
 }
 
 impl BatchPlan {
@@ -79,6 +104,7 @@ impl BatchPlan {
             decode_count: 0,
             prefill_tokens: 0,
             decode_regime: DecodeRegime::ShortInteractive,
+            prefill_regime: None,
         }
     }
 
@@ -95,6 +121,9 @@ pub struct Scheduler {
     regime_scales: [f64; DecodeRegime::COUNT],
     regime_samples: [u64; DecodeRegime::COUNT],
     regime_abs_err_ms: [f64; DecodeRegime::COUNT],
+    prefill_regime_scales: [f64; PrefillRegime::COUNT],
+    prefill_regime_samples: [u64; PrefillRegime::COUNT],
+    prefill_regime_abs_err_ms: [f64; PrefillRegime::COUNT],
 }
 
 impl Scheduler {
@@ -112,6 +141,9 @@ impl Scheduler {
             regime_scales: [1.0; DecodeRegime::COUNT],
             regime_samples: [0; DecodeRegime::COUNT],
             regime_abs_err_ms: [0.0; DecodeRegime::COUNT],
+            prefill_regime_scales: [1.0; PrefillRegime::COUNT],
+            prefill_regime_samples: [0; PrefillRegime::COUNT],
+            prefill_regime_abs_err_ms: [0.0; PrefillRegime::COUNT],
         })
     }
 
@@ -141,18 +173,56 @@ impl Scheduler {
         self.regime_abs_err_ms[idx] += (predicted_ms - observed_gpu_ms).abs();
     }
 
+    /// Updates bounded online EWMA latency calibration for pure-prefill or mixed steps,
+    /// kept strictly separate from pure-decode calibration (M35.4).
+    pub fn observe_prefill_step_latency(
+        &mut self,
+        regime: PrefillRegime,
+        predicted_ms: f64,
+        observed_gpu_ms: f64,
+    ) {
+        if !predicted_ms.is_finite()
+            || !observed_gpu_ms.is_finite()
+            || predicted_ms <= 0.1
+            || observed_gpu_ms <= 0.0
+        {
+            return;
+        }
+        let idx = regime as usize;
+        let ratio = (observed_gpu_ms / predicted_ms).clamp(0.5, 2.0);
+        const ALPHA: f64 = 0.12;
+        self.prefill_regime_scales[idx] =
+            (self.prefill_regime_scales[idx] * ((1.0 - ALPHA) + ALPHA * ratio)).clamp(0.5, 2.0);
+        self.prefill_regime_samples[idx] = self.prefill_regime_samples[idx].saturating_add(1);
+        self.prefill_regime_abs_err_ms[idx] += (predicted_ms - observed_gpu_ms).abs();
+    }
+
     pub fn online_latency_scale(&self, regime: DecodeRegime) -> f64 {
         self.regime_scales[regime as usize]
+    }
+
+    pub fn online_prefill_latency_scale(&self, regime: PrefillRegime) -> f64 {
+        self.prefill_regime_scales[regime as usize]
     }
 
     pub fn regime_samples(&self, regime: DecodeRegime) -> u64 {
         self.regime_samples[regime as usize]
     }
 
+    pub fn prefill_regime_samples(&self, regime: PrefillRegime) -> u64 {
+        self.prefill_regime_samples[regime as usize]
+    }
+
     pub fn mean_prediction_error_ms(&self, regime: DecodeRegime) -> Option<f64> {
         let idx = regime as usize;
         (self.regime_samples[idx] > 0)
             .then(|| self.regime_abs_err_ms[idx] / self.regime_samples[idx] as f64)
+    }
+
+    pub fn mean_prefill_prediction_error_ms(&self, regime: PrefillRegime) -> Option<f64> {
+        let idx = regime as usize;
+        (self.prefill_regime_samples[idx] > 0)
+            .then(|| self.prefill_regime_abs_err_ms[idx] / self.prefill_regime_samples[idx] as f64)
     }
 
     /// Computes effective context for heterogeneous decode batches (75% mean
@@ -175,10 +245,12 @@ impl Scheduler {
         self.plan.predicted_ms = 0.0;
         self.plan.decode_count = 0;
         self.plan.prefill_tokens = 0;
+        self.plan.prefill_regime = None;
         self.prefill_order.clear();
 
         let mut maximum_context = 1usize;
         let mut total_attended_tokens = 0usize;
+        let mut tightest_decode_headroom_us = u64::MAX;
         for (index, request) in requests.entries().iter().enumerate() {
             if request.phase == RequestPhase::Decoding {
                 self.plan.work.push(ScheduledWork::Decode {
@@ -187,6 +259,8 @@ impl Scheduler {
                 let len = request.tokens().len();
                 maximum_context = maximum_context.max(len);
                 total_attended_tokens = total_attended_tokens.saturating_add(len);
+                tightest_decode_headroom_us = tightest_decode_headroom_us
+                    .min(request.next_token_deadline_us.saturating_sub(now_us));
             }
         }
         self.plan.work.sort_unstable_by_key(|work| match work {
@@ -290,6 +364,78 @@ impl Scheduler {
             return &self.plan;
         }
 
+        let decode_count = self.plan.decode_count;
+        let prefill_regime = if decode_count == 0 {
+            PrefillRegime::PurePrefill
+        } else {
+            PrefillRegime::MixedPrefillDecode
+        };
+        let prefill_scale = self.prefill_regime_scales[prefill_regime as usize];
+        // Deadline-aware step budget:
+        // - When active decodes are present, bound total mixed step latency by both
+        //   `step_budget_ms` and the tightest decode deadline headroom (leaving 3 ms safety
+        //   margin for D2H + host jitter) so TPOT SLO is never compromised.
+        // - When no decodes are active, allow a single max-chunk prefill step (up to 55 ms,
+        //   bounded by `maximum_prefill_tokens`) so deep chunks (e.g. c=1024+q=512 at 45.7 ms)
+        //   are not artificially fragmented when no decode is waiting.
+        let step_cap_ms = if decode_count > 0 {
+            let tpot_cap = (self.config.tpot_slo_us as f64 / 1000.0 - 3.0).max(decode_ms);
+            let deadline_cap = if tightest_decode_headroom_us < u64::MAX {
+                (tightest_decode_headroom_us as f64 / 1000.0 - 3.0).max(decode_ms)
+            } else {
+                tpot_cap
+            };
+            self.config.step_budget_ms.min(tpot_cap).min(deadline_cap)
+        } else {
+            self.config.step_budget_ms
+        };
+        if decode_count > 0 && step_cap_ms <= decode_ms {
+            return &self.plan;
+        }
+        let single_pure_prefill_cap_ms = if decode_count == 0 {
+            self.config.step_budget_ms.max(55.0)
+        } else {
+            step_cap_ms
+        };
+
+        let mut scheduled_pairs: u64 = if decode_count > 0 {
+            total_attended_tokens as u64
+        } else {
+            0
+        };
+        let mut scheduled_segments: usize = decode_count;
+        let mut scheduled_max_seg: usize = usize::from(decode_count > 0);
+        let mut scheduled_emits: bool = decode_count > 0;
+        let mut scheduled_predicted_ms = decode_ms;
+
+        let eval_step_ms = |cand_q: usize,
+                            cand_prefix: usize,
+                            cand_emits: bool,
+                            cur_prefill: usize,
+                            cur_pairs: u64,
+                            cur_segs: usize,
+                            cur_max_seg: usize,
+                            cur_emits: bool|
+         -> f64 {
+            let new_pairs = cur_pairs.saturating_add(PrefillStepFeatures::segment_attention_pairs(
+                cand_prefix,
+                cand_q,
+            ));
+            let features = PrefillStepFeatures {
+                total_new_tokens: decode_count
+                    .saturating_add(cur_prefill)
+                    .saturating_add(cand_q),
+                num_segments: cur_segs.saturating_add(1),
+                attention_pairs: new_pairs,
+                max_segment_tokens: cur_max_seg.max(cand_q),
+                decode_count,
+                decode_context_sum: total_attended_tokens,
+                emits_logits: cur_emits || cand_emits,
+                precision: self.config.prefill_precision,
+            };
+            (self.cost.predict_prefill_step_ms(&features) * prefill_scale).max(decode_ms)
+        };
+
         for &(_, slot) in &self.prefill_order {
             if self.plan.prefill_tokens >= self.config.maximum_prefill_tokens {
                 break;
@@ -297,7 +443,8 @@ impl Scheduler {
             let Ok(request) = requests.get(slot) else {
                 continue;
             };
-            let remaining = request.prompt_len.saturating_sub(request.prefilled).min(
+            let full_remaining = request.prompt_len.saturating_sub(request.prefilled);
+            let remaining = full_remaining.min(
                 self.config
                     .maximum_prefill_tokens
                     .saturating_sub(self.plan.prefill_tokens),
@@ -305,32 +452,133 @@ impl Scheduler {
             if remaining == 0 {
                 continue;
             }
+            let budget_for_this = if self.plan.prefill_tokens == 0 && decode_count == 0 {
+                single_pure_prefill_cap_ms
+            } else {
+                step_cap_ms
+            };
 
-            let mut chunk = 0usize;
-            for candidate in [512usize, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
-                if candidate > remaining {
-                    continue;
+            // Adaptive non-pow2 chunk selection (M35.3):
+            // 1. Try exact `remaining` first (no forced power-of-2 fragmentation!).
+            // 2. When splitting (`q < full_remaining`), align to `page_size` (16-tok) boundaries
+            //    to preserve radix prefix-cache checkpoints, and when `decode_count > 0` check
+            //    128-row Tensor Core GEMM wave alignment so a small spill (e.g. 512+8=520) does
+            //    not pay a +5.5..11.5 ms wave-quantization cliff.
+            let mut chosen_chunk = 0usize;
+            let mut chosen_ms = 0.0f64;
+
+            let fits_budget = |cand_q: usize| -> Option<f64> {
+                if cand_q == 0 || cand_q > remaining {
+                    return None;
                 }
-                let total_prefill = self.plan.prefill_tokens.saturating_add(candidate);
-                if self.cost.predict_prefill_ms(total_prefill) <= remaining_budget {
-                    chunk = candidate;
-                    break;
+                let cand_emits = cand_q == full_remaining;
+                let pred = eval_step_ms(
+                    cand_q,
+                    request.prefilled,
+                    cand_emits,
+                    self.plan.prefill_tokens,
+                    scheduled_pairs,
+                    scheduled_segments,
+                    scheduled_max_seg,
+                    scheduled_emits,
+                );
+                (pred <= budget_for_this).then_some(pred)
+            };
+
+            let total_if_remaining = decode_count
+                .saturating_add(self.plan.prefill_tokens)
+                .saturating_add(remaining);
+            let wave_rem = total_if_remaining % 128;
+            // In mixed steps, if splitting a long prompt and `total_if_remaining` barely spills
+            // over a 128-row GEMM tile, try the page-aligned wave-fitting chunk first!
+            let prefer_wave_aligned = decode_count > 0
+                && remaining < full_remaining
+                && total_if_remaining > 128
+                && wave_rem > 0
+                && wave_rem <= 32;
+            if prefer_wave_aligned {
+                let target = remaining.saturating_sub(wave_rem);
+                let aligned = (target / page_size.max(1)) * page_size.max(1);
+                if let Some(pred) = fits_budget(aligned) {
+                    chosen_chunk = aligned;
+                    chosen_ms = pred;
                 }
             }
-            if chunk == 0 {
-                break;
+            if chosen_chunk == 0 {
+                if let Some(pred) = fits_budget(remaining) {
+                    chosen_chunk = remaining;
+                    chosen_ms = pred;
+                } else {
+                    // Step down by `page_size` multiples from `remaining` to find the largest
+                    // page-aligned chunk fitting inside `budget_for_this`.
+                    let mut q = (remaining / page_size.max(1)) * page_size.max(1);
+                    if q == remaining {
+                        q = q.saturating_sub(page_size.max(1));
+                    }
+                    while q >= page_size.max(1) {
+                        if let Some(pred) = fits_budget(q) {
+                            chosen_chunk = q;
+                            chosen_ms = pred;
+                            break;
+                        }
+                        q = q.saturating_sub(page_size.max(1));
+                    }
+                    // Only consider sub-page chunks if the entire remaining prompt is < page_size
+                    // (or if there are no active decodes and we must make forward progress).
+                    if chosen_chunk == 0 && (remaining < page_size || decode_count == 0) {
+                        for &small in &[8usize, 4, 2, 1] {
+                            if small < remaining
+                                && let Some(pred) = fits_budget(small)
+                            {
+                                chosen_chunk = small;
+                                chosen_ms = pred;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if chosen_chunk == 0 {
+                // If no decode is active and no prefill has been scheduled yet, always make
+                // forward progress with at least 1 page (or `remaining`) to guarantee
+                // starvation freedom even if online scale is temporarily inflated.
+                if decode_count == 0 && self.plan.prefill_tokens == 0 {
+                    let fallback_q = remaining.min(page_size.max(1));
+                    let cand_emits = fallback_q == full_remaining;
+                    chosen_chunk = fallback_q;
+                    chosen_ms = eval_step_ms(
+                        fallback_q,
+                        request.prefilled,
+                        cand_emits,
+                        0,
+                        scheduled_pairs,
+                        scheduled_segments,
+                        scheduled_max_seg,
+                        scheduled_emits,
+                    );
+                } else {
+                    break;
+                }
             }
 
             self.plan.work.push(ScheduledWork::Prefill {
                 slot,
-                tokens: chunk,
+                tokens: chosen_chunk,
             });
-            self.plan.prefill_tokens = self.plan.prefill_tokens.saturating_add(chunk);
+            self.plan.prefill_tokens = self.plan.prefill_tokens.saturating_add(chosen_chunk);
+            scheduled_pairs = scheduled_pairs.saturating_add(
+                PrefillStepFeatures::segment_attention_pairs(request.prefilled, chosen_chunk),
+            );
+            scheduled_segments = scheduled_segments.saturating_add(1);
+            scheduled_max_seg = scheduled_max_seg.max(chosen_chunk);
+            scheduled_emits = scheduled_emits || (chosen_chunk == full_remaining);
+            scheduled_predicted_ms = chosen_ms;
         }
 
         if self.plan.prefill_tokens > 0 {
-            self.plan.predicted_ms =
-                decode_ms + self.cost.predict_prefill_ms(self.plan.prefill_tokens);
+            self.plan.predicted_ms = scheduled_predicted_ms;
+            self.plan.prefill_regime = Some(prefill_regime);
         }
         &self.plan
     }
@@ -369,6 +617,7 @@ mod tests {
                 context: 128,
                 milliseconds: 10.0,
             }])?,
+            prefill_model: None,
             interactive_prompt_limit: 2048,
             ttft_slo_ms: 400.0,
             tpot_slo_ms: 50.0,
@@ -585,6 +834,128 @@ mod tests {
                 .mean_prediction_error_ms(DecodeRegime::ShortInteractive)
                 .unwrap()
                 > 0.0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn m35_adaptive_non_pow2_chunking_wave_alignment_and_isolated_prefill_ewma() -> Result<()> {
+        let rtx_decode = CostCurve::new(vec![
+            CostPoint {
+                batch: 1,
+                tokens: 1,
+                context: 128,
+                milliseconds: 5.5,
+            },
+            CostPoint {
+                batch: 16,
+                tokens: 1,
+                context: 128,
+                milliseconds: 7.5,
+            },
+            CostPoint {
+                batch: 1,
+                tokens: 1,
+                context: 2048,
+                milliseconds: 6.5,
+            },
+            CostPoint {
+                batch: 16,
+                tokens: 1,
+                context: 2048,
+                milliseconds: 11.5,
+            },
+        ])?;
+        let mut rtx_cost = cost_model()?;
+        rtx_cost.gpu_name = "NVIDIA GeForce RTX 5060 Laptop GPU".into();
+        rtx_cost.decode_bf16 = rtx_decode.clone();
+        rtx_cost.decode_fp8 = rtx_decode;
+        rtx_cost.prefill_model =
+            Some(crate::scheduler::PrefillCostTable::rtx5060_laptop_m34_default());
+
+        // 1. Non-pow2 final chunk: 289 remaining tokens runs in ONE step (not 256+32+1!).
+        let mut slots = RequestSlots::new(16, 4096)?;
+        let slot = slots.acquire().expect("slot");
+        slots.get_mut(slot)?.initialize(RequestInit::new(
+            1, &[7; 1825], 2048, 0, 400_000, 50_000, 128,
+        ))?;
+        slots.get_mut(slot)?.prefilled = 1536;
+        let mut scheduler = Scheduler::new(16, SchedulerConfig::default(), rtx_cost.clone())?;
+        let plan = scheduler.schedule(&slots, 10_000);
+        assert_eq!(
+            plan.prefill_tokens, 289,
+            "expected exact 289-token final chunk"
+        );
+        assert_eq!(plan.prefill_regime, Some(PrefillRegime::PurePrefill));
+
+        // 2. Mixed wave-alignment: 8 active decodes + 1024-token queued prefill.
+        // Instead of spilling 512+8=520 into a 5th 128-row Tensor Core wave, scheduler packs
+        // page-aligned <= 496 (total <= 504) or fits cleanly inside the 40ms budget.
+        let mut mixed_slots = RequestSlots::new(16, 4096)?;
+        for id in 0..8u64 {
+            let d = mixed_slots.acquire().expect("decode slot");
+            mixed_slots.get_mut(d)?.initialize(RequestInit::new(
+                id + 10,
+                &[3; 512],
+                640,
+                0,
+                400_000,
+                50_000,
+                40,
+            ))?;
+            mixed_slots.get_mut(d)?.phase = RequestPhase::Decoding;
+        }
+        let p = mixed_slots.acquire().expect("prefill slot");
+        mixed_slots.get_mut(p)?.initialize(RequestInit::new(
+            99, &[5; 1024], 1152, 0, 400_000, 50_000, 72,
+        ))?;
+        let mut mixed_sched = Scheduler::new(
+            16,
+            SchedulerConfig {
+                prefill_precision: PrefillPrecisionMode::Mxfp8All,
+                ..SchedulerConfig::default()
+            },
+            rtx_cost,
+        )?;
+        let mixed_plan = mixed_sched.schedule(&mixed_slots, 10_000);
+        assert_eq!(mixed_plan.decode_count, 8);
+        assert_eq!(
+            mixed_plan.prefill_regime,
+            Some(PrefillRegime::MixedPrefillDecode)
+        );
+        // Must pick wave-aligned 496 (total 504 <= 512, page-aligned) instead of 512 (total 520 spill)!
+        assert_eq!(
+            mixed_plan.prefill_tokens, 496,
+            "expected wave-aligned 496-token chunk under 8 decodes, got {}",
+            mixed_plan.prefill_tokens
+        );
+        assert!(mixed_plan.predicted_ms <= 40.0);
+
+        // 3. Separate online EWMA calibration: prefill & mixed converge independently and
+        // never perturb pure decode scales.
+        for _ in 0..45 {
+            let p_pure =
+                40.0 * mixed_sched.online_prefill_latency_scale(PrefillRegime::PurePrefill);
+            mixed_sched.observe_prefill_step_latency(PrefillRegime::PurePrefill, p_pure, 48.0);
+            let p_mix =
+                25.0 * mixed_sched.online_prefill_latency_scale(PrefillRegime::MixedPrefillDecode);
+            mixed_sched.observe_prefill_step_latency(
+                PrefillRegime::MixedPrefillDecode,
+                p_mix,
+                20.0,
+            );
+        }
+        assert!(
+            (mixed_sched.online_prefill_latency_scale(PrefillRegime::PurePrefill) - 1.2).abs()
+                < 0.02
+        );
+        assert!(
+            (mixed_sched.online_prefill_latency_scale(PrefillRegime::MixedPrefillDecode) - 0.8)
+                .abs()
+                < 0.02
+        );
+        assert!(
+            (mixed_sched.online_latency_scale(DecodeRegime::ShortInteractive) - 1.0).abs() < 1e-9
         );
         Ok(())
     }

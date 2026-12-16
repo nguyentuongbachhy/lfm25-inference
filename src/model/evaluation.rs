@@ -45,6 +45,11 @@ impl HiddenCapture {
         );
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn into_points(self) -> BTreeMap<String, Vec<bf16>> {
+        self.points
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
