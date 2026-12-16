@@ -57,8 +57,10 @@ pub use linear::{linear_bf16, linear_last_row_bf16};
 pub(crate) use linear::{
     linear_bf16_into, linear_fp8_e4m3, linear_fp8_e4m3_dynamic, linear_fp8_e4m3_dynamic_into,
     linear_fp8_e4m3_from_fp8, linear_fp8_e4m3_from_fp8_into, linear_fp8_e4m3_into,
-    linear_last_row_fp8_e4m3, linear_mxfp8_block32, linear_mxfp8_block32_into,
-    linear_mxfp8_prequantized_into, quantize_weight_e4m3, quantize_weight_mxfp8_block32,
+    linear_last_row_fp8_e4m3, linear_last_row_w4_asym, linear_mxfp8_block32,
+    linear_mxfp8_block32_into, linear_mxfp8_prequantized_into, linear_w4_asym,
+    linear_w4_asym_dequant_bf16_into, linear_w4_asym_into, quantize_weight_e4m3,
+    quantize_weight_mxfp8_block32, quantize_weight_w4_asym,
 };
 pub(crate) use mok_dispatch::should_use_mok_one_kernel;
 pub(crate) use qk_postprocess::{

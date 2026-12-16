@@ -16,7 +16,7 @@ pub use fp8_analysis::Fp8GemmErrorReport;
 pub(crate) use fp8_analysis::characterize_gemm_site;
 pub(crate) use lfm2::{BatchModelCache, DecodeExecutor, PrefillWorkspace, RaggedBatchInput};
 #[allow(unused_imports)]
-pub use lfm2::{Lfm2Model, SpeculativeCheckpoint};
+pub use lfm2::{Lfm2Model, SpeculativeCheckpoint, W4InstallSummary};
 pub(crate) use prefix::ConvCheckpointPool;
 pub use profile::{DecodeProfileMode, DecodeProfileReport};
 pub(crate) use profile::{ModelProfileRecorder, ProfileRegion, profiled};

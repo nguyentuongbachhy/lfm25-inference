@@ -577,6 +577,168 @@ pub(crate) fn linear_last_row_fp8_e4m3(
     Ok(output)
 }
 
+pub(crate) fn quantize_weight_w4_asym(
+    runtime: &CudaRuntime,
+    weight: &Tensor<bf16>,
+    group_size: usize,
+    use_mse_clip: bool,
+) -> Result<(Tensor<u32>, Tensor<u32>)> {
+    ensure!(weight.rank() == 2, "W4A16 weight must have rank 2");
+    let n = weight.dims()[0];
+    let k = weight.dims()[1];
+    ensure!(
+        n > 0 && k > 0 && k.is_multiple_of(32) && k.is_multiple_of(group_size),
+        "invalid W4A16 weight shape {:?} for group_size={group_size}",
+        weight.dims()
+    );
+    let mut packed = runtime.alloc_uninit::<u32>(Shape::new([n, k / 8]))?;
+    let mut scale_zeros = runtime.alloc_uninit::<u32>(Shape::new([n, k / group_size]))?;
+    unsafe {
+        runtime.kernels().int4_linear().launch_quantize_asym(
+            runtime.stream(),
+            weight.storage(),
+            packed.storage_mut(),
+            scale_zeros.storage_mut(),
+            n,
+            k,
+            group_size,
+            use_mse_clip,
+        )?;
+    }
+    Ok((packed, scale_zeros))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_w4_asym_into(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    packed: &Tensor<u32>,
+    scale_zeros: &Tensor<u32>,
+    n: usize,
+    k: usize,
+    group_size: usize,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
+    ensure!(x.rank() >= 1, "W4A16 linear input must have rank >= 1");
+    let x_k = x.dims()[x.rank() - 1];
+    ensure!(
+        x_k == k,
+        "W4A16 linear K mismatch: input {x_k} vs weight {k}"
+    );
+    let m = x.numel() / k;
+    ensure!(
+        m > 0 && n > 0,
+        "W4A16 linear does not support empty tensors"
+    );
+    let mut output_dims = x.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    output.set_logical_shape(Shape::new(output_dims))?;
+    unsafe {
+        runtime.kernels().int4_linear().launch_linear_asym(
+            runtime.stream(),
+            x.storage(),
+            packed.storage(),
+            scale_zeros.storage(),
+            output.storage_mut(),
+            m,
+            n,
+            k,
+            group_size,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn linear_w4_asym(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    packed: &Tensor<u32>,
+    scale_zeros: &Tensor<u32>,
+    n: usize,
+    k: usize,
+    group_size: usize,
+) -> Result<Tensor<bf16>> {
+    ensure!(x.rank() >= 1, "W4A16 linear input must have rank >= 1");
+    let mut output_dims = x.dims().to_vec();
+    let last = output_dims.len() - 1;
+    output_dims[last] = n;
+    let mut output = runtime.alloc_bf16(Shape::new(output_dims))?;
+    linear_w4_asym_into(
+        runtime,
+        x,
+        packed,
+        scale_zeros,
+        n,
+        k,
+        group_size,
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_w4_asym_dequant_bf16_into(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    packed: &Tensor<u32>,
+    scale_zeros: &Tensor<u32>,
+    n: usize,
+    k: usize,
+    group_size: usize,
+    dequant_scratch: &mut Tensor<bf16>,
+    output: &mut Tensor<bf16>,
+) -> Result<()> {
+    dequant_scratch.set_logical_shape(Shape::new([n, k]))?;
+    unsafe {
+        runtime.kernels().int4_linear().launch_dequant_asym(
+            runtime.stream(),
+            packed.storage(),
+            scale_zeros.storage(),
+            dequant_scratch.storage_mut(),
+            n,
+            k,
+            group_size,
+        )?;
+    }
+    linear_bf16_into(runtime, x, dequant_scratch, output)
+}
+
+pub(crate) fn linear_last_row_w4_asym(
+    runtime: &CudaRuntime,
+    x: &Tensor<bf16>,
+    packed: &Tensor<u32>,
+    scale_zeros: &Tensor<u32>,
+    n: usize,
+    k: usize,
+    group_size: usize,
+) -> Result<Tensor<bf16>> {
+    ensure!(x.rank() == 2, "W4A16 last-row linear expects rank-2 input");
+    let rows = x.dims()[0];
+    let x_k = x.dims()[1];
+    ensure!(rows > 0 && x_k == k, "W4A16 last-row linear shape mismatch");
+    let offset = (rows - 1) * k;
+    let last_row = x
+        .storage()
+        .try_slice(offset..offset + k)
+        .ok_or_else(|| anyhow::anyhow!("W4A16 last-row slice out of bounds"))?;
+    let mut output = runtime.alloc_bf16(Shape::new([1, n]))?;
+    unsafe {
+        runtime.kernels().int4_linear().launch_linear_asym_view(
+            runtime.stream(),
+            &last_row,
+            packed.storage(),
+            scale_zeros.storage(),
+            output.storage_mut(),
+            1,
+            n,
+            k,
+            group_size,
+        )?;
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;

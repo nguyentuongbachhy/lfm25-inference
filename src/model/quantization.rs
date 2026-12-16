@@ -20,6 +20,23 @@ pub(crate) struct Mxfp8LinearWeight {
     pub scales: Arc<Tensor<u8>>,
 }
 
+pub(crate) struct W4AsymLinearWeight {
+    pub packed: Arc<Tensor<u32>>,
+    pub scale_zeros: Arc<Tensor<u32>>,
+    pub n: usize,
+    pub k: usize,
+    pub group_size: usize,
+}
+
+impl W4AsymLinearWeight {
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.packed
+            .numel()
+            .saturating_add(self.scale_zeros.numel())
+            .saturating_mul(std::mem::size_of::<u32>())
+    }
+}
+
 pub(crate) fn policy_from_local_errors(
     report: &Fp8GemmErrorReport,
     name: impl Into<String>,

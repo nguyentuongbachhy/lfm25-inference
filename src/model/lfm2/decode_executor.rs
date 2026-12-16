@@ -38,9 +38,11 @@ struct DecodeGraphKey {
     model_id: u64,
     cache_id: u64,
     fp8_generation: u64,
+    w4_generation: u64,
     batch: usize,
     bucket: DecodeGraphBucket,
     fp8_bank: ActiveFp8Bank,
+    w4_enabled: bool,
     kv_fp8: bool,
     logits_only: bool,
 }
@@ -226,11 +228,39 @@ fn linear_decode_into(
     input: &Tensor<bf16>,
     weight: &LinearWeight,
     fp8_bank: ActiveFp8Bank,
+    w4_enabled: bool,
     fp8_input: &mut Tensor<u8>,
     output: &mut Tensor<bf16>,
 ) -> Result<()> {
+    if w4_enabled && let Some(w4) = weight.w4_asym.as_ref() {
+        return ops::linear_w4_asym_into(
+            runtime,
+            input,
+            &w4.packed,
+            &w4.scale_zeros,
+            w4.n,
+            w4.k,
+            w4.group_size,
+            output,
+        );
+    }
     let Some(fp8) = weight.fp8_for_bank(fp8_bank) else {
-        return ops::linear_bf16_into(runtime, input, &weight.bf16, output);
+        if let Some(bf16_w) = weight.bf16.as_ref() {
+            return ops::linear_bf16_into(runtime, input, bf16_w, output);
+        }
+        if let Some(w4) = weight.w4_asym.as_ref() {
+            return ops::linear_w4_asym_into(
+                runtime,
+                input,
+                &w4.packed,
+                &w4.scale_zeros,
+                w4.n,
+                w4.k,
+                w4.group_size,
+                output,
+            );
+        }
+        anyhow::bail!("LinearWeight has neither BF16 nor W4 storage in DecodeExecutor");
     };
 
     ensure!(
@@ -416,9 +446,11 @@ impl DecodeExecutor {
                 model_id: model.id,
                 cache_id: cache.id,
                 fp8_generation: model.fp8_generation,
+                w4_generation: model.w4_generation,
                 batch: num_tokens,
                 bucket,
                 fp8_bank,
+                w4_enabled: precision.w4_enabled,
                 kv_fp8: cache.kv_precision().is_fp8(),
                 logits_only,
             });
@@ -453,9 +485,11 @@ impl DecodeExecutor {
             model_id: model.id,
             cache_id: cache.id,
             fp8_generation: model.fp8_generation,
+            w4_generation: model.w4_generation,
             batch: 1,
             bucket,
             fp8_bank,
+            w4_enabled: precision.w4_enabled,
             kv_fp8: cache.kv_precision().is_fp8(),
             logits_only: false,
         })
@@ -611,6 +645,7 @@ impl DecodeExecutor {
             } else {
                 ActiveFp8Bank::None
             };
+        let w4_enabled = precision.w4_enabled;
         let splitk_attention_enabled = self.splitk_attention_enabled;
 
         let Self {
@@ -653,6 +688,7 @@ impl DecodeExecutor {
                         normalized,
                         &conv.input,
                         fp8_bank,
+                        w4_enabled,
                         fp8_input,
                         wide,
                     )?;
@@ -670,6 +706,7 @@ impl DecodeExecutor {
                         post_operator,
                         &conv.output,
                         fp8_bank,
+                        w4_enabled,
                         fp8_input,
                         operator_output,
                     )?;
@@ -680,6 +717,7 @@ impl DecodeExecutor {
                         normalized,
                         &attention.query,
                         fp8_bank,
+                        w4_enabled,
                         fp8_input,
                         query,
                     )?;
@@ -689,6 +727,7 @@ impl DecodeExecutor {
                         normalized,
                         &attention.key,
                         fp8_bank,
+                        w4_enabled,
                         fp8_input,
                         key,
                     )?;
@@ -698,6 +737,7 @@ impl DecodeExecutor {
                         normalized,
                         &attention.value,
                         fp8_bank,
+                        w4_enabled,
                         fp8_input,
                         value,
                     )?;
@@ -787,6 +827,7 @@ impl DecodeExecutor {
                         post_operator,
                         &attention.output,
                         fp8_bank,
+                        w4_enabled,
                         fp8_input,
                         operator_output,
                     )?;
@@ -809,10 +850,23 @@ impl DecodeExecutor {
                 normalized,
                 &weights.feed_forward.gate_up,
                 fp8_bank,
+                w4_enabled,
                 fp8_input,
                 wide,
             )?;
-            if let Some(fp8) = weights.feed_forward.down.fp8_for_bank(fp8_bank) {
+            if w4_enabled && let Some(w4) = weights.feed_forward.down.w4_asym.as_ref() {
+                ops::silu_mul_packed_bf16_into(runtime, wide, activated)?;
+                ops::linear_w4_asym_into(
+                    runtime,
+                    activated,
+                    &w4.packed,
+                    &w4.scale_zeros,
+                    w4.n,
+                    w4.k,
+                    w4.group_size,
+                    operator_output,
+                )?;
+            } else if let Some(fp8) = weights.feed_forward.down.fp8_for_bank(fp8_bank) {
                 ops::silu_mul_packed_bf16_to_e4m3_into(
                     runtime,
                     wide,
@@ -822,10 +876,13 @@ impl DecodeExecutor {
                 linear_decode_prequantized_fp8_into(runtime, fp8_input, fp8, operator_output)?;
             } else {
                 ops::silu_mul_packed_bf16_into(runtime, wide, activated)?;
-                ops::linear_bf16_into(
+                linear_decode_into(
                     runtime,
                     activated,
-                    &weights.feed_forward.down.bf16,
+                    &weights.feed_forward.down,
+                    ActiveFp8Bank::None,
+                    w4_enabled,
+                    fp8_input,
                     operator_output,
                 )?;
             }
@@ -848,7 +905,18 @@ impl DecodeExecutor {
 
         // Pure decode has exactly one output row per token, in row order, so
         // the gather stage used by ragged prefill is unnecessary here.
-        if let Some(fp8) = model.weights.lm_head_fp8_for_bank(fp8_bank) {
+        if w4_enabled && let Some(w4) = model.weights.lm_head_w4_asym.as_ref() {
+            ops::linear_w4_asym_into(
+                runtime,
+                normalized,
+                &w4.packed,
+                &w4.scale_zeros,
+                w4.n,
+                w4.k,
+                w4.group_size,
+                logits,
+            )?;
+        } else if let Some(fp8) = model.weights.lm_head_fp8_for_bank(fp8_bank) {
             ensure!(
                 fp8.data.dims() == model.weights.embedding.dims(),
                 "FP8 LM head shape must match tied embedding"
@@ -888,8 +956,8 @@ impl Lfm2Model {
                     if weight.decode_fp8.is_some() {
                         runtime.blaslt().prepare_linear_fp8(
                             batch,
-                            weight.bf16.dims()[0],
-                            weight.bf16.dims()[1],
+                            weight.dims()[0],
+                            weight.dims()[1],
                             Fp8ScaleMode::Tensorwide,
                         )?;
                     }
@@ -900,8 +968,8 @@ impl Lfm2Model {
                             if weight.decode_fp8.is_some() {
                                 runtime.blaslt().prepare_linear_fp8(
                                     batch,
-                                    weight.bf16.dims()[0],
-                                    weight.bf16.dims()[1],
+                                    weight.dims()[0],
+                                    weight.dims()[1],
                                     Fp8ScaleMode::Tensorwide,
                                 )?;
                             }
@@ -917,8 +985,8 @@ impl Lfm2Model {
                             if weight.decode_fp8.is_some() {
                                 runtime.blaslt().prepare_linear_fp8(
                                     batch,
-                                    weight.bf16.dims()[0],
-                                    weight.bf16.dims()[1],
+                                    weight.dims()[0],
+                                    weight.dims()[1],
                                     Fp8ScaleMode::Tensorwide,
                                 )?;
                             }

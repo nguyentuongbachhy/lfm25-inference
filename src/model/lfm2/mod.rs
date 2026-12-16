@@ -10,7 +10,8 @@ use crate::{
     ops,
     precision::{
         ActiveFp8Bank, DomainPrecisionConfig, ExecutionPhase, ExecutionPrecisionPolicy,
-        Fp8ExecutionDomain, GemmAlgorithmPolicy, ResolvedStepPrecision, WeightPrecision,
+        Fp8ExecutionDomain, GemmAlgorithmPolicy, ResolvedStepPrecision, W4CompressionPolicy,
+        W4ResidencyMode, W4SitePrecision, WeightPrecision,
     },
     tensor::{Shape, Tensor},
     weights::WeightStore,
@@ -34,11 +35,26 @@ pub use cache::{BatchModelCache, ModelCache, SpeculativeCheckpoint};
 pub(crate) use decode_executor::DecodeExecutor;
 pub(crate) use prefill_executor::PrefillWorkspace;
 
+#[derive(Debug, Clone)]
+pub struct W4InstallSummary {
+    pub policy_name: String,
+    pub policy_class: String,
+    pub acceptance_tier: String,
+    pub quality_warning: String,
+    pub w4_sites: usize,
+    pub fp8_sites: usize,
+    pub bf16_sites: usize,
+    pub residency_mode: W4ResidencyMode,
+    pub dropped_bf16_bytes: usize,
+    pub resident_weight_bytes: usize,
+}
+
 use cache::{BatchLayerCache, LayerCache};
 use operator_dispatch::{linear_dispatch, linear_dispatch_input};
 use weights::{
     AttentionWeights, ConvWeights, LayerWeights, Lfm2Weights, LinearWeight, OperatorWeights,
-    install_linear_fp8_bank, install_linear_mxfp8, install_lm_head_fp8_bank,
+    install_linear_fp8_bank, install_linear_mxfp8, install_linear_w4_asym,
+    install_lm_head_fp8_bank, install_lm_head_w4_asym,
 };
 
 pub(super) struct LayerExecution<'a> {
@@ -62,12 +78,16 @@ pub struct Lfm2Model {
     id: u64,
     config: Lfm2Config,
     model_sha256: String,
+    config_sha256: Option<String>,
     tokenizer_sha256: Option<String>,
     weights: Lfm2Weights,
     inv_freq: Tensor<f32>,
     precision_policy: ExecutionPrecisionPolicy,
     decode_fp8_enabled: bool,
     fp8_generation: u64,
+    w4_enabled: bool,
+    w4_compressed_residency: bool,
+    w4_generation: u64,
     fused_rms_fp8_enabled: bool,
     fused_swiglu_fp8_enabled: bool,
     metadata_scratch_enabled: bool,
@@ -117,9 +137,8 @@ impl Lfm2Model {
         }
         let mut weight_store = WeightStore::load(runtime, model_dir)?;
         let model_sha256 = weight_store.model_sha256().to_string();
-        let tokenizer_sha256 = std::fs::read(model_dir.join("tokenizer.json"))
-            .ok()
-            .map(|bytes| {
+        let hash_file = |path: std::path::PathBuf| -> Option<String> {
+            std::fs::read(path).ok().map(|bytes| {
                 use sha2::{Digest as _, Sha256};
                 let digest = Sha256::digest(&bytes);
                 let mut hex = String::with_capacity(64);
@@ -128,7 +147,10 @@ impl Lfm2Model {
                     let _ = write!(&mut hex, "{byte:02x}");
                 }
                 hex
-            });
+            })
+        };
+        let config_sha256 = hash_file(model_dir.join("config.json"));
+        let tokenizer_sha256 = hash_file(model_dir.join("tokenizer.json"));
         ensure!(
             weight_store.len() == 148,
             "expected 148 tensors, loaded {}",
@@ -143,12 +165,16 @@ impl Lfm2Model {
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config,
             model_sha256,
+            config_sha256,
             tokenizer_sha256,
             weights,
             inv_freq,
             precision_policy: ExecutionPrecisionPolicy::bf16_reference(),
             decode_fp8_enabled: false,
             fp8_generation: 0,
+            w4_enabled: false,
+            w4_compressed_residency: false,
+            w4_generation: 0,
             fused_rms_fp8_enabled: std::env::var("LFM25_FUSED_RMS_FP8")
                 .map(|v| v != "0" && v != "false")
                 .unwrap_or(false),
@@ -168,6 +194,196 @@ impl Lfm2Model {
 
     pub(crate) fn decode_fp8_enabled(&self) -> bool {
         self.decode_fp8_enabled
+    }
+
+    pub(crate) fn w4_enabled(&self) -> bool {
+        self.w4_enabled
+    }
+
+    pub(crate) fn uses_compressed_w4_residency(&self) -> bool {
+        self.w4_compressed_residency
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_w4_dequant_prefill_threshold(&mut self, threshold: usize) {
+        self.precision_policy.w4_dequant_prefill_threshold = threshold;
+        self.w4_generation = self.w4_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn install_w4_policy(
+        &mut self,
+        runtime: &CudaRuntime,
+        w4_policy: &W4CompressionPolicy,
+        fp8_policy_opt: Option<&Fp8PrecisionPolicy>,
+        residency_mode: W4ResidencyMode,
+        require_fp8_v2_provenance: bool,
+    ) -> Result<W4InstallSummary> {
+        let valid_sites = self.config.valid_fp8_site_names();
+        w4_policy.validate(
+            &valid_sites,
+            Some(&self.model_sha256),
+            self.config_sha256.as_deref(),
+            self.tokenizer_sha256.as_deref(),
+        )?;
+        let need_fp8 = w4_policy.count_fp8_sites();
+        if need_fp8 > 0 {
+            ensure!(
+                fp8_policy_opt.is_some(),
+                "W4 policy '{}' assigns {need_fp8} site(s) to fp8_e4m3, which requires a calibrated FP8 policy (--fp8-policy)",
+                w4_policy.name
+            );
+        }
+
+        // Invalidate any cached CUDA Graphs before mutating weights.
+        self.w4_generation = self.w4_generation.wrapping_add(1);
+
+        // Only load/validate FP8 bank when the W4 policy explicitly assigns FP8 sites.
+        let mut enabled_fp8 = 0usize;
+        if need_fp8 > 0
+            && let Some(fp8_base) = fp8_policy_opt
+        {
+            let mut filtered = fp8_base.clone();
+            for site in &mut filtered.sites {
+                let assigned = w4_policy
+                    .site_assignments
+                    .get(&site.site)
+                    .copied()
+                    .unwrap_or(W4SitePrecision::Bf16);
+                site.enabled = assigned == W4SitePrecision::Fp8E4m3 && site.enabled;
+            }
+            enabled_fp8 = self.install_fp8_policy_for_bank(
+                runtime,
+                &filtered,
+                ActiveFp8Bank::Decode,
+                Fp8ExecutionDomain::DecodeOnly,
+                require_fp8_v2_provenance,
+                1,
+            )?;
+            ensure!(
+                enabled_fp8 == need_fp8,
+                "W4 policy '{}' requested {need_fp8} FP8 site(s) but supplied FP8 policy only enabled {enabled_fp8}",
+                w4_policy.name
+            );
+        } else {
+            // Clear any previously installed decode FP8 weights on 0-FP8 W4 policies.
+            self.weights.lm_head_decode_fp8 = None;
+            for layer in &mut self.weights.layers {
+                layer.feed_forward.gate_up.decode_fp8 = None;
+                layer.feed_forward.down.decode_fp8 = None;
+                match &mut layer.operator {
+                    OperatorWeights::Conv(c) => {
+                        c.input.decode_fp8 = None;
+                        c.output.decode_fp8 = None;
+                    }
+                    OperatorWeights::Attention(a) => {
+                        a.query.decode_fp8 = None;
+                        a.key.decode_fp8 = None;
+                        a.value.decode_fp8 = None;
+                        a.output.decode_fp8 = None;
+                    }
+                }
+            }
+        }
+
+        let drop_bf16 = residency_mode == W4ResidencyMode::CompressedDeployment;
+        let use_mse_clip = w4_policy.mse_clip_grid > 1;
+        let mut enabled_w4 = 0usize;
+        let mut dropped_bf16_bytes = 0usize;
+
+        for (layer_idx, layer) in self.weights.layers.iter_mut().enumerate() {
+            let mut apply = |site_name: String, weight: &mut LinearWeight| -> Result<()> {
+                let g = w4_policy
+                    .site_assignments
+                    .get(&site_name)
+                    .copied()
+                    .and_then(W4SitePrecision::w4_group_size);
+                let (cnt, dropped) =
+                    install_linear_w4_asym(runtime, weight, g, use_mse_clip, drop_bf16)?;
+                enabled_w4 += cnt;
+                dropped_bf16_bytes = dropped_bf16_bytes.saturating_add(dropped);
+                Ok(())
+            };
+            apply(
+                format!("layers.{layer_idx}.mlp.gate_up"),
+                &mut layer.feed_forward.gate_up,
+            )?;
+            apply(
+                format!("layers.{layer_idx}.mlp.down"),
+                &mut layer.feed_forward.down,
+            )?;
+            match &mut layer.operator {
+                OperatorWeights::Conv(c) => {
+                    apply(format!("layers.{layer_idx}.conv.input"), &mut c.input)?;
+                    apply(format!("layers.{layer_idx}.conv.output"), &mut c.output)?;
+                }
+                OperatorWeights::Attention(a) => {
+                    apply(format!("layers.{layer_idx}.attention.query"), &mut a.query)?;
+                    apply(format!("layers.{layer_idx}.attention.key"), &mut a.key)?;
+                    apply(format!("layers.{layer_idx}.attention.value"), &mut a.value)?;
+                    apply(
+                        format!("layers.{layer_idx}.attention.output"),
+                        &mut a.output,
+                    )?;
+                }
+            }
+        }
+        let lm_g = w4_policy
+            .site_assignments
+            .get("lm_head")
+            .copied()
+            .and_then(W4SitePrecision::w4_group_size);
+        enabled_w4 += install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip)?;
+        runtime.synchronize()?;
+
+        self.w4_enabled = enabled_w4 > 0;
+        self.w4_compressed_residency = enabled_w4 > 0 && drop_bf16;
+        self.w4_generation = self.w4_generation.wrapping_add(1);
+        self.decode_fp8_enabled = enabled_fp8 > 0;
+        self.maximum_fp8_batch = 16;
+
+        let decode_act_q = if enabled_fp8 > 0 {
+            fp8_policy_opt
+                .map(Fp8PrecisionPolicy::effective_activation_quantization)
+                .unwrap_or(crate::precision::ActivationQuantization::StaticTensorwideE4M3)
+        } else {
+            crate::precision::ActivationQuantization::Bf16
+        };
+
+        self.precision_policy.decode = DomainPrecisionConfig {
+            weight_precision: WeightPrecision::SelectiveW4A16Asym,
+            activation_quantization: decode_act_q,
+            min_batch_tokens: 1,
+            max_batch_tokens: None,
+            gemm_algorithm: GemmAlgorithmPolicy::AutotunedWithHysteresis,
+        };
+        if drop_bf16 {
+            // Compressed deployment drops BF16 body copies, so W4 sites execute
+            // via adaptive fused-W4 / scratch-dequant+BF16 across all phases while
+            // never leaking decode-calibrated static FP8 into prefill/mixed.
+            let w4_bf16_act = DomainPrecisionConfig {
+                weight_precision: WeightPrecision::SelectiveW4A16Asym,
+                activation_quantization: crate::precision::ActivationQuantization::Bf16,
+                min_batch_tokens: 1,
+                max_batch_tokens: None,
+                gemm_algorithm: GemmAlgorithmPolicy::DefaultHeuristic,
+            };
+            self.precision_policy.prefill = w4_bf16_act;
+            self.precision_policy.mixed = w4_bf16_act;
+            self.precision_policy.speculative_verify = w4_bf16_act;
+        }
+
+        Ok(W4InstallSummary {
+            policy_name: w4_policy.name.clone(),
+            policy_class: w4_policy.policy_class.clone(),
+            acceptance_tier: w4_policy.effective_acceptance_tier().to_string(),
+            quality_warning: w4_policy.startup_warning(),
+            w4_sites: enabled_w4,
+            fp8_sites: enabled_fp8,
+            bf16_sites: valid_sites.len().saturating_sub(enabled_w4 + enabled_fp8),
+            residency_mode,
+            dropped_bf16_bytes,
+            resident_weight_bytes: self.resident_weight_bytes(),
+        })
     }
 
     pub(crate) fn set_fused_rms_fp8_enabled(&mut self, enabled: bool) {
@@ -611,8 +827,8 @@ impl Lfm2Model {
                     if weight.decode_fp8.is_some() {
                         runtime.blaslt().prepare_linear_fp8(
                             batch,
-                            weight.bf16.dims()[0],
-                            weight.bf16.dims()[1],
+                            weight.dims()[0],
+                            weight.dims()[1],
                             Fp8ScaleMode::Tensorwide,
                         )?;
                     }
@@ -623,8 +839,8 @@ impl Lfm2Model {
                             if weight.decode_fp8.is_some() {
                                 runtime.blaslt().prepare_linear_fp8(
                                     batch,
-                                    weight.bf16.dims()[0],
-                                    weight.bf16.dims()[1],
+                                    weight.dims()[0],
+                                    weight.dims()[1],
                                     Fp8ScaleMode::Tensorwide,
                                 )?;
                             }
@@ -640,8 +856,8 @@ impl Lfm2Model {
                             if weight.decode_fp8.is_some() {
                                 runtime.blaslt().prepare_linear_fp8(
                                     batch,
-                                    weight.bf16.dims()[0],
-                                    weight.bf16.dims()[1],
+                                    weight.dims()[0],
+                                    weight.dims()[1],
                                     Fp8ScaleMode::Tensorwide,
                                 )?;
                             }
@@ -951,7 +1167,9 @@ impl Lfm2Model {
                 _ => anyhow::bail!("model/cache layer type mismatch at layer {layer}"),
             };
 
-            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled {
+            let static_fp8 = precision.activation_quantization
+                == crate::precision::ActivationQuantization::StaticTensorwideE4M3;
+            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled && static_fp8 {
                 weights
                     .feed_forward
                     .gate_up
@@ -1008,7 +1226,7 @@ impl Lfm2Model {
                 &self.weights.final_norm
             };
 
-            let lm_fp8_opt = if is_last_layer && self.fused_rms_fp8_enabled {
+            let lm_fp8_opt = if is_last_layer && self.fused_rms_fp8_enabled && static_fp8 {
                 self.weights.lm_head_fp8_for_bank(precision.fp8_bank)
             } else {
                 None
@@ -1042,25 +1260,39 @@ impl Lfm2Model {
             }
         }
 
-        let logits = match (
-            self.weights.lm_head_fp8_for_bank(precision.fp8_bank),
-            final_normalized_fp8.as_ref(),
-        ) {
-            (Some(fp8), Some(final_fp8)) => ops::linear_fp8_e4m3_from_fp8(
-                runtime,
-                final_fp8,
-                &fp8.data,
-                fp8.activation_scale,
-                fp8.weight_scale,
-            ),
-            (Some(fp8), None) => ops::linear_fp8_e4m3(
+        let logits = if precision.w4_enabled
+            && let Some(w4) = self.weights.lm_head_w4_asym.as_ref()
+        {
+            ops::linear_w4_asym(
                 runtime,
                 &normalized,
-                &fp8.data,
-                fp8.activation_scale,
-                fp8.weight_scale,
-            ),
-            _ => ops::linear_bf16(runtime, &normalized, &self.weights.embedding),
+                &w4.packed,
+                &w4.scale_zeros,
+                w4.n,
+                w4.k,
+                w4.group_size,
+            )
+        } else {
+            match (
+                self.weights.lm_head_fp8_for_bank(precision.fp8_bank),
+                final_normalized_fp8.as_ref(),
+            ) {
+                (Some(fp8), Some(final_fp8)) => ops::linear_fp8_e4m3_from_fp8(
+                    runtime,
+                    final_fp8,
+                    &fp8.data,
+                    fp8.activation_scale,
+                    fp8.weight_scale,
+                ),
+                (Some(fp8), None) => ops::linear_fp8_e4m3(
+                    runtime,
+                    &normalized,
+                    &fp8.data,
+                    fp8.activation_scale,
+                    fp8.weight_scale,
+                ),
+                _ => ops::linear_bf16(runtime, &normalized, &self.weights.embedding),
+            }
         }?;
 
         cache.sequence_length = next_sequence_length;
@@ -1124,22 +1356,22 @@ impl Lfm2Model {
                 runtime,
                 format!("layers.{layer}.mlp.gate_up.weight"),
                 CalibrationTensorKind::Weight,
-                &weights.feed_forward.gate_up.bf16,
+                weights.feed_forward.gate_up.bf16_ref()?,
             )?;
             calibration.observe(
                 runtime,
                 format!("layers.{layer}.mlp.down.weight"),
                 CalibrationTensorKind::Weight,
-                &weights.feed_forward.down.bf16,
+                weights.feed_forward.down.bf16_ref()?,
             )?;
 
             match &weights.operator {
                 OperatorWeights::Attention(attention) => {
                     for (name, weight) in [
-                        ("query", &attention.query.bf16),
-                        ("key", &attention.key.bf16),
-                        ("value", &attention.value.bf16),
-                        ("output", &attention.output.bf16),
+                        ("query", attention.query.bf16_ref()?),
+                        ("key", attention.key.bf16_ref()?),
+                        ("value", attention.value.bf16_ref()?),
+                        ("output", attention.output.bf16_ref()?),
                     ] {
                         calibration.observe(
                             runtime,
@@ -1154,13 +1386,13 @@ impl Lfm2Model {
                         runtime,
                         format!("layers.{layer}.conv.input.weight"),
                         CalibrationTensorKind::Weight,
-                        &conv.input.bf16,
+                        conv.input.bf16_ref()?,
                     )?;
                     calibration.observe(
                         runtime,
                         format!("layers.{layer}.conv.output.weight"),
                         CalibrationTensorKind::Weight,
-                        &conv.output.bf16,
+                        conv.output.bf16_ref()?,
                     )?;
                 }
             }
@@ -1182,13 +1414,13 @@ impl Lfm2Model {
                     "mlp.gate_up",
                     format!("layers.{layer}.mlp.gate_up.input"),
                     format!("layers.{layer}.mlp.gate_up.weight"),
-                    &weights.feed_forward.gate_up.bf16,
+                    weights.feed_forward.gate_up.bf16_ref()?,
                 ),
                 (
                     "mlp.down",
                     format!("layers.{layer}.mlp.down.input"),
                     format!("layers.{layer}.mlp.down.weight"),
-                    &weights.feed_forward.down.bf16,
+                    weights.feed_forward.down.bf16_ref()?,
                 ),
             ] {
                 let site = format!("layers.{layer}.{operation}");
@@ -1222,13 +1454,13 @@ impl Lfm2Model {
                             "conv.input",
                             format!("layers.{layer}.conv.input.input"),
                             format!("layers.{layer}.conv.input.weight"),
-                            &conv.input.bf16,
+                            conv.input.bf16_ref()?,
                         ),
                         (
                             "conv.output",
                             format!("layers.{layer}.conv.output.input"),
                             format!("layers.{layer}.conv.output.weight"),
-                            &conv.output.bf16,
+                            conv.output.bf16_ref()?,
                         ),
                     ] {
                         let site = format!("layers.{layer}.{operation}");
@@ -1246,9 +1478,9 @@ impl Lfm2Model {
                 OperatorWeights::Attention(attention) => {
                     let activation = format!("layers.{layer}.attention.qkv.input");
                     for (operation, weight_name, weight) in [
-                        ("query", "query", &attention.query.bf16),
-                        ("key", "key", &attention.key.bf16),
-                        ("value", "value", &attention.value.bf16),
+                        ("query", "query", attention.query.bf16_ref()?),
+                        ("key", "key", attention.key.bf16_ref()?),
+                        ("value", "value", attention.value.bf16_ref()?),
                     ] {
                         let site = format!("layers.{layer}.attention.{operation}");
                         let weight_name = format!("layers.{layer}.attention.{weight_name}.weight");
@@ -1272,7 +1504,7 @@ impl Lfm2Model {
                         site,
                         &output_activation,
                         &output_weight,
-                        &attention.output.bf16,
+                        attention.output.bf16_ref()?,
                     )?);
                 }
             }
@@ -1476,15 +1708,20 @@ impl Lfm2Model {
                 _ => anyhow::bail!("model/cache layer type mismatch at layer {layer}"),
             };
 
-            let gate_up_fp8_opt =
-                if self.fused_rms_fp8_enabled && calibration.is_none() && capture.is_none() {
-                    weights
-                        .feed_forward
-                        .gate_up
-                        .fp8_for_bank(precision.fp8_bank)
-                } else {
-                    None
-                };
+            let static_fp8 = precision.activation_quantization
+                == crate::precision::ActivationQuantization::StaticTensorwideE4M3;
+            let gate_up_fp8_opt = if self.fused_rms_fp8_enabled
+                && static_fp8
+                && calibration.is_none()
+                && capture.is_none()
+            {
+                weights
+                    .feed_forward
+                    .gate_up
+                    .fp8_for_bank(precision.fp8_bank)
+            } else {
+                None
+            };
 
             let (post_operator, ffn_input_bf16, ffn_input_fp8) =
                 if let Some(gate_up_fp8) = gate_up_fp8_opt {
@@ -1573,6 +1810,7 @@ impl Lfm2Model {
 
             let lm_fp8_opt = if is_last_layer
                 && self.fused_rms_fp8_enabled
+                && static_fp8
                 && capture.is_none()
                 && calibration.is_none()
             {
@@ -1638,6 +1876,19 @@ impl Lfm2Model {
             calibration.observe_last_row(runtime, "lm_head.input", &normalized)?;
         }
         let logits = profiled(runtime, profile, ProfileRegion::LmHead, || {
+            if precision.w4_enabled
+                && let Some(w4) = self.weights.lm_head_w4_asym.as_ref()
+            {
+                return ops::linear_last_row_w4_asym(
+                    runtime,
+                    &normalized,
+                    &w4.packed,
+                    &w4.scale_zeros,
+                    w4.n,
+                    w4.k,
+                    w4.group_size,
+                );
+            }
             match (
                 self.weights.lm_head_fp8_for_bank(precision.fp8_bank),
                 final_normalized_fp8.as_ref(),
@@ -1743,7 +1994,11 @@ impl Lfm2Model {
         )?;
 
         let ffn_down_weight = &weights.feed_forward.down;
-        let down_fp8_opt = if self.fused_swiglu_fp8_enabled && calibration.is_none() {
+        let down_fp8_opt = if self.fused_swiglu_fp8_enabled
+            && precision.activation_quantization
+                == crate::precision::ActivationQuantization::StaticTensorwideE4M3
+            && calibration.is_none()
+        {
             ffn_down_weight.fp8_for_bank(precision.fp8_bank)
         } else {
             None
@@ -1943,6 +2198,18 @@ mod m31_prefill_baseline_tests;
 mod m33_prefill_precision_tests;
 #[cfg(test)]
 mod m34_persistent_prefill_tests;
+#[cfg(test)]
+mod m39_weight_inventory_tests;
+#[cfg(test)]
+mod m40_primitive_screening_tests;
+#[cfg(test)]
+mod m41_m42_sensitivity_and_policy_tests;
+#[cfg(test)]
+mod m43_m44_runtime_and_adaptive_tests;
+#[cfg(test)]
+mod m45_heldout_quality_tests;
+#[cfg(test)]
+mod m47_acceptance_tests;
 #[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]

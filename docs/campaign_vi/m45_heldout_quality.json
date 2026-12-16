@@ -1,0 +1,226 @@
+{
+  "heldout_split_sha256": "45a5f532dff52e026aeda0bac9d28e8246a4baff10f9161243bbb3ba2a447df5",
+  "bf16_reference_preserved_exact": true,
+  "policies": [
+    {
+      "policy": "campaign_v_fp8",
+      "residency": "bf16+fp8",
+      "observations": 120,
+      "ref_nll": 0.8648238538296771,
+      "cand_nll": 0.8620660761801027,
+      "ppl_delta_pct": -0.275397847402173,
+      "mean_kl": 0.004528587244729062,
+      "p95_kl": 0.019954980940537943,
+      "logit_nrmse": 0.058388998984438514,
+      "logit_cosine": 0.9981379742215523,
+      "hidden_nrmse": 0.07671886078805339,
+      "hidden_cosine": 0.9970571236230765,
+      "top1_agreement": 0.975,
+      "top5_overlap": 0.9533333333333329,
+      "non_finite_logits": 0,
+      "ar32_exact_token_match_pct": 57.03125,
+      "ar32_mean_prefix_match": 16.75,
+      "needle_2k_pass": true,
+      "needle_4k_pass": true,
+      "needle_2k_output": "COBALT-ORCHID-7362",
+      "needle_4k_output": "COBALT-ORCHID-7362",
+      "json_valid_count": 4,
+      "json_total": 4,
+      "multilingual_samples": [
+        [
+          "en_tech",
+          "Weight compression reduces the size of the model parameters, which decreases memory bandwidth requirements and allows th"
+        ],
+        [
+          "vi_culture",
+          "Đà Nẵng là thành phố đằng nước nổi tạ"
+        ],
+        [
+          "fr_science",
+          "Un télescope interférométrique combine la lumière de plusieurs télescopes pour créer une image beaucoup plus précise. En"
+        ],
+        [
+          "zh_systems",
+          "量化通过将模型参数压缩为低精度数值，减少了存储和计算所需的数据量。  \n这种方法"
+        ]
+      ],
+      "gate_verdict": "PASS"
+    },
+    {
+      "policy": "q1_quality_first_16w4",
+      "residency": "compressed",
+      "observations": 120,
+      "ref_nll": 0.8648238538296771,
+      "cand_nll": 0.8912411149055562,
+      "ppl_delta_pct": 2.676928996072104,
+      "mean_kl": 0.015735290925028952,
+      "p95_kl": 0.07150216787938851,
+      "logit_nrmse": 0.1303583100749112,
+      "logit_cosine": 0.990438053421495,
+      "hidden_nrmse": 0.18679279068331667,
+      "hidden_cosine": 0.982480839411803,
+      "top1_agreement": 0.9666666666666667,
+      "top5_overlap": 0.9099999999999991,
+      "non_finite_logits": 0,
+      "ar32_exact_token_match_pct": 57.8125,
+      "ar32_mean_prefix_match": 18.25,
+      "needle_2k_pass": true,
+      "needle_4k_pass": true,
+      "needle_2k_output": "COBALT-ORCHID-7362",
+      "needle_4k_output": "COBALT-ORCHID-7362",
+      "json_valid_count": 4,
+      "json_total": 4,
+      "multilingual_samples": [
+        [
+          "en_tech",
+          "Weight compression reduces the size of the model parameters, which decreases memory bandwidth requirements and lowers th"
+        ],
+        [
+          "vi_culture",
+          "Đà Nẵng là thành phố đằng ngoài biển của Vi"
+        ],
+        [
+          "fr_science",
+          "Un télescope interférométrique combine la lumière de plusieurs télescopes pour créer une image plus précise et plus déta"
+        ],
+        [
+          "zh_systems",
+          "量化通过将模型参数从高精度浮点数转换为低精度数值，减少了存储和计算所需"
+        ]
+      ],
+      "gate_verdict": "PASS"
+    },
+    {
+      "policy": "b1_balanced_40w4",
+      "residency": "compressed",
+      "observations": 120,
+      "ref_nll": 0.8648238538296771,
+      "cand_nll": 0.9350344151640851,
+      "ppl_delta_pct": 7.273403378509563,
+      "mean_kl": 0.044848694677398875,
+      "p95_kl": 0.28935516067558015,
+      "logit_nrmse": 0.17813133006309767,
+      "logit_cosine": 0.9823152733802035,
+      "hidden_nrmse": 0.2588611334171246,
+      "hidden_cosine": 0.9664333216375464,
+      "top1_agreement": 0.9416666666666667,
+      "top5_overlap": 0.8666666666666657,
+      "non_finite_logits": 0,
+      "ar32_exact_token_match_pct": 46.09375,
+      "ar32_mean_prefix_match": 14.75,
+      "needle_2k_pass": true,
+      "needle_4k_pass": true,
+      "needle_2k_output": "COBALT-ORCHID-7362",
+      "needle_4k_output": "COBALT-ORCHID-7362",
+      "json_valid_count": 4,
+      "json_total": 4,
+      "multilingual_samples": [
+        [
+          "en_tech",
+          "Weight compression reduces the size of the model parameters, which decreases the amount of data the GPU needs to process"
+        ],
+        [
+          "vi_culture",
+          "Đà Nẵng là một thành phố đẹp nằm ở Nam C"
+        ],
+        [
+          "fr_science",
+          "Un télescope interférométrique combine la lumière de plusieurs télescopes pour créer une image plus précise et plus déta"
+        ],
+        [
+          "zh_systems",
+          "量化通过将模型参数从浮点数转换为低精度数值（如8位整数），显著减少了存"
+        ]
+      ],
+      "gate_verdict": "FAIL"
+    },
+    {
+      "policy": "m1_memory_speed_64w4",
+      "residency": "compressed",
+      "observations": 120,
+      "ref_nll": 0.8648238538296771,
+      "cand_nll": 0.9392217091947366,
+      "ppl_delta_pct": 7.7235304095500155,
+      "mean_kl": 0.05741970000009124,
+      "p95_kl": 0.31424965437176494,
+      "logit_nrmse": 0.21245514843723992,
+      "logit_cosine": 0.9741676882961592,
+      "hidden_nrmse": 0.32492905978540626,
+      "hidden_cosine": 0.9470320046325231,
+      "top1_agreement": 0.9333333333333333,
+      "top5_overlap": 0.8483333333333323,
+      "non_finite_logits": 0,
+      "ar32_exact_token_match_pct": 49.21875,
+      "ar32_mean_prefix_match": 14.75,
+      "needle_2k_pass": true,
+      "needle_4k_pass": true,
+      "needle_2k_output": "COBALT-ORCHID-7362",
+      "needle_4k_output": "COBALT-ORCHID-7362",
+      "json_valid_count": 4,
+      "json_total": 4,
+      "multilingual_samples": [
+        [
+          "en_tech",
+          "Weight compression reduces the size of the model parameters, which decreases the computational load during decoding. Thi"
+        ],
+        [
+          "vi_culture",
+          "Đà Nẵng là một thành phố đầy động lực"
+        ],
+        [
+          "fr_science",
+          "Un télescope interférométrique combine la lumière de plusieurs télescopes pour créer une image plus précise et plus déta"
+        ],
+        [
+          "zh_systems",
+          "量化通过将模型参数转换为低精度数值（如8位或4位），减少了存储需求。同时，它"
+        ]
+      ],
+      "gate_verdict": "FAIL"
+    },
+    {
+      "policy": "m2_max_memory_68w4_0fp8",
+      "residency": "compressed",
+      "observations": 120,
+      "ref_nll": 0.8648238538296771,
+      "cand_nll": 0.9644732689232854,
+      "ppl_delta_pct": 10.478352974300634,
+      "mean_kl": 0.06779061095172094,
+      "p95_kl": 0.46412370429380895,
+      "logit_nrmse": 0.22008286937940905,
+      "logit_cosine": 0.9724201497141595,
+      "hidden_nrmse": 0.3380505470994978,
+      "hidden_cosine": 0.9427537739083515,
+      "top1_agreement": 0.9416666666666667,
+      "top5_overlap": 0.8366666666666656,
+      "non_finite_logits": 0,
+      "ar32_exact_token_match_pct": 33.59375,
+      "ar32_mean_prefix_match": 9.75,
+      "needle_2k_pass": true,
+      "needle_4k_pass": true,
+      "needle_2k_output": "COBALT-ORCHID-7362",
+      "needle_4k_output": "COBALT-ORCHID-7362",
+      "json_valid_count": 4,
+      "json_total": 4,
+      "multilingual_samples": [
+        [
+          "en_tech",
+          "Weight compression reduces the size of the model parameters, which decreases the computational load during inference. Th"
+        ],
+        [
+          "vi_culture",
+          "Đà Nẵng là một thành phố đầy động lực"
+        ],
+        [
+          "fr_science",
+          "Un télescope interférométrique combine les signaux provenant de plusieurs télescopes pour créer une image plus précise e"
+        ],
+        [
+          "zh_systems",
+          "量化通过将模型参数转换为低精度数值（如8位或4位），减少了存储需求。同时，它"
+        ]
+      ],
+      "gate_verdict": "FAIL"
+    }
+  ]
+}
