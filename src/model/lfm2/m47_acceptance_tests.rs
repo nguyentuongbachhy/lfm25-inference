@@ -1075,7 +1075,7 @@ fn time_gpu_ms<F: FnMut() -> Result<()>>(
     let host_submit_us = (host_t0.elapsed().as_secs_f64() * 1e6) / iters as f64;
     let end = runtime.record_timing_event()?;
     runtime.synchronize()?;
-    let gpu_ms = runtime.elapsed_ms(&start, &end)? as f64 / iters as f64;
+    let gpu_ms = runtime.elapsed_ms(&start, &end)? / iters as f64;
     Ok((gpu_ms, host_submit_us))
 }
 
