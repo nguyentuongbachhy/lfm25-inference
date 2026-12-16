@@ -1960,6 +1960,8 @@ mod m39_weight_inventory_tests;
 #[cfg(test)]
 mod m40_primitive_screening_tests;
 #[cfg(test)]
+mod m41_m42_sensitivity_and_policy_tests;
+#[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]
 mod prefill_flash_production_tests;

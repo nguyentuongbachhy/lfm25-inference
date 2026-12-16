@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "description": "Campaign VI strictly disjoint Calibration (A), Policy-Search/Dev Validation (B), and Final Held-Out Acceptance (C) splits. Split C must NEVER be read during M41 sensitivity profiling or M42 policy optimization; it is reserved exclusively for M45 final acceptance.",
+  "calibration_split": [
+    {
+      "id": "cal_en_systems",
+      "domain": "technical_en",
+      "text": "Modern GPU inference engines separate compute-bound prompt prefill from memory-bandwidth-bound autoregressive decode. During single-stream decode, reading two-byte BF16 weights from GDDR7 dominates step latency even when arithmetic intensity is minimal. Paged KV caches reduce external fragmentation by allocating fixed-size token blocks on demand."
+    },
+    {
+      "id": "cal_code_rust",
+      "domain": "code",
+      "text": "pub fn binary_search_threshold(sorted: &[f32], target: f32) -> usize {\n    let mut lo = 0usize;\n    let mut hi = sorted.len();\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if sorted[mid] < target { lo = mid + 1; } else { hi = mid; }\n    }\n    lo\n}\n"
+    },
+    {
+      "id": "cal_json",
+      "domain": "structured_json",
+      "text": "Extract device metadata as JSON: {\"device\": \"RTX 5060 Laptop\", \"arch\": \"sm_120\", \"vram_mib\": 8151, \"memory_type\": \"GDDR7\", \"quantization_supported\": [\"bf16\", \"fp8_e4m3\", \"w4a16\"]}"
+    }
+  ],
+  "dev_validation_split": [
+    {
+      "id": "dev_multilingual_en_vi_fr_zh",
+      "domain": "multilingual",
+      "text": "Quantum error correction protects fragile qubits by encoding logical information across multiple physical states. Trong khoa học máy tính hiện đại, tối ưu hóa băng thông bộ nhớ giúp tăng tốc độ suy luận mô hình ngôn ngữ đáng kể trên GPU cá nhân. L'architecture hybride combine la convolution courte pour le contexte local et l'attention groupée pour les dépendances longues. 在深度学习推理中，量化权重可以显著降低显存占用并提高解码吞吐量。"
+    },
+    {
+      "id": "dev_code_systems",
+      "domain": "code",
+      "text": "def pack_int4_groupwise(weights, group_size=64):\n    rows, cols = weights.shape\n    assert cols % group_size == 0\n    reshaped = weights.reshape(rows, cols // group_size, group_size)\n    w_min = reshaped.min(axis=-1, keepdims=True)\n    w_max = reshaped.max(axis=-1, keepdims=True)\n    scale = np.maximum((w_max - w_min) / 15.0, 1e-8)\n    q = np.clip(np.round((reshaped - w_min) / scale), 0, 15).astype(np.uint8)\n    return q, scale.squeeze(-1), w_min.squeeze(-1)\n"
+    },
+    {
+      "id": "dev_structured_json",
+      "domain": "structured_json",
+      "text": "Task: Normalize the inventory record into strict JSON with keys sku, warehouse, quantity, and reorder_needed.\nInput: Item SKU-4821 at Warehouse North has 14 units left; reorder threshold is 25.\nOutput: {\"sku\": \"SKU-4821\", \"warehouse\": \"North\", \"quantity\": 14, \"reorder_needed\": true}\nInput: Item SKU-9104 at Warehouse South has 82 units left; reorder threshold is 40.\nOutput: {\"sku\": \"SKU-9104\", \"warehouse\": \"South\", \"quantity\": 82, \"reorder_needed\": false}"
+    },
+    {
+      "id": "dev_reasoning_math",
+      "domain": "reasoning",
+      "text": "Problem: A data center rack draws 4.8 kW under full load and 1.2 kW at idle. If it operates at full load for 9 hours and at idle for 15 hours per day, how many kWh does it consume in 30 days?\nStep 1: Full-load daily energy = 4.8 * 9 = 43.2 kWh.\nStep 2: Idle daily energy = 1.2 * 15 = 18.0 kWh.\nStep 3: Total daily energy = 43.2 + 18.0 = 61.2 kWh.\nStep 4: Over 30 days = 61.2 * 30 = 1836.0 kWh.\nAnswer: 1836 kWh."
+    },
+    {
+      "id": "dev_long_context_needle",
+      "domain": "long_context",
+      "text": "Archive Log Batch 74: Routine telemetry verified across stations Alpha through Omega. Sensor readings remained nominal throughout Q1 with barometric pressure oscillating between 1011 hPa and 1018 hPa. Maintenance crews inspected cooling loops 1 through 12 and verified zero leaks in secondary manifolds. Note for auditing team: the encrypted calibration passphrase for Observatory Sector 9 is EMERALD-FALCON-4918, recorded on March 14. Following the inspection, firmware version 4.2.7 was deployed across all edge controllers. Subsequent automated checks confirmed stable thermal envelopes below 64 C across every node, consistent packet latency under 1.8 ms, and zero uncorrectable ECC memory faults across 72 continuous hours of synthetic load testing. Question: What is the encrypted calibration passphrase for Observatory Sector 9? Answer: EMERALD-FALCON-4918."
+    }
+  ],
+  "heldout_acceptance_split": [
+    {
+      "id": "holdout_multilingual_en_vi_fr_zh",
+      "domain": "multilingual",
+      "text": "Marine biologists studying hydrothermal vents discovered chemosynthetic bacteria that convert dissolved hydrogen sulfide into organic nutrients without sunlight. Thành phố Đà Nẵng nổi tiếng với những cây cầu bắc qua sông Hàn và nền ẩm thực miền Trung phong phú, kết hợp hài hòa giữa vị ngọt tự nhiên và hương thơm đặc trưng. Les astronomes utilisent l'interférométrie à très longue base pour mesurer avec une précision micro-arcseconde la courbure de l'espace-temps autour des trous noirs supermassifs. 现代编译器通过循环展开、向量化与寄存器分配，将高级语言抽象高效地映射到底层硬件指令流。"
+    },
+    {
+      "id": "holdout_code_sql_rust",
+      "domain": "code",
+      "text": "SELECT d.department_name, COUNT(e.employee_id) AS headcount, ROUND(AVG(e.salary), 2) AS avg_salary\nFROM departments d\nJOIN employees e ON e.department_id = d.department_id\nWHERE e.hire_date >= '2023-01-01'\nGROUP BY d.department_name\nHAVING COUNT(e.employee_id) >= 5\nORDER BY avg_salary DESC;\n\nfn lru_touch<K: Eq + std::hash::Hash + Copy>(order: &mut Vec<K>, key: K) {\n    if let Some(pos) = order.iter().position(|k| *k == key) {\n        order.remove(pos);\n    }\n    order.push(key);\n}\n"
+    },
+    {
+      "id": "holdout_structured_json",
+      "domain": "structured_json",
+      "text": "Convert the flight itinerary to strict JSON with keys flight_number, origin, destination, duration_minutes, and nonstop.\nItinerary: Flight VN217 departs HAN and arrives SGN in 2 hours 10 minutes with no stops.\nJSON: {\"flight_number\": \"VN217\", \"origin\": \"HAN\", \"destination\": \"SGN\", \"duration_minutes\": 130, \"nonstop\": true}\nItinerary: Flight AF168 departs CDG and arrives HND in 13 hours 45 minutes with no stops.\nJSON: {\"flight_number\": \"AF168\", \"origin\": \"CDG\", \"destination\": \"HND\", \"duration_minutes\": 825, \"nonstop\": true}"
+    },
+    {
+      "id": "holdout_reasoning_math",
+      "domain": "reasoning",
+      "text": "Problem: A reservoir starts with 2,400 liters of water. An inlet pipe adds 85 liters per minute while an outlet valve drains 35 liters per minute. After 18 minutes, the outlet valve doubles its drain rate to 70 liters per minute for another 12 minutes. How many liters remain in the reservoir?\nStep 1: During the first 18 minutes, net inflow is 85 - 35 = 50 L/min, adding 50 * 18 = 900 liters, reaching 2400 + 900 = 3300 liters.\nStep 2: During the next 12 minutes, net inflow is 85 - 70 = 15 L/min, adding 15 * 12 = 180 liters.\nStep 3: Final volume = 3300 + 180 = 3480 liters.\nAnswer: 3480 liters."
+    },
+    {
+      "id": "holdout_long_context_needle",
+      "domain": "long_context",
+      "text": "Expedition Dossier 19: The botanical survey team catalogued 312 alpine moss specimens across three mountain ridges between elevations of 2,100 m and 3,450 m. Precipitation gauges logged 42 mm over six consecutive nights, with wind gusts peaking at 54 km/h near the eastern saddle. Supply caches were resupplied via helicopter on Tuesday morning with freeze-dried rations, lithium battery packs, and spare anemometers. Critical dispatch note: the emergency satellite relay beacon code assigned to Base Camp Kestrel is COBALT-ORCHID-7362, effective until November 30. Soil core analyses showed elevated silicate minerals along the northern glacier moraine and minimal nitrogen depletion in sheltered valleys. Radio checks with the coastal logistics hub remained clear on VHF channel 16 throughout the return descent. Question: What is the emergency satellite relay beacon code assigned to Base Camp Kestrel? Answer: COBALT-ORCHID-7362."
+    }
+  ]
+}
