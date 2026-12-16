@@ -1,0 +1,109 @@
+{
+  "binary": "/home/hyy4hc/source/lfm25-inference-weight-compression/target/release/lfm25-inference",
+  "total_checks": 14,
+  "passed": 14,
+  "all_passed": true,
+  "q1_startup_banner_lines": [
+    "installed opt-in W4A16 policy 'q1_prot_top16_g32_cvfp8' (16 W4, 9 FP8, 52 BF16; residency=compressed, dropped_bf16=848.0 MiB, resident=1953.2 MiB)"
+  ],
+  "checks": [
+    {
+      "check": "default_no_w4_auto_load",
+      "expect_fail": false,
+      "exit_code": 0,
+      "passed": true,
+      "diagnostic": "default FP8 path ran with zero W4 activation"
+    },
+    {
+      "check": "reject_compressed_with_mxfp8-mlp",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: --w4-policy with --w4-residency compressed cannot be combined with --prefill-precision mxfp8-mlp; use default bf16 adaptive prefill or pass --w4-residency retain-bf16"
+    },
+    {
+      "check": "reject_compressed_with_mxfp8-all",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: --w4-policy with --w4-residency compressed cannot be combined with --prefill-precision mxfp8-all; use default bf16 adaptive prefill or pass --w4-residency retain-bf16"
+    },
+    {
+      "check": "reject_compressed_with_fp8-frontier",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: --w4-policy with --w4-residency compressed cannot be combined with --prefill-precision fp8-frontier; use default bf16 adaptive prefill or pass --w4-residency retain-bf16"
+    },
+    {
+      "check": "reject_w4_with_calibrate-fp8",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: --calibrate-fp8 requires a disjoint --fp8-eval-corpus"
+    },
+    {
+      "check": "reject_w4_with_benchmark-fp8",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: --w4-policy cannot be combined with --calibrate-fp8, --evaluate-fp8, --benchmark-fp8, or --benchmark-batched-fp8"
+    },
+    {
+      "check": "reject_malformed_json",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "    key must be a string at line 1 column 2"
+    },
+    {
+      "check": "reject_bad_schema_version",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: unsupported W4 policy schema_version 2 (expected 1)"
+    },
+    {
+      "check": "reject_wrong_quantization_recipe",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: unsupported W4 quantization_recipe 'w4a16_asymmetric_bf16_scale_zero_mse_clip' (expected 'w4a16_asymmetric_fp16_scale_zero_mse_clip')"
+    },
+    {
+      "check": "reject_mismatched_model_sha256",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: W4 policy model_weights_sha256 provenance mismatch: policy expects prefix 'deadbeef', loaded artifact is '1ba63d9adb03'"
+    },
+    {
+      "check": "reject_short_sha256_prefix",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: W4 policy tokenizer_sha256 prefix 'df1d' must be a >=8-character hex SHA-256 prefix"
+    },
+    {
+      "check": "reject_unsupported_mse_clip_grid",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: unsupported W4 mse_clip_grid 16 (kernel supports 0/1 for disabled or 8 for 8-point grid)"
+    },
+    {
+      "check": "reject_unknown_site_name",
+      "expect_fail": true,
+      "exit_code": 1,
+      "passed": true,
+      "diagnostic": "Error: W4 policy references unknown projection site 'layers.99.feed_forward.w2'"
+    },
+    {
+      "check": "explicit_opt_in_q1_succeeds",
+      "expect_fail": false,
+      "exit_code": 0,
+      "passed": true,
+      "diagnostic": "prompt_tokens=10 completion_tokens=2 finish_reason=length ttft_ms=15.162 tpot_mean_ms=6.680 total_ms=21.881 spec_accepted=0/0"
+    }
+  ]
+}
