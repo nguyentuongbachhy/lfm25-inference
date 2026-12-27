@@ -1,0 +1,305 @@
+{
+  "canonical_unit": "integer_bytes (1 MiB = 1,048,576 B; 1 MB_decimal = 1,000,000 B)",
+  "reconciliation_of_historical_discrepancies": {
+    "default_fp8_2861_vs_2728_2": {
+      "exact_bytes": 2860775040,
+      "binary_mib": 2728.2477,
+      "decimal_mb": 2860.775,
+      "root_cause": "M54/M55 table printed decimal MB (2,860.78 MB -> 2,861) with a binary MiB label. True binary value is 2,728.2477 MiB."
+    },
+    "q1_reduction_908_vs_775": {
+      "exact_delta_bytes": -812646400,
+      "binary_mib": -775.0,
+      "decimal_mb": -812.6464,
+      "root_cause": "M54/M55/M58 subtracted binary Q1 (1,953.25 MiB) from decimal Default FP8 (2,861 MB), producing an erroneous 908 MiB delta (133 MiB unit-mixing error). True reduction is exactly 812,646,400 B = 775.0000 MiB (812.65 MB)."
+    },
+    "m1_resident_1153_vs_1099_4": {
+      "exact_bytes": 1152775808,
+      "binary_mib": 1099.372681,
+      "decimal_mb": 1152.775808,
+      "root_cause": "M54/M55 printed decimal MB (1,152.78 MB -> 1,153) with a MiB label. True binary value is 1,099.3727 MiB; exact savings vs Default FP8 is 1,707,999,232 B = 1,628.8750 MiB."
+    }
+  },
+  "base_checkpoint_breakdown": {
+    "tensor_count": 148,
+    "tied_embedding_lm_head": {
+      "bytes": 268435456,
+      "mib": 256.0,
+      "mb_decimal": 268.435456
+    },
+    "body_2d_linears_76_sites": {
+      "bytes": 2071986176,
+      "mib": 1976.0,
+      "mb_decimal": 2071.986176
+    },
+    "norms_and_conv1d_55_tensors": {
+      "bytes": 259584,
+      "mib": 0.247559,
+      "mb_decimal": 0.259584
+    },
+    "rope_inv_freq_f32": {
+      "bytes": 128,
+      "mib": 0.000122,
+      "mb_decimal": 0.000128
+    },
+    "total_bf16_resident": {
+      "bytes": 2340681344,
+      "mib": 2232.247681,
+      "mb_decimal": 2340.681344
+    }
+  },
+  "policies": {
+    "exact_bf16": {
+      "original_bf16_bytes": 2340681344,
+      "retained_bf16_bytes": 2340681344,
+      "dropped_bf16_bytes": 0,
+      "tied_embedding_lm_head_bytes": 268435456,
+      "tied_embedding_counted_once": true,
+      "fp8_shadow_bytes": 0,
+      "w4_packed_payload_bytes": 0,
+      "w4_scale_zero_metadata_bytes": 0,
+      "total_resident_weight": {
+        "bytes": 2340681344,
+        "mib": 2232.247681,
+        "mb_decimal": 2340.681344
+      },
+      "delta_vs_default_fp8": {
+        "bytes": -520093696,
+        "mib": -496.0,
+        "mb_decimal": -520.093696
+      },
+      "active_m1_linear_traffic": {
+        "bytes": 2340421632,
+        "mib": 2232.0,
+        "mb_decimal": 2340.421632
+      },
+      "fused_w4_dequant_scratch_bytes": 0
+    },
+    "default_fp8": {
+      "original_bf16_bytes": 2340681344,
+      "retained_bf16_bytes": 2340681344,
+      "dropped_bf16_bytes": 0,
+      "tied_embedding_lm_head_bytes": 268435456,
+      "tied_embedding_counted_once": true,
+      "fp8_shadow_sites": 16,
+      "fp8_shadow_bytes": 520093696,
+      "w4_packed_payload_bytes": 0,
+      "w4_scale_zero_metadata_bytes": 0,
+      "total_resident_weight": {
+        "bytes": 2860775040,
+        "mib": 2728.247681,
+        "mb_decimal": 2860.77504
+      },
+      "delta_vs_default_fp8": {
+        "bytes": 0,
+        "mib": 0.0,
+        "mb_decimal": 0.0
+      },
+      "active_m1_linear_traffic": {
+        "bytes": 1820327936,
+        "mib": 1736.0,
+        "mb_decimal": 1820.327936
+      },
+      "fused_w4_dequant_scratch_bytes": 0
+    },
+    "c7_m1_gptq_64": {
+      "original_bf16_bytes": 2340681344,
+      "retained_bf16_bytes_compressed": 417592960,
+      "dropped_bf16_bytes_compressed": 1923088384,
+      "tied_embedding_lm_head_bytes": 268435456,
+      "tied_embedding_counted_once": true,
+      "fp8_shadow_bytes": 134217728,
+      "w4_packed_payload_bytes": 480772096,
+      "w4_scale_zero_metadata_bytes": 120193024,
+      "total_resident_compressed": {
+        "bytes": 1152775808,
+        "mib": 1099.372681,
+        "mb_decimal": 1152.775808
+      },
+      "total_resident_retain_bf16": {
+        "bytes": 3075864192,
+        "mib": 2933.372681,
+        "mb_decimal": 3075.864192
+      },
+      "delta_compressed_vs_default_fp8": {
+        "bytes": -1707999232,
+        "mib": -1628.875,
+        "mb_decimal": -1707.999232
+      },
+      "active_m1_linear_traffic": {
+        "bytes": 884080640,
+        "mib": 843.125,
+        "mb_decimal": 884.08064
+      },
+      "fused_w4_dequant_scratch_sm120_m_le_1024_bytes": 0,
+      "fallback_w4_dequant_scratch_non_sm120_or_m_gt_1024_bytes": 67108864
+    },
+    "c7_q1_gptq_16_d05": {
+      "original_bf16_bytes": 2340681344,
+      "retained_bf16_bytes_compressed": 1451488896,
+      "dropped_bf16_bytes_compressed": 889192448,
+      "tied_embedding_lm_head_bytes": 268435456,
+      "tied_embedding_counted_once": true,
+      "fp8_shadow_bytes": 318767104,
+      "w4_packed_payload_bytes": 222298112,
+      "w4_scale_zero_metadata_bytes": 55574528,
+      "total_resident_compressed": {
+        "bytes": 2048128640,
+        "mib": 1953.247681,
+        "mb_decimal": 2048.12864
+      },
+      "total_resident_retain_bf16": {
+        "bytes": 2937321088,
+        "mib": 2801.247681,
+        "mb_decimal": 2937.321088
+      },
+      "delta_compressed_vs_default_fp8": {
+        "bytes": -812646400,
+        "mib": -775.0,
+        "mb_decimal": -812.6464
+      },
+      "active_m1_linear_traffic": {
+        "bytes": 1410334720,
+        "mib": 1345.0,
+        "mb_decimal": 1410.33472
+      },
+      "fused_w4_dequant_scratch_sm120_m_le_1024_bytes": 0,
+      "fallback_w4_dequant_scratch_non_sm120_or_m_gt_1024_bytes": 67108864
+    },
+    "c7_sens15_lmw4_d05": {
+      "original_bf16_bytes": 2340681344,
+      "retained_bf16_bytes_compressed": 1409545856,
+      "dropped_bf16_bytes_compressed": 931135488,
+      "tied_embedding_lm_head_bytes": 268435456,
+      "tied_embedding_counted_once": true,
+      "fp8_shadow_bytes": 134217728,
+      "w4_packed_payload_bytes": 299892736,
+      "w4_scale_zero_metadata_bytes": 74973184,
+      "total_resident_compressed": {
+        "bytes": 1918629504,
+        "mib": 1829.747681,
+        "mb_decimal": 1918.629504
+      },
+      "total_resident_retain_bf16": {
+        "bytes": 2849764992,
+        "mib": 2717.747681,
+        "mb_decimal": 2849.764992
+      },
+      "delta_compressed_vs_default_fp8": {
+        "bytes": -942145536,
+        "mib": -898.5,
+        "mb_decimal": -942.145536
+      },
+      "active_m1_linear_traffic": {
+        "bytes": 1381498880,
+        "mib": 1317.5,
+        "mb_decimal": 1381.49888
+      },
+      "fused_w4_dequant_scratch_sm120_m_le_1024_bytes": 0,
+      "fallback_w4_dequant_scratch_non_sm120_or_m_gt_1024_bytes": 67108864
+    },
+    "c7_sens16_gptq_d05": {
+      "original_bf16_bytes": 2340681344,
+      "retained_bf16_bytes_compressed": 1375991424,
+      "dropped_bf16_bytes_compressed": 964689920,
+      "tied_embedding_lm_head_bytes": 268435456,
+      "tied_embedding_counted_once": true,
+      "fp8_shadow_bytes": 251658240,
+      "w4_packed_payload_bytes": 241172480,
+      "w4_scale_zero_metadata_bytes": 60293120,
+      "total_resident_compressed": {
+        "bytes": 1929115264,
+        "mib": 1839.747681,
+        "mb_decimal": 1929.115264
+      },
+      "total_resident_retain_bf16": {
+        "bytes": 2893805184,
+        "mib": 2759.747681,
+        "mb_decimal": 2893.805184
+      },
+      "delta_compressed_vs_default_fp8": {
+        "bytes": -931659776,
+        "mib": -888.5,
+        "mb_decimal": -931.659776
+      },
+      "active_m1_linear_traffic": {
+        "bytes": 1425539072,
+        "mib": 1359.5,
+        "mb_decimal": 1425.539072
+      },
+      "fused_w4_dequant_scratch_sm120_m_le_1024_bytes": 0,
+      "fallback_w4_dequant_scratch_non_sm120_or_m_gt_1024_bytes": 67108864
+    }
+  },
+  "serving_runtime_budgets_64slots_576toks_ps16": {
+    "gpu_total_vram": {
+      "bytes": 8546484224,
+      "mib": 8150.5625,
+      "mb_decimal": 8546.484224
+    },
+    "cublaslt_workspace": {
+      "bytes": 33554432,
+      "mib": 32.0,
+      "mb_decimal": 33.554432
+    },
+    "conv_state_64slots": {
+      "bytes": 5242880,
+      "mib": 5.0,
+      "mb_decimal": 5.24288
+    },
+    "conv_checkpoint_64entries": {
+      "bytes": 5242880,
+      "mib": 5.0,
+      "mb_decimal": 5.24288
+    },
+    "prefill_workspace_576toks_fused_sm120": {
+      "bytes": 46170120,
+      "mib": 44.031258,
+      "mb_decimal": 46.17012
+    },
+    "w4_dequant_scratch_sm120_m_le_1024": {
+      "bytes": 0,
+      "mib": 0.0,
+      "mb_decimal": 0.0
+    },
+    "w4_dequant_scratch_fallback_non_sm120_or_m_gt_1024": {
+      "bytes": 67108864,
+      "mib": 64.0,
+      "mb_decimal": 67.108864
+    },
+    "sampling_workspace_65rows": {
+      "bytes": 550749,
+      "mib": 0.525235,
+      "mb_decimal": 0.550749
+    },
+    "gpu_batch_metadata": {
+      "bytes": 2072588,
+      "mib": 1.976574,
+      "mb_decimal": 2.072588
+    },
+    "temp_pool_budget_bf16_plus_fp8": {
+      "bytes": 167772160,
+      "mib": 160.0,
+      "mb_decimal": 167.77216
+    },
+    "cuda_graph_headroom": {
+      "bytes": 67108864,
+      "mib": 64.0,
+      "mb_decimal": 67.108864
+    },
+    "safety_headroom_10pct": {
+      "bytes": 854648422,
+      "mib": 815.05625,
+      "mb_decimal": 854.648422
+    },
+    "kv_page_size_bf16_ps16": {
+      "bytes": 196608,
+      "mib": 0.1875,
+      "mb_decimal": 0.196608
+    },
+    "notes": [
+      "Observed peak serving VRAM (Default FP8, 8 GiB RTX 5060): ~6,028 MiB (includes KV arena sized dynamically from remaining free VRAM after subtracting all fixed workspaces + 10% safety headroom).",
+      "Observed M58 soak RSS delta: +9.9 MiB (Default FP8), +1.2 MiB (c7_q1_gptq_16_d05); M60 extended soak measured separately in m60_stability_report.md."
+    ]
+  }
+}

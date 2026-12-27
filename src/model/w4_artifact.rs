@@ -210,9 +210,11 @@ impl W4WeightArtifact {
 
         ensure!(
             header.schema_version == W4_ARTIFACT_VERSION
+                && header.damp_percent.is_finite()
+                && header.damp_percent >= 0.0
                 && !header.sites.is_empty()
                 && header.sites.len() <= 77,
-            "invalid W4 header version or site count"
+            "invalid W4 header version, damping or site count"
         );
         let payload_len = size - 16 - hdr_len as u64;
         let mut cursor = 0u64;
@@ -249,6 +251,8 @@ impl W4WeightArtifact {
                     && k > 0
                     && matches!(group_size, 32 | 64)
                     && k.is_multiple_of(group_size)
+                    && entry.applied_damp_percent.is_finite()
+                    && entry.applied_damp_percent >= 0.0
                     && !sites.contains_key(&entry.site)
                     && !entry.site.is_empty(),
                 "invalid or duplicate W4 site"
@@ -458,6 +462,14 @@ mod tests {
             write(&invalid, &[0; 20])?;
             assert!(W4WeightArtifact::load(&path, None).is_err(), "{field}");
         }
+        let mut neg_damp = header.clone();
+        neg_damp["damp_percent"] = (-0.01).into();
+        write(&neg_damp, &[0; 20])?;
+        assert!(W4WeightArtifact::load(&path, None).is_err());
+        let mut neg_site_damp = header.clone();
+        neg_site_damp["sites"][0]["applied_damp_percent"] = (-0.01).into();
+        write(&neg_site_damp, &[0; 20])?;
+        assert!(W4WeightArtifact::load(&path, None).is_err());
         let mut duplicate = header["sites"][0].clone();
         duplicate["packed_offset"] = 20.into();
         duplicate["scale_zeros_offset"] = 36.into();

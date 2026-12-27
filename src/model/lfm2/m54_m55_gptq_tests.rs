@@ -2292,3 +2292,568 @@ fn qualify(confirm: bool) -> Result<()> {
     fs::write(report_path, serde_json::to_string_pretty(&report)?)?;
     Ok(())
 }
+
+/// M60.5: Exact first-token logit & EOS investigation for raw completion prompts across
+/// BF16, Default FP8, RTN Q1, c7_q1_gptq_16_d05, c7_sens16_gptq_d05, and c7_m1_gptq_64,
+/// comparing `no_bos` (current /api/generate & /v1/completions path) vs `with_bos` (`id=1`).
+#[test]
+#[ignore = "M60.5 raw completion EOS logit audit across all precision policies"]
+fn m60_raw_completion_eos_audit() -> Result<()> {
+    #[derive(Deserialize)]
+    struct RawItem {
+        id: String,
+        domain: String,
+        prompt: String,
+    }
+    #[derive(Deserialize)]
+    struct RawFile {
+        samples: Vec<RawItem>,
+    }
+    #[derive(Serialize)]
+    struct TopToken {
+        id: u32,
+        text: String,
+        logit: f32,
+        prob: f64,
+    }
+    #[derive(Serialize)]
+    struct PromptAuditRow {
+        policy: String,
+        bos_mode: String,
+        id: String,
+        domain: String,
+        prompt: String,
+        prompt_token_ids: Vec<u32>,
+        eos_logit: f32,
+        eos_rank: usize,
+        eos_prob: f64,
+        top5: Vec<TopToken>,
+        first_greedy_token: u32,
+        immediate_eos: bool,
+        greedy_tokens: Vec<u32>,
+        greedy_text: String,
+        prefill_vs_step_max_diff: Option<f32>,
+    }
+
+    let raw_file: RawFile = serde_json::from_str(&fs::read_to_string(
+        "target/m60_datasets/raw_completion_25.json",
+    )?)?;
+    let runtime = CudaRuntime::new(0)?;
+    let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let bos_id = 1u32;
+    let eos_id = 7u32;
+
+    let mut all_rows: Vec<PromptAuditRow> = Vec::new();
+    let specs: Vec<(&str, Option<&str>, Option<&str>)> = vec![
+        ("exact_bf16", None, None),
+        ("default_fp8", None, None),
+        (
+            "rtn_q1_baseline",
+            Some("docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json"),
+            None,
+        ),
+        (
+            "c7_q1_gptq_16_d05",
+            Some("docs/campaign_vii/policies/c7_q1_gptq_16_d05.json"),
+            Some("target/w4_artifacts/c7_q1_gptq_16_d05.w4bin"),
+        ),
+        (
+            "c7_sens16_gptq_d05",
+            Some("docs/campaign_vii/policies/c7_sens16_gptq_d05.json"),
+            Some("target/w4_artifacts/c7_sens16_gptq_d05.w4bin"),
+        ),
+        (
+            "c7_m1_gptq_64",
+            Some("docs/campaign_vii/policies/c7_m1_gptq_64.json"),
+            Some("target/w4_artifacts/c7_m1_gptq_64.w4bin"),
+        ),
+    ];
+
+    for (label, pol_path_opt, art_path_opt) in specs {
+        let mut model = Lfm2Model::load(&runtime, &model_dir())?;
+        if label == "default_fp8" {
+            model.install_fp8_policy(&runtime, &fp8_policy)?;
+        } else if let Some(pol_path) = pol_path_opt {
+            let pol: W4CompressionPolicy = serde_json::from_str(&fs::read_to_string(pol_path)?)?;
+            let fp8_opt = (pol.count_fp8_sites() > 0).then_some(&fp8_policy);
+            model.install_w4_policy_with_artifact(
+                &runtime,
+                &pol,
+                fp8_opt,
+                W4ResidencyMode::CompressedDeployment,
+                false,
+                art_path_opt.map(std::path::Path::new),
+            )?;
+        }
+        let mut cache = model.new_batch_cache(&runtime, 1, 256, 64, KvPageSize::P16)?;
+        let vocab = model.config().vocab_size;
+
+        for bos_mode in ["no_bos", "with_bos"] {
+            let mut imm_eos_count = 0usize;
+            for item in &raw_file.samples {
+                let mut toks = tokenizer.encode_text(&item.prompt)?;
+                if bos_mode == "with_bos" {
+                    toks.insert(0, bos_id);
+                }
+                cache.release(&runtime, 0)?;
+                cache.reserve(0, toks.len() + 24)?;
+                let pos: Vec<u32> = (0..toks.len() as u32).collect();
+                let slots = vec![0u32; toks.len()];
+                let seg_offs = vec![0u32, toks.len() as u32];
+                let seg_slots = vec![0u32];
+                let out_rows = vec![(toks.len() - 1) as u32];
+                let logits_t = model.forward_ragged_batch(
+                    &runtime,
+                    &mut cache,
+                    RaggedBatchInput {
+                        token_ids: &toks,
+                        positions: &pos,
+                        request_slots: &slots,
+                        segment_offsets: &seg_offs,
+                        segment_slots: &seg_slots,
+                        output_rows: &out_rows,
+                        execution_phase: ExecutionPhase::PurePrefill,
+                    },
+                )?;
+                let logits_bf16 = runtime.download(&logits_t)?;
+                ensure!(logits_bf16.len() == vocab);
+                let logits_f32: Vec<f32> = logits_bf16.iter().map(|v| f32::from(*v)).collect();
+
+                // Softmax & EOS rank
+                let max_l = logits_f32.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum_exp = 0.0f64;
+                for &v in &logits_f32 {
+                    sum_exp += ((v - max_l) as f64).exp();
+                }
+                let eos_logit = logits_f32[eos_id as usize];
+                let eos_prob = ((eos_logit - max_l) as f64).exp() / sum_exp;
+                let eos_rank = 1 + logits_f32.iter().filter(|&&v| v > eos_logit).count();
+
+                // Top-5 tokens
+                let mut idx_vals: Vec<(u32, f32)> = logits_f32
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as u32, v))
+                    .collect();
+                idx_vals.select_nth_unstable_by(5, |a, b| b.1.total_cmp(&a.1));
+                let mut top5_raw = idx_vals[..5].to_vec();
+                top5_raw.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top5: Vec<TopToken> = top5_raw
+                    .iter()
+                    .map(|&(id, logit)| TopToken {
+                        id,
+                        text: tokenizer
+                            .decode(&[id])
+                            .unwrap_or_else(|_| format!("<id:{id}>")),
+                        logit,
+                        prob: ((logit - max_l) as f64).exp() / sum_exp,
+                    })
+                    .collect();
+
+                let first_tok = top5[0].id;
+                let immediate_eos = first_tok == eos_id;
+                if immediate_eos {
+                    imm_eos_count += 1;
+                }
+
+                // Greedy decode up to 16 tokens from the prefilled cache
+                let mut generated: Vec<u32> = Vec::new();
+                let mut cur_tok = first_tok;
+                for cur_pos in (toks.len() as u32..).take(16) {
+                    if cur_tok == eos_id {
+                        break;
+                    }
+                    generated.push(cur_tok);
+                    let dec_logits = model.forward_decode_batch(
+                        &runtime,
+                        &mut cache,
+                        &[cur_tok],
+                        &[cur_pos],
+                        &[0],
+                    )?;
+                    let dec_host = runtime.download(&dec_logits)?;
+                    cur_tok = dec_host
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| f32::from(*a.1).total_cmp(&f32::from(*b.1)))
+                        .map(|(i, _)| i as u32)
+                        .unwrap_or(eos_id);
+                }
+                let greedy_text = tokenizer.decode(&generated).unwrap_or_default();
+
+                // For the reproduction prompt, also verify token-by-token decode matches prefill logits
+                let prefill_vs_step_max_diff = if item.id == "raw_00_m58_repro" {
+                    cache.release(&runtime, 0)?;
+                    cache.reserve(0, toks.len() + 2)?;
+                    let mut step_logits_f32 = Vec::new();
+                    for (p_idx, &tid) in toks.iter().enumerate() {
+                        let out_t = model.forward_decode_batch(
+                            &runtime,
+                            &mut cache,
+                            &[tid],
+                            &[p_idx as u32],
+                            &[0],
+                        )?;
+                        if p_idx + 1 == toks.len() {
+                            let h = runtime.download(&out_t)?;
+                            step_logits_f32 = h.iter().map(|v| f32::from(*v)).collect();
+                        }
+                    }
+                    let max_d = logits_f32
+                        .iter()
+                        .zip(step_logits_f32.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    Some(max_d)
+                } else {
+                    None
+                };
+
+                if item.id == "raw_00_m58_repro" {
+                    eprintln!(
+                        "[M60.5] {:20} {:8} | toks={:?} | eos_rank={} eos_p={:.4} eos_l={:.2} | top1=({}:'{}' p={:.4}) | imm_eos={} | prefill_vs_step={:?} | gen='{}'",
+                        label,
+                        bos_mode,
+                        toks,
+                        eos_rank,
+                        eos_prob,
+                        eos_logit,
+                        top5[0].id,
+                        top5[0].text,
+                        top5[0].prob,
+                        immediate_eos,
+                        prefill_vs_step_max_diff,
+                        greedy_text.replace('\n', "\\n")
+                    );
+                }
+
+                all_rows.push(PromptAuditRow {
+                    policy: label.into(),
+                    bos_mode: bos_mode.into(),
+                    id: item.id.clone(),
+                    domain: item.domain.clone(),
+                    prompt: item.prompt.clone(),
+                    prompt_token_ids: toks,
+                    eos_logit,
+                    eos_rank,
+                    eos_prob,
+                    top5,
+                    first_greedy_token: first_tok,
+                    immediate_eos,
+                    greedy_tokens: generated,
+                    greedy_text,
+                    prefill_vs_step_max_diff,
+                });
+            }
+            eprintln!(
+                "[M60.5 SUMMARY] {:20} {:8} | immediate_eos = {}/{}",
+                label,
+                bos_mode,
+                imm_eos_count,
+                raw_file.samples.len()
+            );
+        }
+        drop(cache);
+        drop(model);
+    }
+
+    fs::create_dir_all("docs/campaign_vii/m60")?;
+    fs::write(
+        "docs/campaign_vii/m60/m60_raw_completion_logits.json",
+        serde_json::to_string_pretty(&all_rows)?,
+    )?;
+    Ok(())
+}
+
+/// M60.4: Official WikiText-2-raw-v1 test subset teacher-forced NLL/PPL + KL evaluation.
+#[test]
+#[ignore = "M60.4 WikiText-2 test subset exact teacher-forced perplexity and KL evaluation"]
+fn m60_wikitext2_ppl_eval() -> Result<()> {
+    #[derive(Deserialize)]
+    struct WtSeq {
+        id: String,
+        domain: String,
+        text: String,
+    }
+    #[derive(Deserialize)]
+    struct WtFile {
+        sequences: Vec<WtSeq>,
+    }
+
+    let wt: WtFile = serde_json::from_str(&fs::read_to_string(
+        "target/m60_datasets/wikitext2_subset.json",
+    )?)?;
+    let runtime = CudaRuntime::new(0)?;
+    let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let bos = 1u32;
+
+    let mut seqs: Vec<PreparedSeq> = Vec::new();
+    let mut total_scored = 0usize;
+    for entry in &wt.sequences {
+        let mut ids = vec![bos];
+        ids.extend(tokenizer.encode_text(&entry.text)?);
+        let prefix_len = 64usize;
+        let max_total = prefix_len + 256 + 1;
+        if ids.len() > max_total {
+            ids.truncate(max_total);
+        }
+        if ids.len() <= prefix_len + 16 {
+            continue;
+        }
+        let scored_len = ids.len() - prefix_len - 1;
+        total_scored += scored_len;
+        seqs.push(PreparedSeq {
+            id: entry.id.clone(),
+            domain: entry.domain.clone(),
+            tokens: ids,
+            prefix_len,
+            scored_len,
+        });
+    }
+    eprintln!(
+        "[M60.4 WikiText-2] Prepared {} passages, {} total scored tokens",
+        seqs.len(),
+        total_scored
+    );
+
+    let bf16 = Lfm2Model::load(&runtime, &model_dir())?;
+    let (ref_logits, targets) = eval_batched_prefill_decode_collect(&runtime, &bf16, &seqs, 8)?;
+    drop(bf16);
+
+    let mut summaries = Vec::new();
+    let specs: Vec<(&str, Option<&str>, Option<&str>)> = vec![
+        ("default_fp8", None, None),
+        (
+            "rtn_q1_baseline",
+            Some("docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json"),
+            None,
+        ),
+        (
+            "c7_q1_gptq_16_d05",
+            Some("docs/campaign_vii/policies/c7_q1_gptq_16_d05.json"),
+            Some("target/w4_artifacts/c7_q1_gptq_16_d05.w4bin"),
+        ),
+        (
+            "c7_sens16_gptq_d05",
+            Some("docs/campaign_vii/policies/c7_sens16_gptq_d05.json"),
+            Some("target/w4_artifacts/c7_sens16_gptq_d05.w4bin"),
+        ),
+        (
+            "c7_m1_gptq_64",
+            Some("docs/campaign_vii/policies/c7_m1_gptq_64.json"),
+            Some("target/w4_artifacts/c7_m1_gptq_64.w4bin"),
+        ),
+    ];
+
+    for (label, pol_path_opt, art_path_opt) in specs {
+        let mut model = Lfm2Model::load(&runtime, &model_dir())?;
+        if label == "default_fp8" {
+            model.install_fp8_policy(&runtime, &fp8_policy)?;
+        } else if let Some(pol_path) = pol_path_opt {
+            let pol: W4CompressionPolicy = serde_json::from_str(&fs::read_to_string(pol_path)?)?;
+            let fp8_opt = (pol.count_fp8_sites() > 0).then_some(&fp8_policy);
+            model.install_w4_policy_with_artifact(
+                &runtime,
+                &pol,
+                fp8_opt,
+                W4ResidencyMode::CompressedDeployment,
+                false,
+                art_path_opt.map(std::path::Path::new),
+            )?;
+        }
+        let (cand_logits, _) = eval_batched_prefill_decode_collect(&runtime, &model, &seqs, 8)?;
+        let summary = summarize_against_ref(
+            label,
+            "wikitext2_test",
+            if label == "default_fp8" {
+                "fp8_default"
+            } else {
+                "compressed"
+            },
+            &seqs,
+            &ref_logits,
+            &cand_logits,
+            &targets,
+        )?;
+        eprintln!(
+            "[M60.4 WikiText-2] {:20} | ref_ppl={:.3} cand_ppl={:.3} delta={:+.2}% | KL={:.4} p95KL={:.4} | top1={:.4} top5={:.4} | p95Seq={:+.2}% wSeq={:+.2}%",
+            label,
+            summary.ref_ppl,
+            summary.cand_ppl,
+            summary.ppl_delta_pct,
+            summary.mean_kl,
+            summary.p95_kl,
+            summary.top1_agreement,
+            summary.top5_overlap,
+            summary.p95_seq_ppl_delta_pct,
+            summary.worst_seq_ppl_delta_pct
+        );
+        summaries.push(summary);
+        drop(model);
+    }
+
+    fs::create_dir_all("docs/campaign_vii/m60")?;
+    fs::write(
+        "docs/campaign_vii/m60/m60_wikitext2_ppl.json",
+        serde_json::to_string_pretty(&summaries)?,
+    )?;
+    Ok(())
+}
+
+/// M60.7: Boundary & fallback audit (dispatch thresholds, M=1025 dequant fallback, unaligned K,
+/// scratch budgeting, RetainBf16Reference vs CompressedDeployment, and CUDA Graph parity).
+#[test]
+#[ignore = "M60.7 W4 dispatch boundary, fallback scratch budgeting, and graph/eager parity audit"]
+fn m60_dispatch_and_fallback_audit() -> Result<()> {
+    let runtime = CudaRuntime::new(0)?;
+    let fp8_policy: Fp8PrecisionPolicy =
+        serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let pol: W4CompressionPolicy = serde_json::from_str(&fs::read_to_string(
+        "docs/campaign_vii/policies/c7_q1_gptq_16_d05.json",
+    )?)?;
+    let art = std::path::Path::new("target/w4_artifacts/c7_q1_gptq_16_d05.w4bin");
+
+    // 1. CompressedDeployment scratch budgeting & M=1025 fallback verification
+    let mut m_comp = Lfm2Model::load(&runtime, &model_dir())?;
+    m_comp.install_w4_policy_with_artifact(
+        &runtime,
+        &pol,
+        Some(&fp8_policy),
+        W4ResidencyMode::CompressedDeployment,
+        false,
+        Some(art),
+    )?;
+    assert!(!m_comp.w4_compressed_requires_dequant_scratch(576));
+    assert!(!m_comp.w4_compressed_requires_dequant_scratch(1024));
+    assert!(m_comp.w4_compressed_requires_dequant_scratch(1025));
+
+    // Exercise M=32, 33, 64, 576 (must use 0 MiB dequant scratch) and M=1025 (must fallback cleanly)
+    let mut cache = m_comp.new_batch_cache(&runtime, 1, 2048, 1025, KvPageSize::P16)?;
+    for m in [32usize, 33, 64, 576] {
+        cache.release(&runtime, 0)?;
+        cache.reserve(0, m)?;
+        let toks: Vec<u32> = (0..m).map(|i| if i == 0 { 1 } else { 42 }).collect();
+        let pos: Vec<u32> = (0..m as u32).collect();
+        let slots = vec![0u32; m];
+        let logits = m_comp.forward_ragged_batch(
+            &runtime,
+            &mut cache,
+            RaggedBatchInput {
+                token_ids: &toks,
+                positions: &pos,
+                request_slots: &slots,
+                segment_offsets: &[0, m as u32],
+                segment_slots: &[0],
+                output_rows: &[(m - 1) as u32],
+                execution_phase: ExecutionPhase::PurePrefill,
+            },
+        )?;
+        let host = runtime.download(&logits)?;
+        assert!(host.iter().all(|v| f32::from(*v).is_finite()));
+        let scratch_bytes = cache
+            .prefill_workspace
+            .as_ref()
+            .map_or(0, |ws| ws.dequant_bytes());
+        assert_eq!(
+            scratch_bytes, 0,
+            "M={m} unexpectedly allocated dequant scratch"
+        );
+    }
+    // Now M=1025 > DEFAULT_W4_COMPRESSED_FUSED_MAX_M=1024 -> exercises dequant+cuBLASLt fallback
+    cache.release(&runtime, 0)?;
+    cache.reserve(0, 1025)?;
+    let toks: Vec<u32> = (0..1025).map(|i| if i == 0 { 1 } else { 42 }).collect();
+    let pos: Vec<u32> = (0..1025u32).collect();
+    let slots = vec![0u32; 1025];
+    let logits_1025 = m_comp.forward_ragged_batch(
+        &runtime,
+        &mut cache,
+        RaggedBatchInput {
+            token_ids: &toks,
+            positions: &pos,
+            request_slots: &slots,
+            segment_offsets: &[0, 1025],
+            segment_slots: &[0],
+            output_rows: &[1024],
+            execution_phase: ExecutionPhase::PurePrefill,
+        },
+    )?;
+    let host_1025 = runtime.download(&logits_1025)?;
+    assert!(host_1025.iter().all(|v| f32::from(*v).is_finite()));
+    let fallback_scratch = cache
+        .prefill_workspace
+        .as_ref()
+        .map_or(0, |ws| ws.dequant_bytes());
+    assert_eq!(
+        fallback_scratch,
+        PrefillWorkspace::w4_dequant_scratch_bytes(m_comp.config()),
+        "M=1025 fallback scratch size must match budgeted w4_dequant_scratch_bytes"
+    );
+    eprintln!(
+        "[M60.7 FALLBACK] M=32/33/64/576 scratch=0 B | M=1025 fallback scratch={} B ({} MiB) finite=OK",
+        fallback_scratch,
+        fallback_scratch / (1024 * 1024)
+    );
+    drop(cache);
+    drop(m_comp);
+
+    // 2. RetainBf16Reference residency & CUDA Graph vs eager parity (B=1, 8, 16)
+    let mut m_ret = Lfm2Model::load(&runtime, &model_dir())?;
+    m_ret.install_w4_policy_with_artifact(
+        &runtime,
+        &pol,
+        Some(&fp8_policy),
+        W4ResidencyMode::RetainBf16Reference,
+        false,
+        Some(art),
+    )?;
+    assert!(!m_ret.w4_compressed_requires_dequant_scratch(1025));
+    for b in [1usize, 8, 16] {
+        let mut c_eager = m_ret.new_batch_cache(&runtime, b, 256, b * 12, KvPageSize::P16)?;
+        let mut c_graph = m_ret.new_batch_cache(&runtime, b, 256, b * 12, KvPageSize::P16)?;
+        let mut ex_eager = m_ret.new_decode_executor(&runtime, b)?;
+        ex_eager.set_cuda_graphs_enabled_for_test(false);
+        let mut ex_graph = m_ret.new_decode_executor(&runtime, b)?;
+        ex_graph.set_cuda_graphs_enabled_for_test(true);
+        let toks: Vec<u32> = (0..b).map(|i| 10 + i as u32).collect();
+        let slots: Vec<u32> = (0..b as u32).collect();
+        let seg_offs: Vec<u32> = (0..=b as u32).collect();
+        for s in 0..b {
+            c_eager.reserve(s, 140)?;
+            c_graph.reserve(s, 140)?;
+        }
+        c_eager.prime_context(&runtime, b, 128)?;
+        c_graph.prime_context(&runtime, b, 128)?;
+        let pos_128 = vec![128u32; b];
+        let inp = RaggedBatchInput {
+            token_ids: &toks,
+            positions: &pos_128,
+            request_slots: &slots,
+            segment_offsets: &seg_offs,
+            segment_slots: &slots,
+            output_rows: &slots,
+            execution_phase: ExecutionPhase::PureDecode,
+        };
+        let t_e = runtime.download(
+            m_ret
+                .try_forward_ragged_decode(&runtime, &mut c_eager, &mut ex_eager, &inp)?
+                .context("expected eager decode")?,
+        )?;
+        let t_g = runtime.download(
+            m_ret
+                .try_forward_ragged_decode(&runtime, &mut c_graph, &mut ex_graph, &inp)?
+                .context("expected graph decode")?,
+        )?;
+        assert_eq!(t_e, t_g, "B={b} graph vs eager token mismatch");
+        let (entries, _clock) = ex_graph.graph_stats();
+        assert!(entries >= 1, "B={b} expected cached CUDA graph");
+    }
+    eprintln!(
+        "[M60.7 GRAPH PARITY] RetainBf16Reference B=1,8,16 graphed vs eager exact token parity PASS"
+    );
+    Ok(())
+}

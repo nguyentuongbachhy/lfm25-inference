@@ -1,0 +1,612 @@
+{
+  "B": {
+    "arm": "B",
+    "test_all_endpoints_rc": 0,
+    "test_resilience_soak_rc": 0,
+    "soak_data": {
+      "checks": {
+        "security_and_models_metadata": "PASS",
+        "unsupported_openai_params_rejected": "PASS",
+        "ollama_generate_options_and_utc_date": "PASS",
+        "structured_output_utf8_and_strict_allowlist": {
+          "status": "PASS",
+          "vn_sample": {
+            "city": "H\u00e0 N\u1ed9i",
+            "country": "Vi\u1ec7t Nam"
+          }
+        },
+        "namespace_isolation": {
+          "status": "PASS",
+          "beta_cached_tokens": 0,
+          "alpha_cached_tokens": 416
+        },
+        "slow_reader_isolation": {
+          "status": "PASS",
+          "unrelated_fast_ms": 22.68
+        }
+      },
+      "soak": {
+        "waves": 40,
+        "concurrency": 6,
+        "requests_ok": 240,
+        "requests_err": 0,
+        "mean_latency_ms": 109.57,
+        "max_latency_ms": 200.63,
+        "vram_start_mib": 6026,
+        "vram_end_mib": 6028,
+        "vram_delta_mib": 2,
+        "rss_start_kb": 733052,
+        "rss_end_kb": 743228,
+        "rss_delta_kb": 10176
+      }
+    },
+    "metrics_before_cancel": {
+      "admitted_total": 254,
+      "completed_total": 253,
+      "cancelled_total": 1,
+      "rejected_total": 0,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 0,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 85,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 85,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 0.8821297120274062,
+          "samples": 1092,
+          "mean_abs_err_ms": 0.3887662025617271
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.7474742338108336,
+          "samples": 29,
+          "mean_abs_err_ms": 0.8502052415338792
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.7930397328668317,
+          "samples": 39,
+          "mean_abs_err_ms": 0.6508628863305356
+        }
+      ]
+    },
+    "cancel_chunks": [
+      3,
+      3,
+      3,
+      3
+    ],
+    "metrics_after_cancel": {
+      "admitted_total": 258,
+      "completed_total": 253,
+      "cancelled_total": 5,
+      "rejected_total": 0,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 0,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 83,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 83,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 0.9035030770968628,
+          "samples": 1094,
+          "mean_abs_err_ms": 0.389543080144261
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.7474742338108336,
+          "samples": 29,
+          "mean_abs_err_ms": 0.8502052415338792
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.7841368486144643,
+          "samples": 40,
+          "mean_abs_err_ms": 0.6552150882113942
+        }
+      ]
+    },
+    "overload_48": {
+      "offered": 48,
+      "completed_ok": 3,
+      "rejected_503": 45,
+      "other_errors": 0,
+      "wall_s": 0.62
+    },
+    "metrics_after_overload": {
+      "admitted_total": 261,
+      "completed_total": 256,
+      "cancelled_total": 5,
+      "rejected_total": 45,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 45,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 383,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 383,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 0.9035030770968628,
+          "samples": 1094,
+          "mean_abs_err_ms": 0.389543080144261
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 0.7779565860128015,
+          "samples": 31,
+          "mean_abs_err_ms": 0.9743029909697494
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.8522465160909308,
+          "samples": 33,
+          "mean_abs_err_ms": 1.8379217301845723
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.8799762885913075,
+          "samples": 44,
+          "mean_abs_err_ms": 1.285675976880723
+        }
+      ]
+    },
+    "recovery_request": {
+      "tokens": 16,
+      "prompt": 20,
+      "cached": 0,
+      "ttft": 17.272848000175145,
+      "tpot": 6.978742533344,
+      "total": 121.95398600033514
+    },
+    "metrics_final": {
+      "admitted_total": 262,
+      "completed_total": 257,
+      "cancelled_total": 5,
+      "rejected_total": 45,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 45,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 383,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 383,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 1.1817712950996786,
+          "samples": 1109,
+          "mean_abs_err_ms": 0.3993587940845443
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 0.7779565860128015,
+          "samples": 31,
+          "mean_abs_err_ms": 0.9743029909697494
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.8541894426759944,
+          "samples": 34,
+          "mean_abs_err_ms": 1.7889959373099138
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.8799762885913075,
+          "samples": 44,
+          "mean_abs_err_ms": 1.285675976880723
+        }
+      ]
+    },
+    "gpu_telemetry": {
+      "samples": 22,
+      "mem_mhz_min": 9001,
+      "mem_mhz_max": 12001,
+      "temp_c_max": 68,
+      "power_w_max": 84.48,
+      "vram_mib_start": 6026,
+      "vram_mib_end": 6030,
+      "vram_mib_max": 6030
+    }
+  },
+  "Q": {
+    "arm": "Q",
+    "test_all_endpoints_rc": 0,
+    "test_resilience_soak_rc": 0,
+    "soak_data": {
+      "checks": {
+        "security_and_models_metadata": "PASS",
+        "unsupported_openai_params_rejected": "PASS",
+        "ollama_generate_options_and_utc_date": "PASS",
+        "structured_output_utf8_and_strict_allowlist": {
+          "status": "PASS",
+          "vn_sample": {
+            "city": "H\u00e0 N\u1ed9i",
+            "country": "Vi\u1ec7t Nam"
+          }
+        },
+        "namespace_isolation": {
+          "status": "PASS",
+          "beta_cached_tokens": 0,
+          "alpha_cached_tokens": 416
+        },
+        "slow_reader_isolation": {
+          "status": "PASS",
+          "unrelated_fast_ms": 17.59
+        }
+      },
+      "soak": {
+        "waves": 40,
+        "concurrency": 6,
+        "requests_ok": 240,
+        "requests_err": 0,
+        "mean_latency_ms": 98.34,
+        "max_latency_ms": 172.48,
+        "vram_start_mib": 5258,
+        "vram_end_mib": 5260,
+        "vram_delta_mib": 2,
+        "rss_start_kb": 879508,
+        "rss_end_kb": 881128,
+        "rss_delta_kb": 1620
+      }
+    },
+    "metrics_before_cancel": {
+      "admitted_total": 254,
+      "completed_total": 253,
+      "cancelled_total": 1,
+      "rejected_total": 0,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 0,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 82,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 82,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 0.9673243418707027,
+          "samples": 1090,
+          "mean_abs_err_ms": 0.43964994151844006
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.6947313115020257,
+          "samples": 20,
+          "mean_abs_err_ms": 1.2672338771332574
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.7252661816001419,
+          "samples": 40,
+          "mean_abs_err_ms": 0.6763383938897484
+        }
+      ]
+    },
+    "cancel_chunks": [
+      3,
+      3,
+      3,
+      3
+    ],
+    "metrics_after_cancel": {
+      "admitted_total": 258,
+      "completed_total": 253,
+      "cancelled_total": 5,
+      "rejected_total": 0,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 0,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 82,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 82,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 0.9455941533643998,
+          "samples": 1092,
+          "mean_abs_err_ms": 0.4402625991268022
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.6947313115020257,
+          "samples": 20,
+          "mean_abs_err_ms": 1.2672338771332574
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.7169265164409608,
+          "samples": 41,
+          "mean_abs_err_ms": 0.6771148162599491
+        }
+      ]
+    },
+    "overload_48": {
+      "offered": 48,
+      "completed_ok": 3,
+      "rejected_503": 45,
+      "other_errors": 0,
+      "wall_s": 0.61
+    },
+    "metrics_after_overload": {
+      "admitted_total": 261,
+      "completed_total": 256,
+      "cancelled_total": 5,
+      "rejected_total": 45,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 45,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 384,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 384,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 0.9455941533643998,
+          "samples": 1092,
+          "mean_abs_err_ms": 0.4402625991268022
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 0.7501157155549923,
+          "samples": 31,
+          "mean_abs_err_ms": 0.9421619852266797
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.8200060330622371,
+          "samples": 24,
+          "mean_abs_err_ms": 2.9543368293652654
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.82409561028087,
+          "samples": 45,
+          "mean_abs_err_ms": 1.467437381653685
+        }
+      ]
+    },
+    "recovery_request": {
+      "tokens": 16,
+      "prompt": 20,
+      "cached": 0,
+      "ttft": 14.452121000431362,
+      "tpot": 5.319424733352207,
+      "total": 94.24349200071447
+    },
+    "metrics_final": {
+      "admitted_total": 262,
+      "completed_total": 257,
+      "cancelled_total": 5,
+      "rejected_total": 45,
+      "rejected_queue_full": 0,
+      "rejected_bad_request": 0,
+      "rejected_context_limit": 0,
+      "rejected_tpot_slo": 0,
+      "rejected_ttft_slo": 45,
+      "rejected_slots_exhausted": 0,
+      "rejected_kv_exhausted": 0,
+      "rejected_expired_deadline": 0,
+      "rejected_prefix_attach": 0,
+      "active_slots": 0,
+      "kv_allocated_pages": 384,
+      "kv_reserved_pages": 0,
+      "kv_total_pages": 13292,
+      "radix_cached_pages": 384,
+      "regime_calibration": [
+        {
+          "regime": "short_interactive",
+          "scale": 1.1283827829595166,
+          "samples": 1107,
+          "mean_abs_err_ms": 0.44230083753692623
+        },
+        {
+          "regime": "long_low_batch",
+          "scale": 0.7501157155549923,
+          "samples": 31,
+          "mean_abs_err_ms": 0.9421619852266797
+        },
+        {
+          "regime": "long_high_batch",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "large_batch_short",
+          "scale": 1.0,
+          "samples": 0,
+          "mean_abs_err_ms": null
+        },
+        {
+          "regime": "pure_prefill",
+          "scale": 0.8145488507970563,
+          "samples": 25,
+          "mean_abs_err_ms": 2.854124027850149
+        },
+        {
+          "regime": "mixed_prefill_decode",
+          "scale": 0.82409561028087,
+          "samples": 45,
+          "mean_abs_err_ms": 1.467437381653685
+        }
+      ]
+    },
+    "gpu_telemetry": {
+      "samples": 20,
+      "mem_mhz_min": 9001,
+      "mem_mhz_max": 11001,
+      "temp_c_max": 70,
+      "power_w_max": 83.2,
+      "vram_mib_start": 5258,
+      "vram_mib_end": 5262,
+      "vram_mib_max": 5262
+    }
+  }
+}

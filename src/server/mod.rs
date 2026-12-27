@@ -1028,7 +1028,7 @@ async fn tokenize_prompt(
     let remaining = deadline.saturating_duration_since(Instant::now());
     let result = tokio::time::timeout(
         remaining,
-        tokio::task::spawn_blocking(move || tokenizer.encode_text(&prompt)),
+        tokio::task::spawn_blocking(move || tokenizer.encode_completion_prompt(&prompt)),
     )
     .await;
     match result {

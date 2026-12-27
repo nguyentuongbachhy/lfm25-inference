@@ -422,74 +422,87 @@ impl Lfm2Model {
         let mut enabled_w4 = 0usize;
         let mut dropped_bf16_bytes = 0usize;
 
-        for (layer_idx, layer) in self.weights.layers.iter_mut().enumerate() {
-            let mut apply = |site_name: String, weight: &mut LinearWeight| -> Result<()> {
-                let g = w4_policy
-                    .site_assignments
-                    .get(&site_name)
-                    .copied()
-                    .and_then(W4SitePrecision::w4_group_size);
-                let pre = if g.is_some() {
+        let upload_result: Result<()> = (|| {
+            for (layer_idx, layer) in self.weights.layers.iter_mut().enumerate() {
+                let mut apply = |site_name: String, weight: &mut LinearWeight| -> Result<()> {
+                    let g = w4_policy
+                        .site_assignments
+                        .get(&site_name)
+                        .copied()
+                        .and_then(W4SitePrecision::w4_group_size);
+                    let pre = if g.is_some() {
+                        if let Some(art) = precalibrated_artifact.as_ref() {
+                            Some(art.sites.get(&site_name).with_context(|| {
+                                format!(
+                                    "W4 artifact is missing calibrated weights for site '{site_name}'"
+                                )
+                            })?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    enabled_w4 += install_linear_w4_asym(runtime, weight, g, use_mse_clip, pre)?;
+                    Ok(())
+                };
+                apply(
+                    format!("layers.{layer_idx}.mlp.gate_up"),
+                    &mut layer.feed_forward.gate_up,
+                )?;
+                apply(
+                    format!("layers.{layer_idx}.mlp.down"),
+                    &mut layer.feed_forward.down,
+                )?;
+                match &mut layer.operator {
+                    OperatorWeights::Conv(c) => {
+                        apply(format!("layers.{layer_idx}.conv.input"), &mut c.input)?;
+                        apply(format!("layers.{layer_idx}.conv.output"), &mut c.output)?;
+                    }
+                    OperatorWeights::Attention(a) => {
+                        apply(format!("layers.{layer_idx}.attention.query"), &mut a.query)?;
+                        apply(format!("layers.{layer_idx}.attention.key"), &mut a.key)?;
+                        apply(format!("layers.{layer_idx}.attention.value"), &mut a.value)?;
+                        apply(
+                            format!("layers.{layer_idx}.attention.output"),
+                            &mut a.output,
+                        )?;
+                    }
+                }
+            }
+            let lm_g = w4_policy
+                .site_assignments
+                .get("lm_head")
+                .copied()
+                .and_then(W4SitePrecision::w4_group_size);
+            let lm_pre =
+                if lm_g.is_some() {
                     if let Some(art) = precalibrated_artifact.as_ref() {
-                        Some(art.sites.get(&site_name).with_context(|| {
-                            format!(
-                                "W4 artifact is missing calibrated weights for site '{site_name}'"
-                            )
-                        })?)
+                        Some(art.sites.get("lm_head").context(
+                            "W4 artifact is missing calibrated weights for site 'lm_head'",
+                        )?)
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                enabled_w4 += install_linear_w4_asym(runtime, weight, g, use_mse_clip, pre)?;
-                Ok(())
-            };
-            apply(
-                format!("layers.{layer_idx}.mlp.gate_up"),
-                &mut layer.feed_forward.gate_up,
-            )?;
-            apply(
-                format!("layers.{layer_idx}.mlp.down"),
-                &mut layer.feed_forward.down,
-            )?;
-            match &mut layer.operator {
-                OperatorWeights::Conv(c) => {
-                    apply(format!("layers.{layer_idx}.conv.input"), &mut c.input)?;
-                    apply(format!("layers.{layer_idx}.conv.output"), &mut c.output)?;
-                }
-                OperatorWeights::Attention(a) => {
-                    apply(format!("layers.{layer_idx}.attention.query"), &mut a.query)?;
-                    apply(format!("layers.{layer_idx}.attention.key"), &mut a.key)?;
-                    apply(format!("layers.{layer_idx}.attention.value"), &mut a.value)?;
-                    apply(
-                        format!("layers.{layer_idx}.attention.output"),
-                        &mut a.output,
-                    )?;
-                }
-            }
+            enabled_w4 +=
+                install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip, lm_pre)?;
+            runtime.synchronize()?;
+            Ok(())
+        })();
+        if let Err(err) = upload_result {
+            // Roll back any partially uploaded W4/decode-FP8 tensors so a failed
+            // install leaves zero leaked VRAM and a clean BF16 reference model.
+            self.weights.lm_head_w4_asym = None;
+            self.weights.lm_head_decode_fp8 = None;
+            self.weights.for_each_body_linear(|w| {
+                w.w4_asym = None;
+                w.decode_fp8 = None;
+            });
+            return Err(err);
         }
-        let lm_g = w4_policy
-            .site_assignments
-            .get("lm_head")
-            .copied()
-            .and_then(W4SitePrecision::w4_group_size);
-        let lm_pre = if lm_g.is_some() {
-            if let Some(art) = precalibrated_artifact.as_ref() {
-                Some(
-                    art.sites
-                        .get("lm_head")
-                        .context("W4 artifact is missing calibrated weights for site 'lm_head'")?,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        enabled_w4 +=
-            install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip, lm_pre)?;
-        runtime.synchronize()?;
 
         // Only discard source tensors after every upload has completed. An error
         // during installation must leave the BF16 reference fully executable.
