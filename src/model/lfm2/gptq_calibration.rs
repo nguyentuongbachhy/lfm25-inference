@@ -79,6 +79,46 @@ impl Lfm2Model {
         cfg: &GptqCalibrationConfig,
         output_path: &Path,
     ) -> Result<GptqCalibrationSummary> {
+        ensure!(
+            !self.w4_enabled && !self.has_installed_fp8_weights() && !self.w4_compressed_residency,
+            "GPTQ requires a fresh BF16 model"
+        );
+        ensure!(
+            !output_path.try_exists()?,
+            "refusing to overwrite an existing calibration artifact"
+        );
+        let result = self.calibrate_sequential(runtime, w4_policy, sequences, cfg, output_path);
+        // Temporary upstream weights belong only to the offline calibration pass.
+        // Always release them, including after a failed CUDA operation or write.
+        self.weights.lm_head_w4_asym = None;
+        for layer in &mut self.weights.layers {
+            layer.feed_forward.gate_up.w4_asym = None;
+            layer.feed_forward.down.w4_asym = None;
+            match &mut layer.operator {
+                OperatorWeights::Conv(c) => {
+                    c.input.w4_asym = None;
+                    c.output.w4_asym = None;
+                }
+                OperatorWeights::Attention(a) => {
+                    a.query.w4_asym = None;
+                    a.key.w4_asym = None;
+                    a.value.w4_asym = None;
+                    a.output.w4_asym = None;
+                }
+            }
+        }
+
+        result
+    }
+
+    fn calibrate_sequential(
+        &mut self,
+        runtime: &CudaRuntime,
+        w4_policy: &W4CompressionPolicy,
+        sequences: &[Vec<u32>],
+        cfg: &GptqCalibrationConfig,
+        output_path: &Path,
+    ) -> Result<GptqCalibrationSummary> {
         let start_time = Instant::now();
         ensure!(
             !sequences.is_empty(),
@@ -95,10 +135,6 @@ impl Lfm2Model {
         let total_tokens: usize = sequences.iter().map(Vec::len).sum();
         ensure!(total_tokens > 0, "GPTQ calibration sequences are empty");
 
-        ensure!(
-            !self.w4_enabled && !self.has_installed_fp8_weights() && !self.w4_compressed_residency,
-            "GPTQ requires a fresh BF16 model"
-        );
         ensure!(
             w4_policy.uses_gptq_recipe()
                 && w4_policy.count_w4_sites() > 0

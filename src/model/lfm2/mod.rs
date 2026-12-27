@@ -586,6 +586,10 @@ impl Lfm2Model {
         policy: &Fp8PrecisionPolicy,
         require_v2_provenance: bool,
     ) -> Result<usize> {
+        ensure!(
+            !self.w4_enabled,
+            "reload BF16 weights before replacing W4 with FP8"
+        );
         let enabled = self.install_fp8_policy_for_bank(
             runtime,
             policy,

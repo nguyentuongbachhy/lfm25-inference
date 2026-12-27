@@ -27,13 +27,10 @@ pub(crate) fn gptq_accumulate_hessian(
         k_dim * k_dim
     );
     unsafe {
-        runtime.kernels().gptq_quantize().launch_accumulate_hessian(
-            runtime.stream(),
-            x.storage(),
-            h_raw,
-            t_rows,
-            k_dim,
-        )
+        runtime
+            .kernels()
+            .gptq_quantize()?
+            .launch_accumulate_hessian(runtime.stream(), x.storage(), h_raw, t_rows, k_dim)
     }
 }
 
@@ -66,7 +63,7 @@ pub(crate) fn gptq_prepare_hessian_inverse_chol(
         k_dim * k_dim
     );
 
-    let kernels = runtime.kernels().gptq_quantize();
+    let kernels = runtime.kernels().gptq_quantize()?;
     let stream = runtime.stream();
     let scale = 2.0f32 / (total_tokens as f32);
 
@@ -188,7 +185,7 @@ pub(crate) fn gptq_quantize_weight_w4_asym(
     );
 
     let stream = runtime.stream();
-    let kernels = runtime.kernels().gptq_quantize();
+    let kernels = runtime.kernels().gptq_quantize()?;
     let mut w_f32: CudaSlice<f32> = stream
         .alloc_zeros(n * k)
         .context("failed to allocate GPTQ FP32 working weight")?;

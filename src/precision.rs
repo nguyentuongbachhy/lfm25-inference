@@ -241,8 +241,15 @@ impl W4CompressionPolicy {
     }
 
     pub fn startup_warning(&self) -> String {
+        let detail = match self.name.as_str() {
+            "q1_prot_top16_g32_cvfp8" | "b1_prot_top40_g32_cvfp8" => {
+                "The original Campaign VI policy missed the M47 strict gate."
+            }
+            "m1_prot_top64_g32_lmfp8" => "The original Campaign VI policy FAILED BOTH M47 gates.",
+            _ => "This execution configuration has no production qualification.",
+        };
         format!(
-            "EXPERIMENTAL W4A16 policy '{}' [tier={}]. No runtime promotion. Campaign VI Q1 missed the strict gate and M1 FAILED BOTH gates. Omit --w4-policy for default FP8.",
+            "EXPERIMENTAL W4A16 policy '{}' [tier={}]. {detail} Omit --w4-policy for default FP8.",
             self.name,
             self.effective_acceptance_tier()
         )
@@ -1238,6 +1245,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn metadata_cannot_certify_a_w4_policy() {
+        let raw =
+            std::fs::read_to_string("docs/campaign_vii/policies/c7_q1_gptq_16_d05.json").unwrap();
+        let mut policy: W4CompressionPolicy = serde_json::from_str(&raw).unwrap();
+        policy.acceptance_tier = Some("strict_quality_accepted_opt_in".into());
+        policy.quality_tradeoff_note = Some("QUALITY-ACCEPTED".into());
+        assert_eq!(
+            policy.effective_acceptance_tier(),
+            "experimental_quality_tradeoff"
+        );
+        assert!(!policy.startup_warning().contains("QUALITY-ACCEPTED"));
     }
 
     #[test]
