@@ -599,6 +599,11 @@ impl DecodeExecutor {
     }
 
     #[cfg(test)]
+    pub(super) fn graph_stats(&self) -> (usize, u64) {
+        (self.cuda_graphs.graphs.len(), self.cuda_graphs.clock)
+    }
+
+    #[cfg(test)]
     pub(super) fn set_cuda_graphs_enabled_for_test(&mut self, enabled: bool) {
         self.cuda_graphs.enabled = enabled;
     }

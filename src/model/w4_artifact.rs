@@ -389,3 +389,83 @@ impl W4WeightArtifact {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m59_reject_malformed_artifacts() -> Result<()> {
+        let dir = Path::new("target/campaign_vii/tmp");
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("test-{}.w4bin", std::process::id()));
+        let mut header = serde_json::json!({
+            "schema_version":1,"policy_name":"unit","quantization_recipe":"test",
+            "model_weights_sha256_prefix":"abcdabcd","config_sha256_prefix":"abcdabcd",
+            "tokenizer_sha256_prefix":"abcdabcd","calibration_corpus_sha256":"a".repeat(64),
+            "calibration_sequences":1,"calibration_tokens":32,"damp_percent":0.05,"clip_steps":16,
+            "sites":[{"site":"lm_head","n":1,"k":32,"group_size":32,
+            "packed_offset":0,"packed_u32_len":4,"scale_zeros_offset":16,"scale_zeros_u32_len":1,
+            "applied_damp_percent":0.05}]
+        });
+        let write = |header: &serde_json::Value, payload: &[u8]| -> Result<()> {
+            let json = serde_json::to_vec(header)?;
+            std::fs::write(
+                &path,
+                [
+                    &W4_ARTIFACT_MAGIC[..],
+                    &1u32.to_le_bytes(),
+                    &(json.len() as u32).to_le_bytes(),
+                    &json,
+                    payload,
+                ]
+                .concat(),
+            )?;
+            Ok(())
+        };
+        write(&header, &[0; 20])?;
+        let digest = W4WeightArtifact::load(&path, None)?.sha256;
+        W4WeightArtifact::load(&path, Some(&digest))?;
+        for bad in ["", &digest[..8], &"f".repeat(64)] {
+            assert!(W4WeightArtifact::load(&path, Some(bad)).is_err());
+        }
+        for size in [0, 19, 21] {
+            write(&header, &vec![0; size])?;
+            assert!(W4WeightArtifact::load(&path, None).is_err());
+        }
+        write(&header, &[255; 20])?;
+        assert!(W4WeightArtifact::load(&path, None).is_err());
+        for (field, value) in [
+            ("k", u64::MAX),
+            ("n", u64::MAX),
+            ("packed_offset", u64::MAX),
+            ("packed_u32_len", u64::MAX),
+            ("group_size", 0),
+            ("scale_zeros_offset", 12),
+        ] {
+            let mut invalid = header.clone();
+            invalid["sites"][0][field] = value.into();
+            write(&invalid, &[0; 20])?;
+            assert!(W4WeightArtifact::load(&path, None).is_err(), "{field}");
+        }
+        let mut duplicate = header["sites"][0].clone();
+        duplicate["packed_offset"] = 20.into();
+        duplicate["scale_zeros_offset"] = 36.into();
+        header["sites"][1] = duplicate;
+        write(&header, &[0; 40])?;
+        assert!(W4WeightArtifact::load(&path, None).is_err());
+        std::fs::write(
+            &path,
+            [
+                &W4_ARTIFACT_MAGIC[..],
+                &1u32.to_le_bytes(),
+                &u32::MAX.to_le_bytes(),
+                &[0; 20],
+            ]
+            .concat(),
+        )?;
+        assert!(W4WeightArtifact::load(&path, None).is_err());
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}

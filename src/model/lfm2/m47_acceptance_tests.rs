@@ -1115,8 +1115,8 @@ fn m47_5_compressed_prefill_characterization() -> Result<()> {
                 )
             }
         })?;
-        // Traffic: read 0.5625 B/param (packed + FP16 scale/zero) + write 2.0 B/param (BF16) = 2.5625 B/param
-        let deq_bytes = (n * k) as f64 * 2.5625;
+        // Traffic: read 0.625 B/param (packed + FP16 scale/zero) + write 2.0 B/param (BF16) = 2.625 B/param
+        let deq_bytes = (n * k) as f64 * 2.625;
         let deq_bw_gbs = (deq_bytes / 1e9) / (deq_ms / 1e3);
 
         for &m in &ms {
@@ -1147,8 +1147,20 @@ fn m47_5_compressed_prefill_characterization() -> Result<()> {
                 linear_w4_asym_into(&runtime, &x, &packed, &sz, n, k, 32, &mut y)
             })?;
 
-            let fused_kind = if m <= 2 { "w4_gemv" } else { "w4_wmma" };
-            let (active_ms, active_path) = if m <= 32 {
+            let sm120 = runtime.compute_capability()? == (12, 0);
+            let fused_kind = if m <= 2 {
+                "w4_gemv"
+            } else if sm120 {
+                "w4_mma"
+            } else {
+                "w4_wmma"
+            };
+            let (active_ms, active_path) = if m
+                <= if sm120 {
+                    crate::precision::DEFAULT_W4_COMPRESSED_FUSED_MAX_M
+                } else {
+                    32
+                } {
                 (fused_ms, format!("fused_{fused_kind}"))
             } else {
                 (deq_bf16_ms, "dequant_plus_bf16".to_string())
@@ -1186,126 +1198,9 @@ fn m47_5_compressed_prefill_characterization() -> Result<()> {
         "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json",
     )?)?;
 
-    let measure_model_ms = |model: &Lfm2Model| -> Result<(Vec<f64>, Vec<f64>)> {
-        let mut prefill_ms = Vec::with_capacity(ms.len());
-        let page_size = KvPageSize::P16;
-        for &m in &ms {
-            let pages = (m + 32).div_ceil(page_size.value());
-            let mut cache = model.new_batch_cache(&runtime, 1, m.max(1), pages, page_size)?;
-            let toks: Vec<u32> = (0..m).map(|i| 100 + (i as u32 % 500)).collect();
-            let pos: Vec<u32> = (0..m).map(|i| i as u32).collect();
-            let rslots = vec![0u32; m];
-            let seg_offs = [0u32, m as u32];
-            let seg_slots = [0u32];
-            let out_rows = [(m - 1) as u32];
-            let (lat, _) = time_gpu_ms(&runtime, 3, 12, || {
-                cache.release(&runtime, 0)?;
-                cache.reserve(0, m + 16)?;
-                let _ = model.forward_ragged_batch(
-                    &runtime,
-                    &mut cache,
-                    RaggedBatchInput {
-                        token_ids: &toks,
-                        positions: &pos,
-                        request_slots: &rslots,
-                        segment_offsets: &seg_offs,
-                        segment_slots: &seg_slots,
-                        output_rows: &out_rows,
-                        execution_phase: ExecutionPhase::PurePrefill,
-                    },
-                )?;
-                Ok(())
-            })?;
-            prefill_ms.push(lat);
-        }
-
-        // Mixed prefill/decode interference: B=4 active decodes at ctx=512 + 1 prefill chunk M in {32, 128, 512}
-        let mut mixed_ms = Vec::new();
-        let decode_b = 4usize;
-        let decode_ctx = 512usize;
-        for &chunk_m in &[32usize, 128, 512] {
-            let total_slots = decode_b + 1;
-            let pages = decode_b * (decode_ctx + 64).div_ceil(page_size.value())
-                + (chunk_m + 32).div_ceil(page_size.value());
-            let mut cache = model.new_batch_cache(
-                &runtime,
-                total_slots,
-                decode_ctx.max(chunk_m) + decode_b,
-                pages,
-                page_size,
-            )?;
-            // Seed decode slots with 512-token context once
-            for s in 0..decode_b {
-                cache.reserve(s, decode_ctx + 32)?;
-                let stoks: Vec<u32> = (0..decode_ctx).map(|i| 200 + (i as u32 % 400)).collect();
-                let spos: Vec<u32> = (0..decode_ctx).map(|i| i as u32).collect();
-                let sslots = vec![s as u32; decode_ctx];
-                let _ = model.forward_ragged_batch(
-                    &runtime,
-                    &mut cache,
-                    RaggedBatchInput {
-                        token_ids: &stoks,
-                        positions: &spos,
-                        request_slots: &sslots,
-                        segment_offsets: &[0, decode_ctx as u32],
-                        segment_slots: &[s as u32],
-                        output_rows: &[(decode_ctx - 1) as u32],
-                        execution_phase: ExecutionPhase::PurePrefill,
-                    },
-                )?;
-            }
-
-            let mut step_counter = 0usize;
-            let (lat, _) = time_gpu_ms(&runtime, 3, 10, || {
-                let pslot = decode_b;
-                cache.release(&runtime, pslot)?;
-                cache.reserve(pslot, chunk_m + 16)?;
-                // Keep decode slots bounded (re-use position decode_ctx + step_counter % 16 by resetting last slot if needed)
-                let mut toks = Vec::with_capacity(decode_b + chunk_m);
-                let mut pos = Vec::with_capacity(decode_b + chunk_m);
-                let mut rslots = Vec::with_capacity(decode_b + chunk_m);
-                let mut seg_offs = Vec::with_capacity(decode_b + 2);
-                let mut seg_slots = Vec::with_capacity(decode_b + 1);
-                let mut out_rows = Vec::with_capacity(decode_b + 1);
-                seg_offs.push(0u32);
-
-                for s in 0..decode_b {
-                    let cur_len = cache.allocated_tokens[s];
-                    toks.push(300 + (step_counter as u32 % 100));
-                    pos.push(cur_len as u32);
-                    rslots.push(s as u32);
-                    seg_offs.push(toks.len() as u32);
-                    seg_slots.push(s as u32);
-                    out_rows.push((toks.len() - 1) as u32);
-                }
-                for i in 0..chunk_m {
-                    toks.push(400 + (i as u32 % 300));
-                    pos.push(i as u32);
-                    rslots.push(pslot as u32);
-                }
-                seg_offs.push(toks.len() as u32);
-                seg_slots.push(pslot as u32);
-                out_rows.push((toks.len() - 1) as u32);
-
-                step_counter += 1;
-                let _ = model.forward_ragged_batch(
-                    &runtime,
-                    &mut cache,
-                    RaggedBatchInput {
-                        token_ids: &toks,
-                        positions: &pos,
-                        request_slots: &rslots,
-                        segment_offsets: &seg_offs,
-                        segment_slots: &seg_slots,
-                        output_rows: &out_rows,
-                        execution_phase: ExecutionPhase::MixedPrefillDecode,
-                    },
-                )?;
-                Ok(())
-            })?;
-            mixed_ms.push(lat);
-        }
-        Ok((prefill_ms, mixed_ms))
+    let measure_model_ms = |model: &Lfm2Model| -> Result<_> {
+        let (pure, mixed, _) = measure_prefill_steps(&runtime, model, &ms)?;
+        Ok((pure, mixed))
     };
 
     let (bf16_pref, bf16_mix) = {
@@ -1365,19 +1260,25 @@ fn m47_5_compressed_prefill_characterization() -> Result<()> {
     }
 
     let report = M47CompressedPrefillReport {
-        dequant_scratch_mib: (16384.0 * 2048.0 * 2.0) / (1024.0 * 1024.0),
-        w4_dequant_prefill_threshold: crate::precision::DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD,
+        dequant_scratch_mib: if runtime.compute_capability()? == (12, 0) {
+            0.0
+        } else {
+            64.0
+        },
+        w4_dequant_prefill_threshold: if runtime.compute_capability()? == (12, 0) {
+            crate::precision::DEFAULT_W4_COMPRESSED_FUSED_MAX_M
+        } else {
+            32
+        },
         shape_boundaries: shape_rows,
         e2e_model_prefill,
         mixed_step_interference,
     };
     let out_path = env::var("LFM25_M47_PREFILL_OUT")
-        .unwrap_or_else(|_| "docs/campaign_vi/m47_compressed_prefill_char.json".to_string());
+        .unwrap_or_else(|_| "docs/campaign_vii/verification/rtn_prefill.json".to_string());
     fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
 
-    println!(
-        "=== M47.5 Compressed Prefill Characterization (dequant scratch = 64 MiB, threshold M=32) ==="
-    );
+    println!("=== M47.5 Compressed Prefill Characterization ===");
     for r in &report.shape_boundaries {
         if r.shape == "ffn_gate_up" {
             println!(
@@ -1414,5 +1315,195 @@ fn m47_5_compressed_prefill_characterization() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+fn measure_prefill_steps(
+    runtime: &CudaRuntime,
+    model: &Lfm2Model,
+    ms: &[usize],
+) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+    let mut scratch = 0;
+    let mut observe = |cache: &BatchModelCache| {
+        let ws = cache
+            .prefill_workspace
+            .as_ref()
+            .expect("missing prefill workspace");
+        scratch = scratch.max(ws.dequant_bytes());
+    };
+    let mut prefill_ms = Vec::with_capacity(ms.len());
+    let page_size = KvPageSize::P16;
+    for &m in ms {
+        let pages = (m + 32).div_ceil(page_size.value());
+        let mut cache = model.new_batch_cache(runtime, 1, m.max(1), pages, page_size)?;
+        let toks: Vec<u32> = (0..m).map(|i| 100 + (i as u32 % 500)).collect();
+        let pos: Vec<u32> = (0..m).map(|i| i as u32).collect();
+        let rslots = vec![0u32; m];
+        let seg_offs = [0u32, m as u32];
+        let seg_slots = [0u32];
+        let out_rows = [(m - 1) as u32];
+        let (lat, _) = time_gpu_ms(runtime, 3, 12, || {
+            cache.release(runtime, 0)?;
+            cache.reserve(0, m + 16)?;
+            let _ = model.forward_ragged_batch(
+                runtime,
+                &mut cache,
+                RaggedBatchInput {
+                    token_ids: &toks,
+                    positions: &pos,
+                    request_slots: &rslots,
+                    segment_offsets: &seg_offs,
+                    segment_slots: &seg_slots,
+                    output_rows: &out_rows,
+                    execution_phase: ExecutionPhase::PurePrefill,
+                },
+            )?;
+            Ok(())
+        })?;
+        observe(&cache);
+        prefill_ms.push(lat);
+    }
+
+    // Mixed prefill/decode interference: B=4 active decodes at ctx=512 + 1 prefill chunk M in {32, 128, 512}
+    let mut mixed_ms = Vec::new();
+    let decode_b = 4usize;
+    let decode_ctx = 512usize;
+    for &chunk_m in &[32usize, 128, 512] {
+        let total_slots = decode_b + 1;
+        let pages = decode_b * (decode_ctx + 64).div_ceil(page_size.value())
+            + (chunk_m + 32).div_ceil(page_size.value());
+        let mut cache = model.new_batch_cache(
+            runtime,
+            total_slots,
+            decode_ctx.max(chunk_m) + decode_b,
+            pages,
+            page_size,
+        )?;
+        // Seed decode slots with 512-token context once
+        for s in 0..decode_b {
+            cache.reserve(s, decode_ctx + 32)?;
+            let stoks: Vec<u32> = (0..decode_ctx).map(|i| 200 + (i as u32 % 400)).collect();
+            let spos: Vec<u32> = (0..decode_ctx).map(|i| i as u32).collect();
+            let sslots = vec![s as u32; decode_ctx];
+            let _ = model.forward_ragged_batch(
+                runtime,
+                &mut cache,
+                RaggedBatchInput {
+                    token_ids: &stoks,
+                    positions: &spos,
+                    request_slots: &sslots,
+                    segment_offsets: &[0, decode_ctx as u32],
+                    segment_slots: &[s as u32],
+                    output_rows: &[(decode_ctx - 1) as u32],
+                    execution_phase: ExecutionPhase::PurePrefill,
+                },
+            )?;
+        }
+
+        let mut step_counter = 0usize;
+        let (lat, _) = time_gpu_ms(runtime, 3, 10, || {
+            let pslot = decode_b;
+            cache.release(runtime, pslot)?;
+            cache.reserve(pslot, chunk_m + 16)?;
+            // Keep decode slots bounded (re-use position decode_ctx + step_counter % 16 by resetting last slot if needed)
+            let mut toks = Vec::with_capacity(decode_b + chunk_m);
+            let mut pos = Vec::with_capacity(decode_b + chunk_m);
+            let mut rslots = Vec::with_capacity(decode_b + chunk_m);
+            let mut seg_offs = Vec::with_capacity(decode_b + 2);
+            let mut seg_slots = Vec::with_capacity(decode_b + 1);
+            let mut out_rows = Vec::with_capacity(decode_b + 1);
+            seg_offs.push(0u32);
+
+            for s in 0..decode_b {
+                let cur_len = cache.allocated_tokens[s];
+                toks.push(300 + (step_counter as u32 % 100));
+                pos.push(cur_len as u32);
+                rslots.push(s as u32);
+                seg_offs.push(toks.len() as u32);
+                seg_slots.push(s as u32);
+                out_rows.push((toks.len() - 1) as u32);
+            }
+            for i in 0..chunk_m {
+                toks.push(400 + (i as u32 % 300));
+                pos.push(i as u32);
+                rslots.push(pslot as u32);
+            }
+            seg_offs.push(toks.len() as u32);
+            seg_slots.push(pslot as u32);
+            out_rows.push((toks.len() - 1) as u32);
+
+            step_counter += 1;
+            let _ = model.forward_ragged_batch(
+                runtime,
+                &mut cache,
+                RaggedBatchInput {
+                    token_ids: &toks,
+                    positions: &pos,
+                    request_slots: &rslots,
+                    segment_offsets: &seg_offs,
+                    segment_slots: &seg_slots,
+                    output_rows: &out_rows,
+                    execution_phase: ExecutionPhase::MixedPrefillDecode,
+                },
+            )?;
+            Ok(())
+        })?;
+        observe(&cache);
+        mixed_ms.push(lat);
+    }
+
+    Ok((prefill_ms, mixed_ms, scratch))
+}
+
+#[test]
+#[ignore = "M59 artifact-backed prefill and mixed attribution"]
+fn m59_matched_prefill() -> Result<()> {
+    let rt = CudaRuntime::new(0)?;
+    let fp8: Fp8PrecisionPolicy = serde_json::from_str(&fs::read_to_string(fp8_policy_path())?)?;
+    let ms = [
+        1, 2, 3, 4, 8, 16, 24, 31, 32, 33, 36, 48, 64, 96, 128, 256, 512, 576,
+    ];
+    let mut rows = Vec::new();
+    for (block, order) in ["DQM", "MQD", "QMD", "DMQ", "MDQ", "QDM"]
+        .iter()
+        .enumerate()
+    {
+        for arm in order.chars() {
+            let mut m = Lfm2Model::load(&rt, &model_dir())?;
+            if arm == 'D' {
+                m.install_fp8_policy(&rt, &fp8)?;
+            } else {
+                let name = if arm == 'Q' {
+                    "c7_q1_gptq_16_d05"
+                } else {
+                    "c7_m1_gptq_64"
+                };
+                let pol = serde_json::from_str(&fs::read_to_string(format!(
+                    "docs/campaign_vii/policies/{name}.json"
+                ))?)?;
+                m.install_w4_policy(
+                    &rt,
+                    &pol,
+                    Some(&fp8),
+                    W4ResidencyMode::CompressedDeployment,
+                    false,
+                )?;
+            }
+            let (pure, mixed, scratch) = measure_prefill_steps(&rt, &m, &ms)?;
+            ensure!(
+                scratch == 0 && !m.w4_compressed_requires_dequant_scratch(576),
+                "scratch on fused path"
+            );
+            eprintln!(
+                "block={block} {arm} M33={} M512={} mixed32={}",
+                pure[9], pure[16], mixed[0]
+            );
+            rows.push(serde_json::json!({"block":block,"arm":arm,"m":ms,"pure_ms":pure,"chunks":[32,128,512],"mixed_b4_ms":mixed,"max_scratch_bytes":scratch}));
+            fs::write(
+                "docs/campaign_vii/verification/prefill.json",
+                serde_json::to_vec(&rows)?,
+            )?;
+        }
+    }
     Ok(())
 }

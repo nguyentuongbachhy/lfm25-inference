@@ -1040,3 +1040,93 @@ fn m40_run_primitive_screening() -> Result<()> {
     println!("M40 JSON written to {}", Path::new(&out).display());
     Ok(())
 }
+
+/// Compare the actual fused dispatch with dequantization + cuBLASLt. The
+/// allocator, quantizer, transfers and correctness checks are outside timing.
+#[test]
+#[ignore = "M59 rotating weight pools, 216 production shapes, GPU required"]
+fn m59_rotating_linear_matrix() -> Result<()> {
+    let rt = CudaRuntime::new(0)?;
+    ensure!(rt.compute_capability()? == (12, 0), "SM120 matrix only");
+    let mut rows = Vec::new();
+    for (n, k) in [
+        (16384usize, 2048usize),
+        (2048, 8192),
+        (6144, 2048),
+        (2048, 2048),
+        (512, 2048),
+        (65536, 2048),
+    ] {
+        let w = rt.upload(
+            &(0..n * k)
+                .map(|i| {
+                    bf16::from_f32(
+                        ((i.wrapping_mul(2654435761) >> 10) % 211) as f32 * 0.0009 - 0.09,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            Shape::new([n, k]),
+        )?;
+        for g in [32, 64] {
+            let copies = (96usize << 20).div_ceil(n * k / 2).max(2);
+            let pool = (0..copies)
+                .map(|_| ops::quantize_weight_w4_asym(&rt, &w, g, true))
+                .collect::<Result<Vec<_>>>()?;
+            let mut scratch = rt.alloc_bf16(Shape::new([n, k]))?;
+            for m in [
+                1usize, 2, 3, 4, 8, 16, 24, 31, 32, 33, 36, 48, 64, 96, 128, 256, 512, 576,
+            ] {
+                let x = rt.upload(
+                    &(0..m * k)
+                        .map(|i| bf16::from_f32(((i * 31) % 257) as f32 / 128.0 - 1.0))
+                        .collect::<Vec<_>>(),
+                    Shape::new([m, k]),
+                )?;
+                let mut y = rt.alloc_bf16(Shape::new([m, n]))?;
+                let mut samples = [Vec::new(), Vec::new()];
+                let mut check = Vec::new();
+                for arm in [0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0] {
+                    let iters = copies.max(8);
+                    let us = time_cuda_us(&rt, copies, iters, |i| {
+                        let (p, s) = &pool[i % copies];
+                        if arm == 0 {
+                            ops::linear_w4_asym_into(&rt, &x, p, s, n, k, g, &mut y)
+                        } else {
+                            ops::linear_w4_asym_dequant_bf16_into(
+                                &rt,
+                                &x,
+                                p,
+                                s,
+                                n,
+                                k,
+                                g,
+                                &mut scratch,
+                                &mut y,
+                            )
+                        }
+                    })?;
+                    if samples[arm].is_empty() {
+                        let v = rt.download(&y)?;
+                        ensure!(v.iter().all(|z| z.is_finite()), "non-finite output");
+                        check.push(v);
+                    }
+                    samples[arm].push(us);
+                }
+                let (err, cos) = nrmse_and_cosine(&check[1], &check[0]);
+                ensure!(
+                    err < 0.025 && cos > 0.9995,
+                    "M={m} N={n} K={k} G={g}: {err}, {cos}"
+                );
+                rows.push(serde_json::json!({"m":m,"n":n,"k":k,"g":g,"copies":copies,
+                    "flops":2*m*n*k,"logical_bytes":n*k/2+4*n*k/g+2*m*(k+n),
+                    "fused_us":samples[0],"fallback_us":samples[1],"nrmse":err,"cosine":cos}));
+            }
+            eprintln!("M59 N={n} K={k} g={g} {} rows", rows.len());
+            fs::write(
+                "docs/campaign_vii/verification/linear.json",
+                serde_json::to_vec(&rows)?,
+            )?;
+        }
+    }
+    Ok(())
+}

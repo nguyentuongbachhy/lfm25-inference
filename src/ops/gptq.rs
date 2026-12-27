@@ -214,3 +214,45 @@ pub(crate) fn gptq_quantize_weight_w4_asym(
     runtime.synchronize()?;
     Ok((packed, scale_zeros))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m59_gptq_diagonal_hessian_and_two_blocks() -> Result<()> {
+        let runtime = CudaRuntime::new(0)?;
+        let k = 256;
+        let x = runtime.upload(
+            &(0..k * k)
+                .map(|i| bf16::from_f32(if i / k == i % k { 1.0 } else { 0.0 }))
+                .collect::<Vec<_>>(),
+            Shape::new([k, k]),
+        )?;
+        let mut raw = runtime.stream().alloc_zeros(k * k)?;
+        gptq_accumulate_hessian(&runtime, &x, &mut raw)?;
+        let prep = gptq_prepare_hessian_inverse_chol(&runtime, &raw, k, k, 0.05)?;
+        let u = runtime.stream().clone_dtoh(&prep.u_hinv)?;
+        for (i, v) in u.iter().enumerate() {
+            let expected = if i / k == i % k {
+                (k as f32 / 2.1).sqrt()
+            } else {
+                0.0
+            };
+            assert!((v - expected).abs() < 1e-4, "{i}: {v} vs {expected}");
+        }
+        let n = 35;
+        let weights = (0..n * k)
+            .map(|i| bf16::from_f32(((i * 7) % 16) as f32 - 7.0))
+            .collect::<Vec<_>>();
+        let w = runtime.upload(&weights, Shape::new([n, k]))?;
+        for g in [32, 64] {
+            let (p, s) = gptq_quantize_weight_w4_asym(&runtime, &w, &prep, g, 16)?;
+            let output = crate::ops::linear_w4_asym(&runtime, &x, &p, &s, n, k, g)?;
+            for (i, v) in runtime.download(&output)?.iter().enumerate() {
+                assert_eq!(*v, weights[(i % n) * k + i / n]);
+            }
+        }
+        Ok(())
+    }
+}

@@ -3,7 +3,7 @@
 use std::{env, fs, path::PathBuf};
 
 use anyhow::{Context as _, Result};
-use cudarc::driver::sys;
+
 use half::bf16;
 use serde::Serialize;
 
@@ -49,6 +49,7 @@ struct E2eLongCtxRow {
     kv_precision: String,
     batch: usize,
     context: usize,
+    graph_entries: usize,
     tpot_mean_ms: f64,
     tpot_p50_ms: f64,
     agg_tok_s: f64,
@@ -226,7 +227,7 @@ fn bench_e2e_long_ctx(
     let seg_slots = req_slots.clone();
     let seg_offsets: Vec<u32> = (0..=batch as u32).collect();
     let out_rows: Vec<u32> = (0..batch as u32).collect();
-    let mut graph = None;
+
     let mut samples = Vec::with_capacity(24);
     for step in 1..=30usize {
         let toks: Vec<u32> = (0..batch).map(|s| 5100 + (step * 17 + s) as u32).collect();
@@ -240,25 +241,10 @@ fn bench_e2e_long_ctx(
             output_rows: &out_rows,
             execution_phase: ExecutionPhase::PureDecode,
         };
-        if step == 1 {
-            cache.prepare_ragged(runtime, &inp)?;
-            runtime.synchronize()?;
-            let stream = runtime.stream();
-            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let r = executor.forward_prepared(model, runtime, &mut cache);
-            let ended = stream.end_capture(
-                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            );
-            r?;
-            let g = ended?.context("graph capture returned None")?;
-            g.launch()?;
-            runtime.synchronize()?;
-            graph = Some(g);
-            continue;
-        }
         let s = runtime.record_timing_event()?;
-        cache.prepare_ragged(runtime, &inp)?;
-        graph.as_ref().unwrap().launch()?;
+        let _ = model
+            .try_forward_ragged_decode(runtime, &mut cache, &mut executor, &inp)?
+            .context("expected production decode")?;
         let e = runtime.record_timing_event()?;
         if step > 6 {
             samples.push(runtime.elapsed_ms(&s, &e)?);
@@ -274,6 +260,7 @@ fn bench_e2e_long_ctx(
         kv_precision: if kv_precision.is_fp8() { "fp8" } else { "bf16" }.into(),
         batch,
         context,
+        graph_entries: executor.graph_stats().0,
         tpot_mean_ms: mean,
         tpot_p50_ms: p50,
         agg_tok_s: (batch as f64 * 1000.0) / mean,
@@ -322,6 +309,7 @@ fn m56_long_context_attention_profile() -> Result<()> {
         }
     }
 
+    let mut split_sweep = Vec::new();
     // Also test split-K sensitivity for FP8 KV at B=1 C=4096..32768 and B=4 C=8192
     eprintln!("=== M56.2 Split-K Sweep on FP8 & BF16 KV (B=1 C=8192/16384/32768) ===");
     for &kv in &[KvPrecision::Bf16, KvPrecision::Fp8E4M3] {
@@ -337,6 +325,7 @@ fn m56_long_context_attention_profile() -> Result<()> {
                     row.six_layers_ms,
                     row.achieved_gb_s
                 );
+                split_sweep.push(row);
             }
         }
     }
@@ -377,6 +366,10 @@ fn m56_long_context_attention_profile() -> Result<()> {
             model.prepare_batched_fp8(&runtime, 16)?;
         }
 
+        fs::write(
+            "docs/campaign_vii/verification/splits.json",
+            serde_json::to_vec(&split_sweep)?,
+        )?;
         for &(kv, b, c) in &[
             (KvPrecision::Bf16, 1usize, 128usize),
             (KvPrecision::Bf16, 1, 2048),
@@ -410,7 +403,7 @@ fn m56_long_context_attention_profile() -> Result<()> {
         e2e_matrix,
     };
     fs::write(
-        "docs/campaign_vii/m56_attention_kv_profile.json",
+        "docs/campaign_vii/verification/long.json",
         serde_json::to_string_pretty(&report)?,
     )?;
     Ok(())
