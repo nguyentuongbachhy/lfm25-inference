@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use half::bf16;
@@ -25,10 +28,13 @@ use super::{
 
 mod cache;
 mod decode_executor;
+mod gptq_calibration;
 mod operator_dispatch;
 mod prefill_executor;
 mod prefix_cache;
 mod weights;
+
+pub use gptq_calibration::{GptqCalibrationConfig, GptqCalibrationSummary};
 
 pub(crate) use cache::RaggedBatchInput;
 pub use cache::{BatchModelCache, ModelCache, SpeculativeCheckpoint};
@@ -288,6 +294,7 @@ impl Lfm2Model {
         self.w4_generation = self.w4_generation.wrapping_add(1);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn install_w4_policy(
         &mut self,
         runtime: &CudaRuntime,
@@ -296,6 +303,25 @@ impl Lfm2Model {
         residency_mode: W4ResidencyMode,
         require_fp8_v2_provenance: bool,
     ) -> Result<W4InstallSummary> {
+        self.install_w4_policy_with_artifact(
+            runtime,
+            w4_policy,
+            fp8_policy_opt,
+            residency_mode,
+            require_fp8_v2_provenance,
+            None,
+        )
+    }
+
+    pub(crate) fn install_w4_policy_with_artifact(
+        &mut self,
+        runtime: &CudaRuntime,
+        w4_policy: &W4CompressionPolicy,
+        fp8_policy_opt: Option<&Fp8PrecisionPolicy>,
+        residency_mode: W4ResidencyMode,
+        require_fp8_v2_provenance: bool,
+        artifact_override: Option<&Path>,
+    ) -> Result<W4InstallSummary> {
         let valid_sites = self.config.valid_fp8_site_names();
         w4_policy.validate(
             &valid_sites,
@@ -303,6 +329,30 @@ impl Lfm2Model {
             self.config_sha256.as_deref(),
             self.tokenizer_sha256.as_deref(),
         )?;
+        let artifact_path_buf = artifact_override
+            .map(Path::to_path_buf)
+            .or_else(|| w4_policy.weights_artifact.as_ref().map(PathBuf::from));
+        let precalibrated_artifact = if let Some(ref path) = artifact_path_buf {
+            let expected_sha = if artifact_override.is_none() {
+                w4_policy.weights_artifact_sha256.as_deref()
+            } else {
+                None
+            };
+            let loaded = crate::model::w4_artifact::W4WeightArtifact::load(path, expected_sha)?;
+            loaded.validate_provenance(
+                Some(&self.model_sha256),
+                self.config_sha256.as_deref(),
+                self.tokenizer_sha256.as_deref(),
+            )?;
+            Some(loaded)
+        } else {
+            ensure!(
+                !w4_policy.uses_gptq_recipe(),
+                "W4 GPTQ policy '{}' requires a pre-calibrated .w4bin artifact (set weights_artifact in policy JSON or pass --w4-weights <PATH>)",
+                w4_policy.name
+            );
+            None
+        };
         let need_fp8 = w4_policy.count_fp8_sites();
         if need_fp8 > 0 {
             ensure!(
@@ -375,8 +425,21 @@ impl Lfm2Model {
                     .get(&site_name)
                     .copied()
                     .and_then(W4SitePrecision::w4_group_size);
+                let pre = if g.is_some() {
+                    if let Some(art) = precalibrated_artifact.as_ref() {
+                        Some(art.sites.get(&site_name).with_context(|| {
+                            format!(
+                                "W4 artifact is missing calibrated weights for site '{site_name}'"
+                            )
+                        })?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let (cnt, dropped) =
-                    install_linear_w4_asym(runtime, weight, g, use_mse_clip, drop_bf16)?;
+                    install_linear_w4_asym(runtime, weight, g, use_mse_clip, drop_bf16, pre)?;
                 enabled_w4 += cnt;
                 dropped_bf16_bytes = dropped_bf16_bytes.saturating_add(dropped);
                 Ok(())
@@ -410,7 +473,21 @@ impl Lfm2Model {
             .get("lm_head")
             .copied()
             .and_then(W4SitePrecision::w4_group_size);
-        enabled_w4 += install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip)?;
+        let lm_pre = if lm_g.is_some() {
+            if let Some(art) = precalibrated_artifact.as_ref() {
+                Some(
+                    art.sites
+                        .get("lm_head")
+                        .context("W4 artifact is missing calibrated weights for site 'lm_head'")?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        enabled_w4 +=
+            install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip, lm_pre)?;
         runtime.synchronize()?;
 
         self.w4_enabled = enabled_w4 > 0;
@@ -2288,6 +2365,8 @@ mod m43_m44_runtime_and_adaptive_tests;
 mod m45_heldout_quality_tests;
 #[cfg(test)]
 mod m47_acceptance_tests;
+#[cfg(test)]
+mod m54_m55_gptq_tests;
 #[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]

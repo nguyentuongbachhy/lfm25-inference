@@ -4,6 +4,7 @@ mod attention_fused;
 mod embedding;
 mod fp8_quantize;
 mod gather;
+mod gptq_quantize;
 mod int4_linear;
 mod kernel_set;
 mod kv_cache;
@@ -45,6 +46,7 @@ use fp8_quantize::Fp8QuantizeKernels;
 pub(crate) use fp8_quantize::mxfp8_scale_storage_len;
 use gather::GatherKernels;
 pub(crate) use gather::GatherLaunch;
+use gptq_quantize::GptqQuantizeKernels;
 use int4_linear::Int4LinearKernels;
 use kernel_set::KernelSet;
 use kv_cache::KvCacheKernels;
@@ -82,6 +84,7 @@ pub(crate) struct Kernels {
     short_conv: ShortConvKernels,
     sampling: SamplingKernels,
     fp8_quantize: Fp8QuantizeKernels,
+    gptq_quantize: GptqQuantizeKernels,
     #[allow(dead_code)]
     int4_linear: Int4LinearKernels,
     gather: GatherKernels,
@@ -104,6 +107,7 @@ impl Kernels {
             short_conv: ShortConvKernels::load(context)?,
             sampling: SamplingKernels::load(context)?,
             fp8_quantize: Fp8QuantizeKernels::load(context)?,
+            gptq_quantize: GptqQuantizeKernels::load(context)?,
             int4_linear: Int4LinearKernels::load(context)?,
             gather: GatherKernels::load(context)?,
             metadata: MetadataKernels::load(context)?,
@@ -160,6 +164,10 @@ impl Kernels {
 
     pub(crate) fn fp8_quantize(&self) -> &Fp8QuantizeKernels {
         &self.fp8_quantize
+    }
+
+    pub(crate) fn gptq_quantize(&self) -> &GptqQuantizeKernels {
+        &self.gptq_quantize
     }
 
     #[allow(dead_code)]

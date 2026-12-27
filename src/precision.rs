@@ -123,6 +123,12 @@ pub struct W4CompressionPolicy {
     pub mse_clip_grid: usize,
     pub dev_validation_split_sha256: String,
     #[serde(default)]
+    pub calibration_corpus_sha256: Option<String>,
+    #[serde(default)]
+    pub weights_artifact: Option<String>,
+    #[serde(default)]
+    pub weights_artifact_sha256: Option<String>,
+    #[serde(default)]
     pub supported_execution_regimes: Vec<String>,
     pub site_assignments: BTreeMap<String, W4SitePrecision>,
 }
@@ -132,8 +138,13 @@ const fn default_mse_clip_grid() -> usize {
 }
 
 pub const W4_CANONICAL_QUANTIZATION_RECIPE: &str = "w4a16_asymmetric_fp16_scale_zero_mse_clip";
+pub const W4_GPTQ_QUANTIZATION_RECIPE: &str = "w4a16_asymmetric_fp16_scale_zero_gptq";
 
 impl W4CompressionPolicy {
+    pub fn uses_gptq_recipe(&self) -> bool {
+        self.quantization_recipe == W4_GPTQ_QUANTIZATION_RECIPE
+    }
+
     pub fn validate(
         &self,
         valid_sites: &[String],
@@ -151,14 +162,21 @@ impl W4CompressionPolicy {
             "W4 policy name must be non-empty"
         );
         ensure!(
-            self.quantization_recipe == W4_CANONICAL_QUANTIZATION_RECIPE,
-            "unsupported W4 quantization_recipe '{}' (expected '{W4_CANONICAL_QUANTIZATION_RECIPE}')",
+            self.quantization_recipe == W4_CANONICAL_QUANTIZATION_RECIPE
+                || self.quantization_recipe == W4_GPTQ_QUANTIZATION_RECIPE,
+            "unsupported W4 quantization_recipe '{}' (expected '{W4_CANONICAL_QUANTIZATION_RECIPE}' or '{W4_GPTQ_QUANTIZATION_RECIPE}')",
             self.quantization_recipe
         );
+        let valid_clip = if self.uses_gptq_recipe() {
+            matches!(self.mse_clip_grid, 0 | 1 | 8 | 16)
+        } else {
+            matches!(self.mse_clip_grid, 0 | 1 | 8)
+        };
         ensure!(
-            matches!(self.mse_clip_grid, 0 | 1 | 8),
-            "unsupported W4 mse_clip_grid {} (kernel supports 0/1 for disabled or 8 for 8-point grid)",
-            self.mse_clip_grid
+            valid_clip,
+            "unsupported W4 mse_clip_grid {} for recipe '{}'",
+            self.mse_clip_grid,
+            self.quantization_recipe
         );
         ensure!(
             !self.site_assignments.is_empty(),
@@ -235,10 +253,17 @@ impl W4CompressionPolicy {
             .unwrap_or(
                 "opt-in experimental sub-8-bit W4A16 policy does not satisfy the strict 4K BF16/FP8 quality gate; omit --w4-policy to keep default Campaign V FP8 decode + BF16 prefill",
             );
-        format!(
-            "EXPERIMENTAL W4A16 policy '{}' [class={}, tier={}]: {}",
-            self.name, self.policy_class, tier, detail
-        )
+        if tier == "strict_quality_accepted_opt_in" {
+            format!(
+                "QUALITY-ACCEPTED OPT-IN W4A16 policy '{}' [class={}, tier={}]: {}",
+                self.name, self.policy_class, tier, detail
+            )
+        } else {
+            format!(
+                "EXPERIMENTAL W4A16 policy '{}' [class={}, tier={}]: {}",
+                self.name, self.policy_class, tier, detail
+            )
+        }
     }
 }
 
@@ -1153,6 +1178,9 @@ mod tests {
             quantization_recipe: W4_CANONICAL_QUANTIZATION_RECIPE.into(),
             mse_clip_grid: 8,
             dev_validation_split_sha256: "abc".into(),
+            calibration_corpus_sha256: None,
+            weights_artifact: None,
+            weights_artifact_sha256: None,
             supported_execution_regimes: vec!["pure_decode".into()],
             site_assignments: sites,
         };

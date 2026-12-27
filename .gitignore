@@ -1,4 +1,5 @@
 target
 models
+*.w4bin
 
 .codex

@@ -13,6 +13,7 @@ use crate::{
 };
 
 use super::super::quantization::{Fp8LinearWeight, Mxfp8LinearWeight, W4AsymLinearWeight};
+use super::super::w4_artifact::W4PrecalibratedSite;
 
 pub(super) struct FeedForwardWeights {
     pub(super) gate_up: LinearWeight,
@@ -437,12 +438,31 @@ pub(super) fn install_linear_w4_asym(
     group_size: Option<usize>,
     use_mse_clip: bool,
     drop_bf16: bool,
+    precalibrated: Option<&W4PrecalibratedSite>,
 ) -> Result<(usize, usize)> {
     let Some(g) = group_size else {
         weight.w4_asym = None;
         return Ok((0, 0));
     };
-    let (n, k, bf16_numel, packed, scale_zeros) = {
+    let (n, k, bf16_numel, packed, scale_zeros) = if let Some(pre) = precalibrated {
+        ensure!(
+            pre.n == weight.n && pre.k == weight.k && pre.group_size == g,
+            "precalibrated W4 artifact mismatch: got {}x{} g={}, expected {}x{} g={}",
+            pre.n,
+            pre.k,
+            pre.group_size,
+            weight.n,
+            weight.k,
+            g
+        );
+        let packed = runtime.upload(&pre.packed, crate::tensor::Shape::new([pre.n, pre.k / 8]))?;
+        let scale_zeros = runtime.upload(
+            &pre.scale_zeros,
+            crate::tensor::Shape::new([pre.n, pre.k / pre.group_size]),
+        )?;
+        let bf16_numel = weight.bf16.as_ref().map_or(0, Tensor::numel);
+        (pre.n, pre.k, bf16_numel, packed, scale_zeros)
+    } else {
         let bf16_w = weight.bf16_ref()?;
         let n = bf16_w.dims()[0];
         let k = bf16_w.dims()[1];
@@ -473,6 +493,7 @@ pub(super) fn install_lm_head_w4_asym(
     weights: &mut Lfm2Weights,
     group_size: Option<usize>,
     use_mse_clip: bool,
+    precalibrated: Option<&W4PrecalibratedSite>,
 ) -> Result<usize> {
     weights.lm_head_w4_asym = None;
     let Some(g) = group_size else {
@@ -480,8 +501,24 @@ pub(super) fn install_lm_head_w4_asym(
     };
     let n = weights.embedding.dims()[0];
     let k = weights.embedding.dims()[1];
-    let (packed, scale_zeros) =
-        ops::quantize_weight_w4_asym(runtime, &weights.embedding, g, use_mse_clip)?;
+    let (packed, scale_zeros) = if let Some(pre) = precalibrated {
+        ensure!(
+            pre.n == n && pre.k == k && pre.group_size == g,
+            "precalibrated W4 lm_head artifact mismatch: got {}x{} g={}, expected {}x{} g={}",
+            pre.n,
+            pre.k,
+            pre.group_size,
+            n,
+            k,
+            g
+        );
+        let packed = runtime.upload(&pre.packed, crate::tensor::Shape::new([n, k / 8]))?;
+        let scale_zeros =
+            runtime.upload(&pre.scale_zeros, crate::tensor::Shape::new([n, k / g]))?;
+        (packed, scale_zeros)
+    } else {
+        ops::quantize_weight_w4_asym(runtime, &weights.embedding, g, use_mse_clip)?
+    };
     weights.lm_head_w4_asym = Some(W4AsymLinearWeight {
         packed: Arc::new(packed),
         scale_zeros: Arc::new(scale_zeros),
