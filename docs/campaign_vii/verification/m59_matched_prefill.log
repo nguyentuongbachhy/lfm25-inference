@@ -1,0 +1,206 @@
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running unittests src/lib.rs (target/release/deps/lfm25_inference-c8c0dc2abe7d3be6)
+
+running 1 test
+test model::lfm2::m47_acceptance_tests::m59_matched_prefill ... loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=0 D M33=9.14081064860026 M512=40.51862589518229 mixed32=8.793762969970704
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=0 Q M33=7.9296722412109375 M512=43.83491516113281 mixed32=9.443708801269532
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=0 M M33=7.815354665120442 M512=47.89337666829427 mixed32=8.448944091796875
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=1 M M33=7.714413324991862 M512=47.6550038655599 mixed32=8.562451171875
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=1 Q M33=8.326210657755533 M512=44.41717020670573 mixed32=9.493174743652343
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=1 D M33=8.571925481160482 M512=40.55249786376953 mixed32=10.618790435791016
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=2 Q M33=8.118922551472982 M512=44.30480448404948 mixed32=9.431068420410156
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=2 M M33=7.625984191894531 M512=47.722147623697914 mixed32=8.371234893798828
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=2 D M33=8.58566665649414 M512=40.56491343180338 mixed32=10.62200927734375
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=3 D M33=8.605560302734375 M512=40.37468465169271 mixed32=10.5895263671875
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=3 M M33=7.574346542358398 M512=47.5504150390625 mixed32=8.368121337890624
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=3 Q M33=8.173373540242514 M512=44.279276529947914 mixed32=9.459593963623046
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=4 M M33=7.70304807027181 M512=47.56012471516927 mixed32=8.430745697021484
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=4 D M33=8.674280166625977 M512=40.42001597086588 mixed32=10.585724639892579
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=4 Q M33=8.214093526204428 M512=44.43841552734375 mixed32=9.587593841552735
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=5 Q M33=8.234783808390299 M512=44.44779968261719 mixed32=9.470694732666015
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=5 D M33=8.712042490641275 M512=40.2596689860026 mixed32=10.568710327148438
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+block=5 M M33=7.520826975504558 M512=47.86744181315104 mixed32=8.442243194580078
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out; finished in 109.68s
+

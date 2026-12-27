@@ -108,6 +108,25 @@ pub(super) struct Lfm2Weights {
 }
 
 impl Lfm2Weights {
+    pub(super) fn for_each_body_linear(&mut self, mut f: impl FnMut(&mut LinearWeight)) {
+        for layer in &mut self.layers {
+            f(&mut layer.feed_forward.gate_up);
+            f(&mut layer.feed_forward.down);
+            match &mut layer.operator {
+                OperatorWeights::Conv(c) => {
+                    f(&mut c.input);
+                    f(&mut c.output);
+                }
+                OperatorWeights::Attention(a) => {
+                    f(&mut a.query);
+                    f(&mut a.key);
+                    f(&mut a.value);
+                    f(&mut a.output);
+                }
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn lm_head_fp8_for_bank(&self, bank: ActiveFp8Bank) -> Option<&Fp8LinearWeight> {
         match bank {
@@ -437,14 +456,13 @@ pub(super) fn install_linear_w4_asym(
     weight: &mut LinearWeight,
     group_size: Option<usize>,
     use_mse_clip: bool,
-    drop_bf16: bool,
     precalibrated: Option<&W4PrecalibratedSite>,
-) -> Result<(usize, usize)> {
+) -> Result<usize> {
     let Some(g) = group_size else {
         weight.w4_asym = None;
-        return Ok((0, 0));
+        return Ok(0);
     };
-    let (n, k, bf16_numel, packed, scale_zeros) = if let Some(pre) = precalibrated {
+    let (n, k, packed, scale_zeros) = if let Some(pre) = precalibrated {
         ensure!(
             pre.n == weight.n && pre.k == weight.k && pre.group_size == g,
             "precalibrated W4 artifact mismatch: got {}x{} g={}, expected {}x{} g={}",
@@ -460,14 +478,13 @@ pub(super) fn install_linear_w4_asym(
             &pre.scale_zeros,
             crate::tensor::Shape::new([pre.n, pre.k / pre.group_size]),
         )?;
-        let bf16_numel = weight.bf16.as_ref().map_or(0, Tensor::numel);
-        (pre.n, pre.k, bf16_numel, packed, scale_zeros)
+        (pre.n, pre.k, packed, scale_zeros)
     } else {
         let bf16_w = weight.bf16_ref()?;
         let n = bf16_w.dims()[0];
         let k = bf16_w.dims()[1];
         let (packed, scale_zeros) = ops::quantize_weight_w4_asym(runtime, bf16_w, g, use_mse_clip)?;
-        (n, k, bf16_w.numel(), packed, scale_zeros)
+        (n, k, packed, scale_zeros)
     };
     weight.w4_asym = Some(W4AsymLinearWeight {
         packed: Arc::new(packed),
@@ -478,14 +495,7 @@ pub(super) fn install_linear_w4_asym(
     });
     // Clear any stale decode FP8 shadow copy on a W4-assigned site so it doesn't waste VRAM.
     weight.decode_fp8 = None;
-    let dropped_bytes = if drop_bf16 {
-        let bytes = bf16_numel.saturating_mul(std::mem::size_of::<bf16>());
-        weight.bf16 = None;
-        bytes
-    } else {
-        0
-    };
-    Ok((1, dropped_bytes))
+    Ok(1)
 }
 
 pub(super) fn install_lm_head_w4_asym(

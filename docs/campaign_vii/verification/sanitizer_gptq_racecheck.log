@@ -1,0 +1,8 @@
+========= COMPUTE-SANITIZER
+
+running 1 test
+test ops::gptq::tests::m59_gptq_diagonal_hessian_and_two_blocks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out; finished in 10.37s
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

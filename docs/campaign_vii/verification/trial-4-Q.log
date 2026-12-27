@@ -1,0 +1,18 @@
+loading model from models/LFM2.5-1.2B-Instruct
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+installed opt-in W4A16 policy 'c7_q1_gptq_16_d05' [class=experimental_gptq, tier=experimental_quality_tradeoff] (16 W4, 9 FP8, 52 BF16; residency=compressed, dropped_bf16=848.0 MiB, resident=1953.2 MiB)
+warning: EXPERIMENTAL W4A16 policy 'c7_q1_gptq_16_d05' [tier=experimental_quality_tradeoff]. This execution configuration has no production qualification. Omit --w4-policy for default FP8.
+serving warmup: tokens=575 output_rows=64 bf16_pool_elements=4194304 bf16_pool_misses=1 fp8_pool_elements=2048 fp8_pool_misses=1
+listening on http://127.0.0.1:18958 (Hyper HTTP/1.1 + continuous GPU batching, auth=loopback-local)
+shutdown signal (SIGTERM) received; draining active HTTP requests...
+radix cache: hits=1 misses=53 matched_tokens=1824 nodes=219 cached_pages=218 checkpoints=58 evicted_pages=0 evicted_checkpoints=0 checkpoint_slots_used=58/64
+admission diagnostics: admitted=54 completed=54 cancelled=0 rejected_total=0 (ttft_slo=0 tpot_slo=0 ctx_limit=0 slots=0 kv=0 queue=0 bad_req=0 expired=0 prefix=0)

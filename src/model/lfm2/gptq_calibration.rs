@@ -91,23 +91,7 @@ impl Lfm2Model {
         // Temporary upstream weights belong only to the offline calibration pass.
         // Always release them, including after a failed CUDA operation or write.
         self.weights.lm_head_w4_asym = None;
-        for layer in &mut self.weights.layers {
-            layer.feed_forward.gate_up.w4_asym = None;
-            layer.feed_forward.down.w4_asym = None;
-            match &mut layer.operator {
-                OperatorWeights::Conv(c) => {
-                    c.input.w4_asym = None;
-                    c.output.w4_asym = None;
-                }
-                OperatorWeights::Attention(a) => {
-                    a.query.w4_asym = None;
-                    a.key.w4_asym = None;
-                    a.value.w4_asym = None;
-                    a.output.w4_asym = None;
-                }
-            }
-        }
-
+        self.weights.for_each_body_linear(|w| w.w4_asym = None);
         result
     }
 

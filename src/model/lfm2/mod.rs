@@ -377,6 +377,10 @@ impl Lfm2Model {
         if !self.w4_sm120 {
             self.precision_policy.w4_dequant_prefill_threshold = 32;
         }
+        // Disable the previous decode policy before touching any of its banks.
+        self.w4_enabled = false;
+        self.decode_fp8_enabled = false;
+        self.precision_policy.decode = DomainPrecisionConfig::bf16_reference();
         // Invalidate any cached CUDA Graphs before mutating weights.
         self.w4_generation = self.w4_generation.wrapping_add(1);
 
@@ -410,22 +414,7 @@ impl Lfm2Model {
         } else {
             // Clear any previously installed decode FP8 weights on 0-FP8 W4 policies.
             self.weights.lm_head_decode_fp8 = None;
-            for layer in &mut self.weights.layers {
-                layer.feed_forward.gate_up.decode_fp8 = None;
-                layer.feed_forward.down.decode_fp8 = None;
-                match &mut layer.operator {
-                    OperatorWeights::Conv(c) => {
-                        c.input.decode_fp8 = None;
-                        c.output.decode_fp8 = None;
-                    }
-                    OperatorWeights::Attention(a) => {
-                        a.query.decode_fp8 = None;
-                        a.key.decode_fp8 = None;
-                        a.value.decode_fp8 = None;
-                        a.output.decode_fp8 = None;
-                    }
-                }
-            }
+            self.weights.for_each_body_linear(|w| w.decode_fp8 = None);
         }
 
         let drop_bf16 = residency_mode == W4ResidencyMode::CompressedDeployment;
@@ -453,10 +442,7 @@ impl Lfm2Model {
                 } else {
                     None
                 };
-                let (cnt, dropped) =
-                    install_linear_w4_asym(runtime, weight, g, use_mse_clip, drop_bf16, pre)?;
-                enabled_w4 += cnt;
-                dropped_bf16_bytes = dropped_bf16_bytes.saturating_add(dropped);
+                enabled_w4 += install_linear_w4_asym(runtime, weight, g, use_mse_clip, pre)?;
                 Ok(())
             };
             apply(
@@ -505,6 +491,17 @@ impl Lfm2Model {
             install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip, lm_pre)?;
         runtime.synchronize()?;
 
+        // Only discard source tensors after every upload has completed. An error
+        // during installation must leave the BF16 reference fully executable.
+        if drop_bf16 {
+            self.weights.for_each_body_linear(|w| {
+                if w.w4_asym.is_some()
+                    && let Some(source) = w.bf16.take()
+                {
+                    dropped_bf16_bytes += source.numel() * std::mem::size_of::<bf16>();
+                }
+            });
+        }
         self.w4_enabled = enabled_w4 > 0;
         self.w4_compressed_residency = enabled_w4 > 0 && drop_bf16;
         self.w4_generation = self.w4_generation.wrapping_add(1);

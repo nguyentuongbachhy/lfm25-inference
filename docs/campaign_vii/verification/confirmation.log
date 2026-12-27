@@ -1,0 +1,93 @@
+   Compiling lfm25-inference v0.1.0 (/home/hyy4hc/source/lfm25-inference)
+    Finished `release` profile [optimized] target(s) in 13.61s
+     Running unittests src/lib.rs (target/release/deps/lfm25_inference-c8c0dc2abe7d3be6)
+
+running 1 test
+test model::lfm2::m54_m55_gptq_tests::m59_confirm_frozen_e ... loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+[m59_confirmation_e] campaign_v_fp8 | PPL=+0.26% KL=0.0049 p95KL=0.0172 top1=0.9709 worstDom=+0.94% worstSeq=+1.57% N2K=true N4K=true JSON=4/4 | STRICT=PASS
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+[m59_confirmation_e] rtn_q1_baseline        | PPL=+2.04% (fullseq=+1.54%, handoff=+0.18%) KL=0.0210 p95KL=0.0767 top1=0.9444 top5=0.8947 worstDom=+4.10% p95Seq=+5.41% worstSeq=+5.72% N2K=true N4K=true JSON=4/4 | STRICT=FAIL -> experimental_quality_tradeoff ["p95_seq=+5.41%>5.0%", "prefill_only_fullseq: p95_seq=+5.49%>5.0%"]
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+[m59_confirmation_e] c7_q1_gptq_16_d05      | PPL=+0.24% (fullseq=-0.19%, handoff=+0.21%) KL=0.0167 p95KL=0.0622 top1=0.9524 top5=0.9066 worstDom=+2.19% p95Seq=+3.65% worstSeq=+3.92% N2K=true N4K=true JSON=4/4 | STRICT=PASS -> passed_this_corpus_only []
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+[m59_confirmation_e] c7_sens16_gptq_d05     | PPL=-0.17% (fullseq=-0.36%, handoff=+0.34%) KL=0.0179 p95KL=0.0673 top1=0.9529 top5=0.9067 worstDom=+1.37% p95Seq=+2.99% worstSeq=+4.47% N2K=true N4K=true JSON=4/4 | STRICT=PASS -> passed_this_corpus_only []
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 209 filtered out; finished in 182.09s
+

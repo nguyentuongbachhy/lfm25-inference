@@ -1,0 +1,131 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'w4_nf4_linear_wmma' for 'sm_120'
+ptxas info    : Function properties for w4_nf4_linear_wmma
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers, 25856 bytes smem
+ptxas info    : Compile time = 28.084 ms
+ptxas info    : Compiling entry function 'w4_nf4_linear_m4' for 'sm_120'
+ptxas info    : Function properties for w4_nf4_linear_m4
+    8 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 8 bytes cumulative stack size
+ptxas info    : Compile time = 28.229 ms
+ptxas info    : Compiling entry function 'w4_nf4_linear_m2' for 'sm_120'
+ptxas info    : Function properties for w4_nf4_linear_m2
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers
+ptxas info    : Compile time = 13.423 ms
+ptxas info    : Compiling entry function 'w4_nf4_linear_m1' for 'sm_120'
+ptxas info    : Function properties for w4_nf4_linear_m1
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 8.678 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_mma_64x64' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_mma_64x64
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 116 registers, used 1 barriers, 32256 bytes smem
+ptxas info    : Compile time = 39.696 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_mma_32x64' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_mma_32x64
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 68 registers, used 1 barriers, 19968 bytes smem
+ptxas info    : Compile time = 25.911 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_mma_16x64' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_mma_16x64
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 55 registers, used 1 barriers, 13824 bytes smem
+ptxas info    : Compile time = 18.145 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_wmma' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_wmma
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers, 25856 bytes smem
+ptxas info    : Compile time = 29.129 ms
+ptxas info    : Compiling entry function 'w4_legacy_asym_m4' for 'sm_120'
+ptxas info    : Function properties for w4_legacy_asym_m4
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 52 registers, used 0 barriers
+ptxas info    : Compile time = 28.884 ms
+ptxas info    : Compiling entry function 'w4_legacy_asym_m2' for 'sm_120'
+ptxas info    : Function properties for w4_legacy_asym_m2
+    8 bytes stack frame, 8 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 8 bytes cumulative stack size
+ptxas info    : Compile time = 15.816 ms
+ptxas info    : Compiling entry function 'w4_legacy_asym_m1' for 'sm_120'
+ptxas info    : Function properties for w4_legacy_asym_m1
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 10.147 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_m4' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_m4
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 8 bytes cumulative stack size
+ptxas info    : Compile time = 18.578 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_m2_small_n' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_m2_small_n
+    16 bytes stack frame, 12 bytes spill stores, 20 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 16 bytes cumulative stack size
+ptxas info    : Compile time = 11.907 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_m2' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_m2
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers
+ptxas info    : Compile time = 10.910 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_m1_small_n' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_m1_small_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 37 registers, used 0 barriers
+ptxas info    : Compile time = 7.610 ms
+ptxas info    : Compiling entry function 'w4_asym_linear_m1' for 'sm_120'
+ptxas info    : Function properties for w4_asym_linear_m1
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 37 registers, used 0 barriers
+ptxas info    : Compile time = 7.573 ms
+ptxas info    : Compiling entry function 'w4_sym_linear_wmma' for 'sm_120'
+ptxas info    : Function properties for w4_sym_linear_wmma
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers, 25856 bytes smem
+ptxas info    : Compile time = 2957.552 ms
+ptxas info    : Compiling entry function 'w4_sym_linear_m4' for 'sm_120'
+ptxas info    : Function properties for w4_sym_linear_m4
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 51 registers, used 0 barriers
+ptxas info    : Compile time = 26.925 ms
+ptxas info    : Compiling entry function 'w4_sym_linear_m2' for 'sm_120'
+ptxas info    : Function properties for w4_sym_linear_m2
+    8 bytes stack frame, 8 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 8 bytes cumulative stack size
+ptxas info    : Compile time = 15.676 ms
+ptxas info    : Compiling entry function 'w4_sym_linear_m1' for 'sm_120'
+ptxas info    : Function properties for w4_sym_linear_m1
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 9.242 ms
+ptxas info    : Compiling entry function 'dequant_nf4_to_bf16' for 'sm_120'
+ptxas info    : Function properties for dequant_nf4_to_bf16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 35 registers, used 0 barriers
+ptxas info    : Compile time = 6.685 ms
+ptxas info    : Compiling entry function 'dequant_w4_asym_to_bf16' for 'sm_120'
+ptxas info    : Function properties for dequant_w4_asym_to_bf16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 0 barriers
+ptxas info    : Compile time = 6.167 ms
+ptxas info    : Compiling entry function 'dequant_w4_sym_to_bf16' for 'sm_120'
+ptxas info    : Function properties for dequant_w4_sym_to_bf16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 0 barriers
+ptxas info    : Compile time = 6.269 ms
+ptxas info    : Compiling entry function 'quantize_bf16_nf4' for 'sm_120'
+ptxas info    : Function properties for quantize_bf16_nf4
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 24.762 ms
+ptxas info    : Compiling entry function 'quantize_bf16_w4_asym' for 'sm_120'
+ptxas info    : Function properties for quantize_bf16_w4_asym
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 22.043 ms
+ptxas info    : Compiling entry function 'quantize_bf16_w4_sym' for 'sm_120'
+ptxas info    : Function properties for quantize_bf16_w4_sym
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers
+ptxas info    : Compile time = 19.447 ms

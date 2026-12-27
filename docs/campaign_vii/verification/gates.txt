@@ -1,0 +1,8 @@
+fmt 0
+architecture 0
+clippy-cpu 0
+tests-cpu 0
+clippy-cuda 0
+tests-cuda 101
+memcheck 0
+racecheck 0

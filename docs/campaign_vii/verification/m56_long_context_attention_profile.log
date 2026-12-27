@@ -1,0 +1,119 @@
+    Finished `release` profile [optimized] target(s) in 0.08s
+     Running unittests src/lib.rs (target/release/deps/lfm25_inference-c8c0dc2abe7d3be6)
+
+running 1 test
+test model::lfm2::m56_attention_kv_tests::m56_long_context_attention_profile ... === M56.1 Cold-L2 Isolated Attention Kernel Roofline ===
+  kv=bf16 B= 1 C=  128 splits= 1 | mean=   11.7us (6L=0.070ms) | KV=  0.25MiB | BW= 22.3 GB/s
+  kv=bf16 B= 1 C=  512 splits= 4 | mean=   18.2us (6L=0.109ms) | KV=  1.00MiB | BW= 57.8 GB/s
+  kv=bf16 B= 1 C= 2048 splits= 4 | mean=   33.8us (6L=0.203ms) | KV=  4.00MiB | BW=124.0 GB/s
+  kv=bf16 B= 1 C= 4096 splits=16 | mean=   49.3us (6L=0.296ms) | KV=  8.00MiB | BW=170.2 GB/s
+  kv=bf16 B= 1 C= 8192 splits=32 | mean=   75.4us (6L=0.452ms) | KV= 16.00MiB | BW=222.6 GB/s
+  kv=bf16 B= 1 C=16384 splits=32 | mean=  125.9us (6L=0.756ms) | KV= 32.00MiB | BW=266.4 GB/s
+  kv=bf16 B= 1 C=32768 splits=32 | mean=  227.1us (6L=1.363ms) | KV= 64.00MiB | BW=295.4 GB/s
+  kv=bf16 B= 4 C= 2048 splits= 8 | mean=   77.2us (6L=0.463ms) | KV= 16.00MiB | BW=217.3 GB/s
+  kv=bf16 B= 4 C= 8192 splits= 8 | mean=  231.9us (6L=1.391ms) | KV= 64.00MiB | BW=289.4 GB/s
+  kv=bf16 B= 4 C=16384 splits= 8 | mean=  436.7us (6L=2.620ms) | KV=128.00MiB | BW=307.3 GB/s
+  kv=bf16 B= 8 C= 2048 splits= 4 | mean=  127.7us (6L=0.766ms) | KV= 32.00MiB | BW=262.7 GB/s
+  kv=bf16 B= 8 C= 8192 splits= 4 | mean=  436.0us (6L=2.616ms) | KV=128.00MiB | BW=307.8 GB/s
+  kv=bf16 B=16 C=  512 splits= 1 | mean=   78.0us (6L=0.468ms) | KV= 16.00MiB | BW=215.2 GB/s
+  kv=bf16 B=16 C= 2048 splits= 4 | mean=  246.5us (6L=1.479ms) | KV= 64.00MiB | BW=272.2 GB/s
+  kv=bf16 B=16 C= 4096 splits= 4 | mean=  445.9us (6L=2.675ms) | KV=128.00MiB | BW=301.0 GB/s
+  kv=fp8  B= 1 C=  128 splits= 1 | mean=   11.6us (6L=0.070ms) | KV=  0.13MiB | BW= 12.0 GB/s
+  kv=fp8  B= 1 C=  512 splits= 4 | mean=   17.4us (6L=0.105ms) | KV=  0.53MiB | BW= 32.0 GB/s
+  kv=fp8  B= 1 C= 2048 splits= 4 | mean=   30.1us (6L=0.181ms) | KV=  2.12MiB | BW= 73.9 GB/s
+  kv=fp8  B= 1 C= 4096 splits=16 | mean=   45.1us (6L=0.271ms) | KV=  4.25MiB | BW= 98.8 GB/s
+  kv=fp8  B= 1 C= 8192 splits=32 | mean=   69.8us (6L=0.419ms) | KV=  8.50MiB | BW=127.7 GB/s
+  kv=fp8  B= 1 C=16384 splits=32 | mean=  112.5us (6L=0.675ms) | KV= 17.00MiB | BW=158.4 GB/s
+  kv=fp8  B= 1 C=32768 splits=32 | mean=  199.0us (6L=1.194ms) | KV= 34.00MiB | BW=179.1 GB/s
+  kv=fp8  B= 4 C= 2048 splits= 8 | mean=   70.3us (6L=0.422ms) | KV=  8.50MiB | BW=126.7 GB/s
+  kv=fp8  B= 4 C= 8192 splits= 8 | mean=  201.1us (6L=1.206ms) | KV= 34.00MiB | BW=177.3 GB/s
+  kv=fp8  B= 4 C=16384 splits= 8 | mean=  330.8us (6L=1.985ms) | KV= 68.00MiB | BW=215.6 GB/s
+  kv=fp8  B= 8 C= 2048 splits= 4 | mean=  113.3us (6L=0.680ms) | KV= 17.00MiB | BW=157.4 GB/s
+  kv=fp8  B= 8 C= 8192 splits= 4 | mean=  333.5us (6L=2.001ms) | KV= 68.00MiB | BW=213.8 GB/s
+  kv=fp8  B=16 C=  512 splits= 1 | mean=   69.3us (6L=0.416ms) | KV=  8.50MiB | BW=128.6 GB/s
+  kv=fp8  B=16 C= 2048 splits= 4 | mean=  207.9us (6L=1.248ms) | KV= 34.00MiB | BW=171.5 GB/s
+  kv=fp8  B=16 C= 4096 splits= 4 | mean=  342.4us (6L=2.055ms) | KV= 68.00MiB | BW=208.2 GB/s
+=== M56.2 Split-K Sweep on FP8 & BF16 KV (B=1 C=8192/16384/32768) ===
+  sweep kv=bf16 B=1 C= 8192 splits= 8 | mean=   84.2us (6L=0.505ms) | BW=199.2 GB/s
+  sweep kv=bf16 B=1 C= 8192 splits=16 | mean=   75.3us (6L=0.452ms) | BW=222.8 GB/s
+  sweep kv=bf16 B=1 C= 8192 splits=32 | mean=   72.3us (6L=0.434ms) | BW=231.9 GB/s
+  sweep kv=bf16 B=1 C=16384 splits= 8 | mean=  148.9us (6L=0.893ms) | BW=225.4 GB/s
+  sweep kv=bf16 B=1 C=16384 splits=16 | mean=  130.9us (6L=0.785ms) | BW=256.3 GB/s
+  sweep kv=bf16 B=1 C=16384 splits=32 | mean=  120.8us (6L=0.725ms) | BW=277.9 GB/s
+  sweep kv=bf16 B=1 C=32768 splits= 8 | mean=  277.5us (6L=1.665ms) | BW=241.8 GB/s
+  sweep kv=bf16 B=1 C=32768 splits=16 | mean=  238.3us (6L=1.430ms) | BW=281.6 GB/s
+  sweep kv=bf16 B=1 C=32768 splits=32 | mean=  218.0us (6L=1.308ms) | BW=307.9 GB/s
+  sweep kv=fp8  B=1 C= 8192 splits= 8 | mean=   77.9us (6L=0.468ms) | BW=114.3 GB/s
+  sweep kv=fp8  B=1 C= 8192 splits=16 | mean=   68.6us (6L=0.412ms) | BW=129.8 GB/s
+  sweep kv=fp8  B=1 C= 8192 splits=32 | mean=   66.5us (6L=0.399ms) | BW=134.0 GB/s
+  sweep kv=fp8  B=1 C=16384 splits= 8 | mean=  134.6us (6L=0.807ms) | BW=132.5 GB/s
+  sweep kv=fp8  B=1 C=16384 splits=16 | mean=  114.6us (6L=0.687ms) | BW=155.6 GB/s
+  sweep kv=fp8  B=1 C=16384 splits=32 | mean=  107.5us (6L=0.645ms) | BW=165.7 GB/s
+  sweep kv=fp8  B=1 C=32768 splits= 8 | mean=  248.6us (6L=1.492ms) | BW=143.4 GB/s
+  sweep kv=fp8  B=1 C=32768 splits=16 | mean=  206.5us (6L=1.239ms) | BW=172.6 GB/s
+  sweep kv=fp8  B=1 C=32768 splits=32 | mean=  189.6us (6L=1.137ms) | BW=188.1 GB/s
+=== M56.3 Full-Model Long-Context E2E Decode (C=128..32768) ===
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+  E2E default_fp8        kv=bf16 B= 1 C=  128 | mean=5.951ms p50=6.008ms tok/s= 168.0 | VRAM=4546MiB
+  E2E default_fp8        kv=bf16 B= 1 C= 2048 | mean=5.749ms p50=5.800ms tok/s= 173.9 | VRAM=4546MiB
+  E2E default_fp8        kv=bf16 B= 1 C= 8192 | mean=6.406ms p50=6.424ms tok/s= 156.1 | VRAM=4546MiB
+  E2E default_fp8        kv=bf16 B= 1 C=16384 | mean=8.381ms p50=8.453ms tok/s= 119.3 | VRAM=4546MiB
+  E2E default_fp8        kv=bf16 B= 1 C=32768 | mean=8.852ms p50=8.847ms tok/s= 113.0 | VRAM=4930MiB
+  E2E default_fp8        kv=fp8  B= 1 C= 8192 | mean=6.665ms p50=6.300ms tok/s= 150.0 | VRAM=4610MiB
+  E2E default_fp8        kv=fp8  B= 1 C=16384 | mean=7.927ms p50=7.988ms tok/s= 126.1 | VRAM=4610MiB
+  E2E default_fp8        kv=fp8  B= 1 C=32768 | mean=8.416ms p50=8.288ms tok/s= 118.8 | VRAM=4610MiB
+  E2E default_fp8        kv=bf16 B= 8 C= 2048 | mean=8.166ms p50=8.171ms tok/s= 979.7 | VRAM=4610MiB
+  E2E default_fp8        kv=fp8  B= 8 C= 8192 | mean=9.686ms p50=9.702ms tok/s= 825.9 | VRAM=4962MiB
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+  E2E c7_q1_gptq_16_d05  kv=bf16 B= 1 C=  128 | mean=5.027ms p50=4.767ms tok/s= 198.9 | VRAM=4162MiB
+  E2E c7_q1_gptq_16_d05  kv=bf16 B= 1 C= 2048 | mean=4.833ms p50=4.847ms tok/s= 206.9 | VRAM=4162MiB
+  E2E c7_q1_gptq_16_d05  kv=bf16 B= 1 C= 8192 | mean=6.108ms p50=6.120ms tok/s= 163.7 | VRAM=4162MiB
+  E2E c7_q1_gptq_16_d05  kv=bf16 B= 1 C=16384 | mean=6.578ms p50=6.606ms tok/s= 152.0 | VRAM=4162MiB
+  E2E c7_q1_gptq_16_d05  kv=bf16 B= 1 C=32768 | mean=7.501ms p50=7.380ms tok/s= 133.3 | VRAM=4450MiB
+  E2E c7_q1_gptq_16_d05  kv=fp8  B= 1 C= 8192 | mean=5.922ms p50=5.933ms tok/s= 168.9 | VRAM=4226MiB
+  E2E c7_q1_gptq_16_d05  kv=fp8  B= 1 C=16384 | mean=6.176ms p50=6.176ms tok/s= 161.9 | VRAM=4226MiB
+  E2E c7_q1_gptq_16_d05  kv=fp8  B= 1 C=32768 | mean=6.767ms p50=6.762ms tok/s= 147.8 | VRAM=4226MiB
+  E2E c7_q1_gptq_16_d05  kv=bf16 B= 8 C= 2048 | mean=6.907ms p50=6.908ms tok/s=1158.2 | VRAM=4226MiB
+  E2E c7_q1_gptq_16_d05  kv=fp8  B= 8 C= 8192 | mean=8.517ms p50=8.505ms tok/s= 939.3 | VRAM=4450MiB
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+  E2E c7_m1_gptq_64      kv=bf16 B= 1 C=  128 | mean=3.504ms p50=3.497ms tok/s= 285.4 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=bf16 B= 1 C= 2048 | mean=3.040ms p50=3.019ms tok/s= 329.0 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=bf16 B= 1 C= 8192 | mean=4.007ms p50=4.083ms tok/s= 249.5 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=bf16 B= 1 C=16384 | mean=4.376ms p50=4.306ms tok/s= 228.5 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=bf16 B= 1 C=32768 | mean=5.371ms p50=5.338ms tok/s= 186.2 | VRAM=3522MiB
+  E2E c7_m1_gptq_64      kv=fp8  B= 1 C= 8192 | mean=3.969ms p50=3.977ms tok/s= 251.9 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=fp8  B= 1 C=16384 | mean=4.171ms p50=4.186ms tok/s= 239.7 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=fp8  B= 1 C=32768 | mean=4.821ms p50=4.802ms tok/s= 207.4 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=bf16 B= 8 C= 2048 | mean=5.643ms p50=5.667ms tok/s=1417.8 | VRAM=3330MiB
+  E2E c7_m1_gptq_64      kv=fp8  B= 8 C= 8192 | mean=7.184ms p50=7.296ms tok/s=1113.5 | VRAM=3522MiB
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out; finished in 111.35s
+

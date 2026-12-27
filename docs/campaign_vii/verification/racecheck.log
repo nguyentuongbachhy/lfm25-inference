@@ -1,0 +1,17 @@
+========= COMPUTE-SANITIZER
+
+running 10 tests
+test ops::gptq::tests::m59_gptq_diagonal_hessian_and_two_blocks ... ok
+test ops::linear::tests::m51_sm120_w4_dispatch_boundaries_and_parity ... ok
+test ops::sampling::tests::atomic_argmax_matches_legacy_for_lfm_vocab ... ok
+test ops::sampling::tests::atomic_argmax_matches_legacy_tie_and_special_value_semantics ... ok
+test ops::sampling::tests::atomic_argmax_rejects_columns_above_packing_limit ... ok
+test ops::sampling::tests::batched_sampling_selects_argmax_per_row ... ok
+test ops::sampling::tests::gpu_batched_sampling_handles_ties_nans_rep_penalty_topk_topp_and_seeds ... ok
+test ops::sampling::tests::gpu_logit_mask_restricts_sampling_to_allowed_tokens ... ok
+test ops::sampling::tests::gpu_sampling_differential_edge_cases_batch_invariance_and_distribution ... ok
+test ops::sampling::tests::sampling_kernel_selects_argmax ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 205 filtered out; finished in 11.32s
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

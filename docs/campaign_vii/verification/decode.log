@@ -1,0 +1,69 @@
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running unittests src/lib.rs (target/release/deps/lfm25_inference-c8c0dc2abe7d3be6)
+
+running 1 test
+test model::lfm2::m57_execution_plan_tests::m57_execution_planning_verify_and_bench ... loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+graph eviction verified across 52 cache identities
+grid default kv=Bf16 measured=62 skipped=14
+grid default kv=Fp8E4M3 measured=130 skipped=24
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+grid q1 kv=Bf16 measured=198 skipped=34
+grid q1 kv=Fp8E4M3 measured=271 skipped=40
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+grid m1 kv=Bf16 measured=339 skipped=50
+grid m1 kv=Fp8E4M3 measured=412 skipped=56
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+grid retained_q1 kv=Bf16 measured=474 skipped=70
+grid retained_q1 kv=Fp8E4M3 measured=542 skipped=80
+loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+grid bf16 kv=Bf16 measured=610 skipped=90
+grid bf16 kv=Fp8E4M3 measured=678 skipped=100
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 211 filtered out; finished in 83.09s
+

@@ -50,6 +50,15 @@ fn bench_executor(
     kv: KvPrecision,
     graphs: bool,
 ) -> Result<(M57DecodeRow, Vec<u32>)> {
+    let resolved = model.resolve_step_precision(ExecutionPhase::PureDecode, batch);
+    assert_eq!(
+        resolved.fp8_bank == crate::precision::ActiveFp8Bank::Decode,
+        policy != "bf16"
+    );
+    assert_eq!(
+        resolved.w4_enabled,
+        matches!(policy, "q1" | "retained_q1" | "m1")
+    );
     let page_size = KvPageSize::P16;
     let pages_per_seq = (context + 64).div_ceil(page_size.value());
     let mut cache = model.new_batch_cache_with_precision(
@@ -138,7 +147,6 @@ fn m57_execution_planning_verify_and_bench() -> Result<()> {
         let mut model = Lfm2Model::load(&runtime, &model_dir())?;
         if label == "default" {
             model.install_fp8_policy(&runtime, &fp8)?;
-            model.prepare_batched_fp8(&runtime, 16)?;
             exercise_eviction(&runtime, &model)?;
         } else if label != "bf16" {
             let name = if label == "m1" {
@@ -155,7 +163,6 @@ fn m57_execution_planning_verify_and_bench() -> Result<()> {
                 W4ResidencyMode::CompressedDeployment
             };
             model.install_w4_policy(&runtime, &pol, Some(&fp8), mode, false)?;
-            model.prepare_batched_fp8(&runtime, 16)?;
         }
         for kv in [KvPrecision::Bf16, KvPrecision::Fp8E4M3] {
             for b in [1usize, 2, 4, 8, 16, 32, 64] {

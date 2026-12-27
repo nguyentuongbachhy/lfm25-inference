@@ -1,0 +1,20 @@
+   Compiling lfm25-inference v0.1.0 (/home/hyy4hc/source/lfm25-inference)
+    Finished `release` profile [optimized] target(s) in 14.42s
+     Running unittests src/lib.rs (target/release/deps/lfm25_inference-c8c0dc2abe7d3be6)
+
+running 1 test
+test model::lfm2::m43_m44_runtime_and_adaptive_tests::m43_w4_runtime_integration_and_cuda_graph_parity ... loaded 16/148 weight tensors
+loaded 32/148 weight tensors
+loaded 48/148 weight tensors
+loaded 64/148 weight tensors
+loaded 80/148 weight tensors
+loaded 96/148 weight tensors
+loaded 112/148 weight tensors
+loaded 128/148 weight tensors
+loaded 144/148 weight tensors
+loaded 148/148 weight tensors
+M43 integration PASS: install=136.4ms, resident BF16=2232.2MiB -> W4_compressed=1099.4MiB (dropped_bf16=1834.0MiB); CUDA Graph exact bit-parity PASS (B=1,8 BF16-KV & B=1 FP8-KV)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out; finished in 2.50s
+

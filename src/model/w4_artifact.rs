@@ -262,10 +262,16 @@ impl W4WeightArtifact {
             let packed = read_words(entry.packed_offset, entry.packed_u32_len)?;
             let scale_zeros = read_words(entry.scale_zeros_offset, entry.scale_zeros_u32_len)?;
             ensure!(
-                scale_zeros
-                    .iter()
-                    .all(|&v| v & 0x7c00 != 0x7c00 && v & 0x7c000000 != 0x7c000000),
-                "nonfinite W4 metadata"
+                scale_zeros.iter().all(|&v| {
+                    // FP16 fused dequantization rounds q * scale + offset once.
+                    // The extrema on the entire nibble interval are at 0 and 15.
+                    let scale = half::f16::from_bits(v as u16).to_f32();
+                    let offset = half::f16::from_bits((v >> 16) as u16).to_f32();
+                    scale.is_finite()
+                        && offset.is_finite()
+                        && (15.0 * scale + offset).abs() <= 65504.0
+                }),
+                "nonfinite or overflowing W4 metadata"
             );
             sites.insert(
                 entry.site.clone(),
@@ -433,6 +439,10 @@ mod tests {
             write(&header, &vec![0; size])?;
             assert!(W4WeightArtifact::load(&path, None).is_err());
         }
+        let mut overflow = [0u8; 20];
+        overflow[16..18].copy_from_slice(&half::f16::MAX.to_bits().to_le_bytes());
+        write(&header, &overflow)?;
+        assert!(W4WeightArtifact::load(&path, None).is_err());
         write(&header, &[255; 20])?;
         assert!(W4WeightArtifact::load(&path, None).is_err());
         for (field, value) in [
@@ -451,7 +461,10 @@ mod tests {
         let mut duplicate = header["sites"][0].clone();
         duplicate["packed_offset"] = 20.into();
         duplicate["scale_zeros_offset"] = 36.into();
-        header["sites"][1] = duplicate;
+        header["sites"]
+            .as_array_mut()
+            .expect("sites must be a JSON array")
+            .push(duplicate);
         write(&header, &[0; 40])?;
         assert!(W4WeightArtifact::load(&path, None).is_err());
         std::fs::write(
