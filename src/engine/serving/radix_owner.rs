@@ -1204,13 +1204,14 @@ fn admit_request_radix(
         } else {
             2.0
         };
-    let mut predicted_prefill_queue_ms = config.cost_model.predict_request_prefill_ms(
+    let mut predicted_prefill_queue_ms = config.cost_model.predict_request_prefill_ms_with_w4(
         prefix_tokens,
         remaining_prompt,
         config.scheduler.maximum_prefill_tokens,
         active_decodes_now,
         avg_active_decode_ctx,
         config.scheduler.prefill_precision,
+        config.scheduler.w4_cost,
     ) * prefill_online_scale
         + per_request_tail_overhead_ms;
     for state in slots.entries() {
@@ -1221,13 +1222,14 @@ fn admit_request_radix(
             } else {
                 2.0
             };
-            predicted_prefill_queue_ms += config.cost_model.predict_request_prefill_ms(
+            predicted_prefill_queue_ms += config.cost_model.predict_request_prefill_ms_with_w4(
                 state.prefilled,
                 remaining,
                 config.scheduler.maximum_prefill_tokens,
                 active_decodes_now,
                 avg_active_decode_ctx,
                 config.scheduler.prefill_precision,
+                config.scheduler.w4_cost,
             ) * prefill_online_scale
                 + queued_tail;
         }
@@ -1235,10 +1237,11 @@ fn admit_request_radix(
     let effective_context =
         Scheduler::effective_decode_context(decode_count, total_attended_tokens, maximum_context);
     let regime = crate::scheduler::DecodeRegime::classify(decode_count, effective_context);
-    let predicted_decode_ms = config.cost_model.predict_decode_ms(
+    let predicted_decode_ms = config.cost_model.predict_decode_ms_with_w4(
         decode_count,
         effective_context,
         config.scheduler.fp8_decode,
+        config.scheduler.w4_cost,
     ) * scheduler.online_latency_scale(regime);
     if predicted_decode_ms >= config.scheduler.step_budget_ms
         || predicted_decode_ms * 1000.0 >= config.scheduler.tpot_slo_us as f64
@@ -1473,6 +1476,7 @@ mod tests {
                 tpot_slo_us: 100_000,
                 fp8_decode: false,
                 prefill_precision: crate::precision::PrefillPrecisionMode::Bf16,
+                w4_cost: crate::precision::W4CostProfile::disabled(),
                 maximum_prefill_tokens: 64,
             },
             cost_model,

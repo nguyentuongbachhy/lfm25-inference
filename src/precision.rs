@@ -281,9 +281,51 @@ pub enum ActiveFp8Bank {
     Prefill,
 }
 
-/// Default M threshold above which W4A16 sites without resident BF16 switch
-/// from fused W4A16 WMMA to reusable-scratch dequantization + cuBLASLt BF16.
-pub const DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD: usize = 32;
+/// Hardware-calibrated M threshold above which W4A16 sites WITH resident BF16
+/// (`RetainBf16Reference`) switch from fused SM120 W4A16 MMA to resident cuBLASLt BF16.
+/// On SM120, fused W4A16 `mma.sync` beats resident BF16 through M=64.
+pub const DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD: usize = 64;
+
+/// Maximum M for which compressed W4A16 sites WITHOUT resident BF16 (`CompressedDeployment`)
+/// execute directly via the fused SM120 W4A16 MMA kernel (0 MiB global dequantization scratch)
+/// before falling back to dequantize-to-BF16 + cuBLASLt. Covers all serving chunks (M <= 576)
+/// and standard contiguous prefills up to M=1024 when K % 64 == 0.
+pub const DEFAULT_W4_COMPRESSED_FUSED_MAX_M: usize = 1024;
+
+/// Parameterized W4A16 workload cost profile for hardware-aware scheduler modeling
+/// (Campaign VII M53). When `param_fraction == 0.0`, cost predictions match the
+/// default BF16/FP8 curves identically.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct W4CostProfile {
+    /// Fraction of total linear parameters executed in W4A16 (`0.0` = disabled, `0.33` ≈ Q1, `0.81` ≈ M1).
+    pub param_fraction: f64,
+    /// Active M=1 logical weight traffic ratio relative to Campaign V default FP8 (`1.0` = disabled).
+    pub decode_traffic_ratio: f64,
+    /// True when W4-compressed sites drop BF16 copies and execute fused SM120 W4 MMA during prefill/mixed.
+    pub compressed_prefill: bool,
+}
+
+impl Default for W4CostProfile {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl W4CostProfile {
+    #[inline]
+    pub const fn disabled() -> Self {
+        Self {
+            param_fraction: 0.0,
+            decode_traffic_ratio: 1.0,
+            compressed_prefill: false,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(self) -> bool {
+        self.param_fraction > 0.0
+    }
+}
 
 /// Resolved precision configuration for a single forward execution step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

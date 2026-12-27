@@ -799,4 +799,72 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn m51_sm120_w4_dispatch_boundaries_and_parity() -> Result<()> {
+        let runtime = CudaRuntime::new(0)?;
+        // Cover odd N, unaligned N, small N (<=512, <=2048), large N (>2048),
+        // K=32 fallback, K=64 (1 tile), K=128 (2 tiles), K=256 (3+ tiles), g=32 & g=64.
+        let shapes = [
+            (95usize, 64usize, 32usize),
+            (96, 128, 64),
+            (128, 32, 32),
+            (512, 256, 32),
+            (2048, 256, 32),
+            (2560, 256, 64),
+        ];
+        let test_ms = [1usize, 2, 3, 4, 16, 17, 32, 33, 64, 65, 96, 112, 113, 128];
+        for (n, k, g) in shapes {
+            let w_host: Vec<bf16> = (0..n * k)
+                .map(|i| bf16::from_f32((((i * 37) % 101) as f32 - 50.0) * 0.008))
+                .collect();
+            let w_bf16 = runtime.upload(&w_host, Shape::new([n, k]))?;
+            let (packed, sz) = quantize_weight_w4_asym(&runtime, &w_bf16, g, true)?;
+            let mut deq = runtime.alloc_uninit::<bf16>(Shape::new([n, k]))?;
+            unsafe {
+                runtime.kernels().int4_linear().launch_dequant_asym(
+                    runtime.stream(),
+                    packed.storage(),
+                    sz.storage(),
+                    deq.storage_mut(),
+                    n,
+                    k,
+                    g,
+                )?;
+            }
+            for &m in &test_ms {
+                if n >= 2048 && ![1, 2, 3, 16, 17, 32, 33, 64, 96, 128].contains(&m) {
+                    continue;
+                }
+                let x_host: Vec<bf16> = (0..m * k)
+                    .map(|i| bf16::from_f32((((i * 19) % 89) as f32 - 44.0) * 0.012))
+                    .collect();
+                let x = runtime.upload(&x_host, Shape::new([m, k]))?;
+                let out = linear_w4_asym(&runtime, &x, &packed, &sz, n, k, g)?;
+                let ref_out = linear_bf16(&runtime, &x, &deq)?;
+                let got = readback(&runtime, &out)?;
+                let exp = readback(&runtime, &ref_out)?;
+                let (mut e2, mut r2, mut g2, mut dot) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for (&gv, &ev) in got.iter().zip(exp.iter()) {
+                    let gf = f64::from(gv.to_f32());
+                    let ef = f64::from(ev.to_f32());
+                    assert!(
+                        gf.is_finite(),
+                        "non-finite output for N={n} K={k} g={g} M={m}"
+                    );
+                    e2 += (gf - ef) * (gf - ef);
+                    r2 += ef * ef;
+                    g2 += gf * gf;
+                    dot += gf * ef;
+                }
+                let nrmse = (e2 / r2.max(1e-12)).sqrt();
+                let cos = dot / (r2 * g2).sqrt().max(1e-12);
+                assert!(
+                    cos > 0.9995 && nrmse < 0.025,
+                    "W4 SM120 parity fail N={n} K={k} g={g} M={m}: nrmse={nrmse:.5} cos={cos:.6}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

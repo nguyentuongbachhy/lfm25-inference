@@ -14,10 +14,14 @@ use super::kernel_set::KernelSet;
 
 const QUANT_BLOCK_THREADS: u32 = 256;
 const GEMV_WARPS_PER_BLOCK: u32 = 8;
+const GEMV_SMALL_N_WARPS_PER_BLOCK: u32 = 4;
 const GEMV_BLOCK_THREADS: u32 = 32 * GEMV_WARPS_PER_BLOCK;
+const GEMV_SMALL_N_BLOCK_THREADS: u32 = 32 * GEMV_SMALL_N_WARPS_PER_BLOCK;
 const WMMA_BM: usize = 16;
 const WMMA_BN: usize = 64;
 const WMMA_BLOCK_THREADS: u32 = 128;
+const MMA_BN: usize = 64;
+const MMA_BLOCK_THREADS: u32 = 128;
 
 pub(crate) struct Int4LinearKernels {
     quantize_sym: CudaFunction,
@@ -31,9 +35,14 @@ pub(crate) struct Int4LinearKernels {
     sym_m4: CudaFunction,
     sym_wmma: CudaFunction,
     asym_m1: CudaFunction,
+    asym_m1_small_n: CudaFunction,
     asym_m2: CudaFunction,
+    asym_m2_small_n: CudaFunction,
     asym_m4: CudaFunction,
     asym_wmma: CudaFunction,
+    asym_mma_16x64: CudaFunction,
+    asym_mma_32x64: CudaFunction,
+    asym_mma_64x64: CudaFunction,
     nf4_m1: CudaFunction,
     nf4_m2: CudaFunction,
     nf4_m4: CudaFunction,
@@ -58,9 +67,14 @@ impl KernelSet for Int4LinearKernels {
             sym_m4: load_function(&module, m, "w4_sym_linear_m4")?,
             sym_wmma: load_function(&module, m, "w4_sym_linear_wmma")?,
             asym_m1: load_function(&module, m, "w4_asym_linear_m1")?,
+            asym_m1_small_n: load_function(&module, m, "w4_asym_linear_m1_small_n")?,
             asym_m2: load_function(&module, m, "w4_asym_linear_m2")?,
+            asym_m2_small_n: load_function(&module, m, "w4_asym_linear_m2_small_n")?,
             asym_m4: load_function(&module, m, "w4_asym_linear_m4")?,
             asym_wmma: load_function(&module, m, "w4_asym_linear_wmma")?,
+            asym_mma_16x64: load_function(&module, m, "w4_asym_linear_mma_16x64")?,
+            asym_mma_32x64: load_function(&module, m, "w4_asym_linear_mma_32x64")?,
+            asym_mma_64x64: load_function(&module, m, "w4_asym_linear_mma_64x64")?,
             nf4_m1: load_function(&module, m, "w4_nf4_linear_m1")?,
             nf4_m2: load_function(&module, m, "w4_nf4_linear_m2")?,
             nf4_m4: load_function(&module, m, "w4_nf4_linear_m4")?,
@@ -511,6 +525,97 @@ impl Int4LinearKernels {
         Ok(())
     }
 
+    /// Hardware-calibrated O(1) SM120 dispatch table for W4A16 Asymmetric linear
+    /// projections (Campaign VII M51-M52), selecting between spill-free factored
+    /// GEMV (M <= 2 and tiny-N M <= 4) and 3-stage cp.async mma.sync.m16n8k16
+    /// tiles (16x64, 32x64, 64x64) with exact FP16 metadata dequantization.
+    fn select_asym_dispatch(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(&CudaFunction, LaunchConfig)> {
+        if m <= 2 || !k.is_multiple_of(64) || (m <= 4 && n <= 512) {
+            if m == 1 && n <= 2048 {
+                let grid_x = u32::try_from(n.div_ceil(GEMV_SMALL_N_WARPS_PER_BLOCK as usize))?;
+                return Ok((
+                    &self.asym_m1_small_n,
+                    LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (GEMV_SMALL_N_BLOCK_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                ));
+            }
+            if m == 2 && n <= 2048 {
+                let grid_x = u32::try_from(n.div_ceil(GEMV_SMALL_N_WARPS_PER_BLOCK as usize))?;
+                return Ok((
+                    &self.asym_m2_small_n,
+                    LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (GEMV_SMALL_N_BLOCK_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                ));
+            }
+            let (func, m_tile) = if m <= 1 {
+                (&self.asym_m1, 1)
+            } else if m <= 2 {
+                (&self.asym_m2, 2)
+            } else {
+                (&self.asym_m4, 4)
+            };
+            let grid_x = u32::try_from(n.div_ceil(GEMV_WARPS_PER_BLOCK as usize))?;
+            let grid_y = u32::try_from(m.div_ceil(m_tile))?;
+            return Ok((
+                func,
+                LaunchConfig {
+                    grid_dim: (grid_x, grid_y, 1),
+                    block_dim: (GEMV_BLOCK_THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            ));
+        }
+
+        // Hardware-calibrated SM120 tile selection (M >= 3, K % 64 == 0):
+        // - M <= 16: 16x64 saturates SMs with minimal padded M rows.
+        // - 17 <= M <= 64: small-N (<= 2048) uses 16x64 for CTA wave balance on 26 SMs;
+        //   large-N uses 32x64 for M <= 32 and 64x64 for 33 <= M <= 64.
+        // - 65 <= M <= 112: 32x64 avoids 64-row wave tail (e.g. M=96).
+        // - M >= 113: 64x64 maximizes weight reuse (except tiny N<=512, M<=256 -> 16x64).
+        let (func, bm) = if m <= 16 {
+            (&self.asym_mma_16x64, 16usize)
+        } else if m <= 32 {
+            if n <= 2048 {
+                (&self.asym_mma_16x64, 16usize)
+            } else {
+                (&self.asym_mma_32x64, 32usize)
+            }
+        } else if m <= 64 {
+            if n <= 2048 {
+                (&self.asym_mma_16x64, 16usize)
+            } else {
+                (&self.asym_mma_64x64, 64usize)
+            }
+        } else if m <= 112 {
+            (&self.asym_mma_32x64, 32usize)
+        } else if n <= 512 && m <= 256 {
+            (&self.asym_mma_16x64, 16usize)
+        } else {
+            (&self.asym_mma_64x64, 64usize)
+        };
+        let grid_x = u32::try_from(n.div_ceil(MMA_BN))?;
+        let grid_y = u32::try_from(m.div_ceil(bm))?;
+        Ok((
+            func,
+            LaunchConfig {
+                grid_dim: (grid_x, grid_y, 1),
+                block_dim: (MMA_BLOCK_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            },
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn launch_linear_asym(
         &self,
@@ -533,15 +638,7 @@ impl Int4LinearKernels {
                 && out.len() >= m * n,
             "INT4 linear buffer size mismatch"
         );
-        let (func, cfg) = Self::select_dispatch(
-            m,
-            &self.asym_m1,
-            &self.asym_m2,
-            &self.asym_m4,
-            &self.asym_wmma,
-            n,
-            k,
-        )?;
+        let (func, cfg) = self.select_asym_dispatch(m, n, k)?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
         args.arg(x)
@@ -580,15 +677,7 @@ impl Int4LinearKernels {
                 && out.len() >= m * n,
             "INT4 linear buffer size mismatch"
         );
-        let (func, cfg) = Self::select_dispatch(
-            m,
-            &self.asym_m1,
-            &self.asym_m2,
-            &self.asym_m4,
-            &self.asym_wmma,
-            n,
-            k,
-        )?;
+        let (func, cfg) = self.select_asym_dispatch(m, n, k)?;
         let (m_i32, n_i32, k_i32) = (i32::try_from(m)?, i32::try_from(n)?, i32::try_from(k)?);
         let mut args = stream.launch_builder(func);
         args.arg(x)

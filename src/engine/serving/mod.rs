@@ -468,6 +468,7 @@ impl Engine {
         let model_cfg = self.model.config();
         let mut config = ContinuousEngineConfig::from_cost_model(cost_model)?;
         config.scheduler.prefill_precision = self.prefill_precision_mode();
+        config.scheduler.w4_cost = self.model.w4_cost_profile();
         config.maximum_sequence_tokens = config
             .maximum_sequence_tokens
             .min(model_cfg.max_position_embeddings);
@@ -499,11 +500,16 @@ impl Engine {
             crate::model::DecodeExecutor::required_bytes(model_cfg, config.maximum_request_slots)?;
         let prefill_workspace_bytes =
             crate::model::PrefillWorkspace::required_bytes(model_cfg, config.maximum_batch_tokens)?
-                .saturating_add(if self.model.uses_compressed_w4_residency() {
-                    crate::model::PrefillWorkspace::w4_dequant_scratch_bytes(model_cfg)
-                } else {
-                    0
-                });
+                .saturating_add(
+                    if self
+                        .model
+                        .w4_compressed_requires_dequant_scratch(config.maximum_batch_tokens)
+                    {
+                        crate::model::PrefillWorkspace::w4_dequant_scratch_bytes(model_cfg)
+                    } else {
+                        0
+                    },
+                );
         let sampling_workspace_bytes = crate::ops::SamplingWorkspace::required_bytes(
             config.maximum_request_slots + 1,
             model_cfg.vocab_size,

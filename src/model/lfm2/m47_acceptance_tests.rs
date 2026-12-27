@@ -1371,10 +1371,9 @@ fn m47_5_compressed_prefill_characterization() -> Result<()> {
         e2e_model_prefill,
         mixed_step_interference,
     };
-    fs::write(
-        "docs/campaign_vi/m47_compressed_prefill_char.json",
-        serde_json::to_string_pretty(&report)?,
-    )?;
+    let out_path = env::var("LFM25_M47_PREFILL_OUT")
+        .unwrap_or_else(|_| "docs/campaign_vi/m47_compressed_prefill_char.json".to_string());
+    fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
 
     println!(
         "=== M47.5 Compressed Prefill Characterization (dequant scratch = 64 MiB, threshold M=32) ==="

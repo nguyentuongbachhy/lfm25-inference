@@ -204,6 +204,84 @@ impl Lfm2Model {
         self.w4_compressed_residency
     }
 
+    /// Computes the exact active W4A16 parameter fraction and M=1 traffic ratio
+    /// for hardware-aware scheduler cost modeling (Campaign VII M53).
+    pub(crate) fn w4_cost_profile(&self) -> crate::precision::W4CostProfile {
+        if !self.w4_enabled {
+            return crate::precision::W4CostProfile::disabled();
+        }
+        let mut total_params = 0usize;
+        let mut w4_params = 0usize;
+        let mut active_bytes = 0usize;
+        let mut account = |w: &LinearWeight| {
+            let params = w.n.saturating_mul(w.k);
+            total_params = total_params.saturating_add(params);
+            if let Some(w4) = w.w4_asym.as_ref() {
+                w4_params = w4_params.saturating_add(params);
+                active_bytes = active_bytes.saturating_add(w4.resident_bytes());
+            } else if w.decode_fp8.is_some() {
+                active_bytes = active_bytes.saturating_add(params);
+            } else {
+                active_bytes = active_bytes.saturating_add(params.saturating_mul(2));
+            }
+        };
+        for layer in &self.weights.layers {
+            account(&layer.feed_forward.gate_up);
+            account(&layer.feed_forward.down);
+            match &layer.operator {
+                OperatorWeights::Conv(c) => {
+                    account(&c.input);
+                    account(&c.output);
+                }
+                OperatorWeights::Attention(a) => {
+                    account(&a.query);
+                    account(&a.key);
+                    account(&a.value);
+                    account(&a.output);
+                }
+            }
+        }
+        let lm_params = self.weights.embedding.numel();
+        total_params = total_params.saturating_add(lm_params);
+        if let Some(w4) = self.weights.lm_head_w4_asym.as_ref() {
+            w4_params = w4_params.saturating_add(lm_params);
+            active_bytes = active_bytes.saturating_add(w4.resident_bytes());
+        } else if self.weights.lm_head_decode_fp8.is_some() {
+            active_bytes = active_bytes.saturating_add(lm_params);
+        } else {
+            active_bytes = active_bytes.saturating_add(lm_params.saturating_mul(2));
+        }
+        const CAMPAIGN_V_FP8_M1_BYTES: f64 = 1_820_330_000.0;
+        crate::precision::W4CostProfile {
+            param_fraction: if total_params > 0 {
+                w4_params as f64 / total_params as f64
+            } else {
+                0.0
+            },
+            decode_traffic_ratio: active_bytes as f64 / CAMPAIGN_V_FP8_M1_BYTES,
+            compressed_prefill: self.uses_compressed_w4_residency(),
+        }
+    }
+
+    /// Returns true when compressed W4A16 execution stays strictly on the fused
+    /// SM120 MMA path across all serving batch sizes up to `maximum_batch_tokens`,
+    /// requiring 0 MiB of global BF16 dequantization scratch.
+    pub(crate) fn w4_compressed_requires_dequant_scratch(
+        &self,
+        maximum_batch_tokens: usize,
+    ) -> bool {
+        if !self.w4_compressed_residency {
+            return false;
+        }
+        let k_aligned = self.config.hidden_size.is_multiple_of(64)
+            && self.config.effective_intermediate_size().is_multiple_of(64);
+        let fused_max_m = self
+            .precision_policy
+            .w4_dequant_prefill_threshold
+            .max(crate::precision::DEFAULT_W4_COMPRESSED_FUSED_MAX_M);
+        !(k_aligned && maximum_batch_tokens <= fused_max_m)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn set_w4_dequant_prefill_threshold(&mut self, threshold: usize) {
         self.precision_policy.w4_dequant_prefill_threshold = threshold;
