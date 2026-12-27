@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context as _, Result, ensure};
+use cudarc::driver::CudaEvent;
 use half::bf16;
 
 use crate::{
     config::Lfm2Config,
-    cuda::{CudaRuntime, Fp8ScaleMode},
+    cuda::{CudaRuntime, Fp8LinearConfig, Fp8ScaleMode},
     ops,
     precision::{ActivationQuantization, ActiveFp8Bank},
     tensor::{Shape, Tensor},
@@ -19,8 +20,9 @@ use super::{
 const CUDA_GRAPH_MIN_CONTEXT_TOKENS: usize = 128;
 const CUDA_GRAPH_MAX_CONTEXT_TOKENS_EXCLUSIVE: usize = 4117;
 const EXPANDED_GRAPH_MAX_CONTEXT_TOKENS_EXCLUSIVE: usize = 32_769;
-const EXPANDED_GRAPH_MAX_BATCH: usize = 16;
-const MAX_CACHED_DECODE_GRAPHS: usize = 48;
+const EXPANDED_GRAPH_MAX_BATCH: usize = 32;
+const MAX_CACHED_DECODE_GRAPHS: usize = 64;
+const MAX_DEFERRED_RETIRED_GRAPHS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DecodeGraphBucket {
@@ -90,6 +92,7 @@ struct DecodeGraphCache {
     expanded: bool,
     clock: u64,
     graphs: HashMap<DecodeGraphKey, (cudarc::driver::CudaGraph, u64)>,
+    retired: VecDeque<(CudaEvent, cudarc::driver::CudaGraph)>,
 }
 
 fn expanded_cuda_graphs_from_env() -> bool {
@@ -110,10 +113,22 @@ impl DecodeGraphCache {
             expanded: expanded_cuda_graphs_from_env(),
             clock: 0,
             graphs: HashMap::new(),
+            retired: VecDeque::new(),
+        }
+    }
+
+    fn reclaim_completed(&mut self) {
+        while let Some((event, _)) = self.retired.front() {
+            if event.is_complete() {
+                self.retired.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
     fn get(&mut self, key: DecodeGraphKey) -> Option<&cudarc::driver::CudaGraph> {
+        self.reclaim_completed();
         self.clock = self.clock.saturating_add(1);
         let tick = self.clock;
         self.graphs.get_mut(&key).map(|(graph, last_used)| {
@@ -128,6 +143,7 @@ impl DecodeGraphCache {
         key: DecodeGraphKey,
         graph: cudarc::driver::CudaGraph,
     ) {
+        self.reclaim_completed();
         if self.graphs.len() >= MAX_CACHED_DECODE_GRAPHS
             && !self.graphs.contains_key(&key)
             && let Some(victim) = self
@@ -135,10 +151,19 @@ impl DecodeGraphCache {
                 .iter()
                 .min_by_key(|(_, (_, last_used))| *last_used)
                 .map(|(k, _)| *k)
+            && let Some((evicted_graph, _)) = self.graphs.remove(&victim)
         {
-            // Ensure no in-flight replay references the evicted graph before drop.
-            let _ = runtime.synchronize();
-            self.graphs.remove(&victim);
+            if let Ok(ev) = runtime.record_completion_event() {
+                self.retired.push_back((ev, evicted_graph));
+                if self.retired.len() > MAX_DEFERRED_RETIRED_GRAPHS
+                    && let Some((oldest_ev, _)) = self.retired.pop_front()
+                {
+                    let _ = oldest_ev.synchronize();
+                }
+            } else {
+                let _ = runtime.synchronize();
+                drop(evicted_graph);
+            }
         }
         self.clock = self.clock.saturating_add(1);
         self.graphs.insert(key, (graph, self.clock));
@@ -495,6 +520,154 @@ impl DecodeExecutor {
         })
     }
 
+    /// Pre-tunes every active unique BF16 and FP8 `(batch, N, K)` cuBLASLt plan
+    /// on `DecodeExecutor`'s own scratch buffers right before CUDA Graph capture.
+    /// This ensures captured CUDA Graphs permanently use the SM120-optimal cuBLASLt
+    /// algorithm (fixing untuned heuristic #0 collapses such as `attn_kv 512x2048`
+    /// at `M=16/32`) without touching KV cache or ShortConv state.
+    fn pre_tune_for_capture(
+        &mut self,
+        model: &Lfm2Model,
+        runtime: &CudaRuntime,
+        batch: usize,
+        fp8_bank: ActiveFp8Bank,
+        w4_enabled: bool,
+    ) -> Result<()> {
+        let mut seen_bf16: HashSet<(usize, usize)> = HashSet::new();
+        let mut seen_fp8: HashSet<(usize, usize)> = HashSet::new();
+
+        let mut tune_weight = |weight: &LinearWeight,
+                               input_bf16: &Tensor<bf16>,
+                               input_fp8: &Tensor<u8>,
+                               out_buf: &mut Tensor<bf16>|
+         -> Result<()> {
+            if w4_enabled && weight.w4_asym.is_some() {
+                return Ok(());
+            }
+            if let Some(fp8) = weight.fp8_for_bank(fp8_bank) {
+                if seen_fp8.insert((weight.n, weight.k)) {
+                    unsafe {
+                        runtime.blaslt().tune_linear_fp8(
+                            input_fp8.storage(),
+                            fp8.data.storage(),
+                            out_buf.storage_mut(),
+                            Fp8LinearConfig {
+                                m: batch,
+                                n: weight.n,
+                                k: weight.k,
+                                scale_mode: Fp8ScaleMode::Tensorwide,
+                                output_scale: fp8.activation_scale.dequantize_multiplier
+                                    * fp8.weight_scale.dequantize_multiplier,
+                            },
+                        )?;
+                    }
+                }
+            } else if let Some(bf16_w) = weight.bf16.as_ref()
+                && seen_bf16.insert((weight.n, weight.k))
+            {
+                unsafe {
+                    runtime.blaslt().tune_linear_bf16(
+                        input_bf16.storage(),
+                        bf16_w.storage(),
+                        out_buf.storage_mut(),
+                        batch,
+                        weight.n,
+                        weight.k,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+        for layer in &model.weights.layers {
+            match &layer.operator {
+                OperatorWeights::Conv(conv) => {
+                    tune_weight(
+                        &conv.input,
+                        &self.normalized,
+                        &self.fp8_input,
+                        &mut self.wide,
+                    )?;
+                    tune_weight(
+                        &conv.output,
+                        &self.post_operator,
+                        &self.fp8_input,
+                        &mut self.operator_output,
+                    )?;
+                }
+                OperatorWeights::Attention(attn) => {
+                    tune_weight(
+                        &attn.query,
+                        &self.normalized,
+                        &self.fp8_input,
+                        &mut self.query,
+                    )?;
+                    tune_weight(&attn.key, &self.normalized, &self.fp8_input, &mut self.key)?;
+                    tune_weight(
+                        &attn.value,
+                        &self.normalized,
+                        &self.fp8_input,
+                        &mut self.value,
+                    )?;
+                    tune_weight(
+                        &attn.output,
+                        &self.post_operator,
+                        &self.fp8_input,
+                        &mut self.operator_output,
+                    )?;
+                }
+            }
+            tune_weight(
+                &layer.feed_forward.gate_up,
+                &self.normalized,
+                &self.fp8_input,
+                &mut self.wide,
+            )?;
+            tune_weight(
+                &layer.feed_forward.down,
+                &self.activated,
+                &self.fp8_input,
+                &mut self.operator_output,
+            )?;
+        }
+        // LM head
+        let vocab = model.weights.embedding.dims()[0];
+        let hidden = model.weights.embedding.dims()[1];
+        if !(w4_enabled && model.weights.lm_head_w4_asym.is_some()) {
+            if let Some(fp8) = model.weights.lm_head_fp8_for_bank(fp8_bank) {
+                if seen_fp8.insert((vocab, hidden)) {
+                    unsafe {
+                        runtime.blaslt().tune_linear_fp8(
+                            self.fp8_input.storage(),
+                            fp8.data.storage(),
+                            self.logits.storage_mut(),
+                            Fp8LinearConfig {
+                                m: batch,
+                                n: vocab,
+                                k: hidden,
+                                scale_mode: Fp8ScaleMode::Tensorwide,
+                                output_scale: fp8.activation_scale.dequantize_multiplier
+                                    * fp8.weight_scale.dequantize_multiplier,
+                            },
+                        )?;
+                    }
+                }
+            } else if seen_bf16.insert((vocab, hidden)) {
+                unsafe {
+                    runtime.blaslt().tune_linear_bf16(
+                        self.normalized.storage(),
+                        model.weights.embedding.storage(),
+                        self.logits.storage_mut(),
+                        batch,
+                        vocab,
+                        hidden,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn forward_prepared_dispatch(
         &mut self,
         model: &Lfm2Model,
@@ -513,6 +686,7 @@ impl DecodeExecutor {
             return Ok(());
         }
 
+        self.pre_tune_for_capture(model, runtime, key.batch, key.fp8_bank, key.w4_enabled)?;
         runtime.synchronize()?;
         let capture_and_upload = (|| -> Result<cudarc::driver::CudaGraph> {
             let guard = StreamCaptureGuard::begin(runtime.stream())?;
@@ -565,6 +739,7 @@ impl DecodeExecutor {
             return Ok(());
         }
 
+        self.pre_tune_for_capture(model, runtime, key.batch, key.fp8_bank, key.w4_enabled)?;
         runtime.synchronize()?;
         let capture_and_upload = (|| -> Result<cudarc::driver::CudaGraph> {
             let guard = StreamCaptureGuard::begin(runtime.stream())?;

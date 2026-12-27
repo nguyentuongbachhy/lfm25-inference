@@ -2368,6 +2368,10 @@ mod m47_acceptance_tests;
 #[cfg(test)]
 mod m54_m55_gptq_tests;
 #[cfg(test)]
+mod m56_attention_kv_tests;
+#[cfg(test)]
+mod m57_execution_plan_tests;
+#[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]
 mod prefill_flash_production_tests;

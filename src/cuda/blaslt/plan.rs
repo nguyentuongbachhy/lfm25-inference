@@ -187,7 +187,7 @@ impl Drop for MatmulPreference {
     }
 }
 
-pub(crate) const MAX_HEURISTIC_CANDIDATES: usize = 8;
+pub(crate) const MAX_HEURISTIC_CANDIDATES: usize = 16;
 
 pub(crate) struct MatmulPlan {
     desc: MatmulDesc,

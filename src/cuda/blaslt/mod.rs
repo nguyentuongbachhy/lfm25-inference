@@ -117,7 +117,7 @@ unsafe fn benchmark_best_algo(
             continue;
         }
         let mut ok = true;
-        for _ in 0..4 {
+        for _ in 0..8 {
             let run = unsafe {
                 result::matmul(
                     handle,
@@ -160,10 +160,10 @@ unsafe fn benchmark_best_algo(
         }
     }
     // Only override cuBLASLt heuristic #0 when an alternative candidate wins by
-    // >= 10% (or when heuristic #0 failed to execute) to avoid warm-L2 tuning
-    // noise while fixing genuine heuristic collapses (e.g., FP8 lm_head M=64).
+    // >= 4% (or when heuristic #0 failed to execute) to avoid tuning noise while
+    // fixing genuine SM120 heuristic collapses (e.g., attn_kv M=16/32, FP8 lm_head).
     match (h0_ms, best_algo) {
-        (Some(h0), Some(algo)) if best_ms < h0 * 0.90 => Some(algo),
+        (Some(h0), Some(algo)) if best_ms < h0 * 0.96 => Some(algo),
         (None, Some(algo)) => Some(algo),
         _ => None,
     }
@@ -242,6 +242,143 @@ impl BlasLt {
 
     pub(crate) fn prepare_linear_bf16(&self, m: usize, n: usize, k: usize) -> Result<()> {
         self.ensure_plan(MatmulKey::new(m, n, k)?)
+    }
+
+    /// Pre-tunes a BF16 cuBLASLt plan before CUDA Graph stream capture so captured
+    /// graphs permanently embed the fastest SM120 algorithm rather than untuned heuristic #0.
+    pub(crate) unsafe fn tune_linear_bf16<X>(
+        &self,
+        x: &X,
+        weight: &CudaSlice<bf16>,
+        out: &mut CudaSlice<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()>
+    where
+        X: DevicePtr<bf16>,
+    {
+        if !self.autotune_enabled || stream_is_capturing(&self.stream) {
+            return Ok(());
+        }
+        let key = MatmulKey::new(m, n, k)?;
+        self.ensure_plan(key)?;
+        let needs_tune = {
+            let plans = self
+                .plans
+                .read()
+                .map_err(|_| anyhow!("cuBLASLt plan cache poisoned"))?;
+            plans.get(&key).is_some_and(|plan| !plan.is_tuned())
+        };
+        if !needs_tune {
+            return Ok(());
+        }
+        self.stream
+            .context()
+            .bind_to_thread()
+            .context("failed to bind CUDA context for cuBLASLt pre-capture tune")?;
+        let (x_ptr, _x_record) = x.device_ptr(&self.stream);
+        let (weight_ptr, _weight_record) = weight.device_ptr(&self.stream);
+        let (out_ptr, _out_record) = out.device_ptr_mut(&self.stream);
+        let (workspace_ptr, _workspace_record) = self.workspace.device_ptr(&self.stream);
+        if x_ptr == out_ptr {
+            return Ok(());
+        }
+        let mut plans = self
+            .plans
+            .write()
+            .map_err(|_| anyhow!("cuBLASLt plan cache poisoned"))?;
+        if let Some(plan) = plans.get_mut(&key)
+            && !plan.is_tuned()
+        {
+            let best = unsafe {
+                benchmark_best_algo(
+                    self.handle,
+                    &self.stream,
+                    plan.desc(),
+                    plan.a_layout(),
+                    plan.b_layout(),
+                    plan.c_layout(),
+                    plan.candidates(),
+                    1.0f32,
+                    x_ptr,
+                    weight_ptr,
+                    out_ptr,
+                    workspace_ptr,
+                    self.workspace_size,
+                )
+            };
+            let chosen = best.unwrap_or(*plan.algo());
+            plan.set_tuned_algo(chosen);
+        }
+        Ok(())
+    }
+
+    /// Pre-tunes an FP8 Tensorwide cuBLASLt plan before CUDA Graph stream capture.
+    pub(crate) unsafe fn tune_linear_fp8<X>(
+        &self,
+        x: &X,
+        weight: &CudaSlice<u8>,
+        out: &mut CudaSlice<bf16>,
+        config: Fp8LinearConfig,
+    ) -> Result<()>
+    where
+        X: DevicePtr<u8>,
+    {
+        if !self.autotune_enabled || stream_is_capturing(&self.stream) {
+            return Ok(());
+        }
+        let key = Fp8MatmulKey::new(config.m, config.n, config.k, config.scale_mode)?;
+        self.ensure_fp8_plan(key)?;
+        let needs_tune = {
+            let plans = self
+                .fp8_plans
+                .read()
+                .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+            plans.get(&key).is_some_and(|plan| !plan.is_tuned())
+        };
+        if !needs_tune {
+            return Ok(());
+        }
+        self.stream
+            .context()
+            .bind_to_thread()
+            .context("failed to bind CUDA context for cuBLASLt FP8 pre-capture tune")?;
+        let (x_ptr, _x_record) = x.device_ptr(&self.stream);
+        let (weight_ptr, _weight_record) = weight.device_ptr(&self.stream);
+        let (out_ptr, _out_record) = out.device_ptr_mut(&self.stream);
+        let (workspace_ptr, _workspace_record) = self.workspace.device_ptr(&self.stream);
+        if x_ptr == out_ptr {
+            return Ok(());
+        }
+        let mut plans = self
+            .fp8_plans
+            .write()
+            .map_err(|_| anyhow!("cuBLASLt FP8 plan cache poisoned"))?;
+        if let Some(plan) = plans.get_mut(&key)
+            && !plan.is_tuned()
+        {
+            let best = unsafe {
+                benchmark_best_algo(
+                    self.handle,
+                    &self.stream,
+                    plan.desc(),
+                    plan.a_layout(),
+                    plan.b_layout(),
+                    plan.c_layout(),
+                    plan.candidates(),
+                    config.output_scale,
+                    x_ptr,
+                    weight_ptr,
+                    out_ptr,
+                    workspace_ptr,
+                    self.workspace_size,
+                )
+            };
+            let chosen = best.unwrap_or(*plan.algo());
+            plan.set_tuned_algo(chosen);
+        }
+        Ok(())
     }
 
     pub(crate) unsafe fn linear_bf16<X>(

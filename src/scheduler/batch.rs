@@ -1,4 +1,5 @@
 use anyhow::{Context as _, Result, ensure};
+use cudarc::driver::PinnedHostSlice;
 use serde::Serialize;
 
 use crate::{
@@ -53,29 +54,46 @@ fn packed_metadata_bytes(tokens: usize, segments: usize) -> Result<usize> {
 }
 
 #[inline]
-fn append_u32_bytes(destination: &mut Vec<u8>, values: &[u32]) {
+fn append_u32_bytes(destination: &mut [u8], cursor: &mut usize, values: &[u32]) -> Result<()> {
     if values.is_empty() {
-        return;
+        return Ok(());
     }
-    // SAFETY: u32 has no padding. This is a byte-for-byte staging copy into a
-    // preallocated host slab consumed by the same native CUDA ABI.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-    };
-    destination.extend_from_slice(bytes);
+    let byte_len = std::mem::size_of_val(values);
+    let end = cursor
+        .checked_add(byte_len)
+        .context("pinned metadata cursor overflow")?;
+    ensure!(
+        end <= destination.len(),
+        "pinned metadata slab overflow: need {end} bytes, cap {}",
+        destination.len()
+    );
+    // SAFETY: u32 has no padding. Byte-for-byte copy into preallocated pinned host slab.
+    let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len) };
+    destination[*cursor..end].copy_from_slice(bytes);
+    *cursor = end;
+    Ok(())
 }
 
 #[inline]
-fn append_i64_bytes(destination: &mut Vec<u8>, values: &[i64]) {
+fn append_i64_bytes(destination: &mut [u8], cursor: &mut usize, values: &[i64]) -> Result<()> {
     if values.is_empty() {
-        return;
+        return Ok(());
     }
+    let byte_len = std::mem::size_of_val(values);
+    let end = cursor
+        .checked_add(byte_len)
+        .context("pinned metadata cursor overflow")?;
+    ensure!(
+        end <= destination.len(),
+        "pinned metadata slab overflow: need {end} bytes, cap {}",
+        destination.len()
+    );
     // SAFETY: i64 has no padding and the slab is padded to an 8-byte boundary
     // before this section so the CUDA kernel may reinterpret it directly.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-    };
-    destination.extend_from_slice(bytes);
+    let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len) };
+    destination[*cursor..end].copy_from_slice(bytes);
+    *cursor = end;
+    Ok(())
 }
 
 /// Fixed-capacity device metadata for a ragged model step.
@@ -92,7 +110,8 @@ pub struct GpuBatch {
     output_rows: Tensor<u32>,
     block_tables: Tensor<u32>,
     metadata_staging: Tensor<u8>,
-    metadata_host: Vec<u8>,
+    metadata_host: PinnedHostSlice<u8>,
+    metadata_len: usize,
     pending_tokens: usize,
     transfers: TransferCounters,
 }
@@ -159,7 +178,8 @@ impl GpuBatch {
             output_rows: runtime.zeros::<u32>(Shape::new([request_slots]))?,
             block_tables: runtime.zeros::<u32>(Shape::new([request_slots, block_table_stride]))?,
             metadata_staging: runtime.zeros::<u8>(Shape::new([metadata_capacity]))?,
-            metadata_host: Vec::with_capacity(metadata_capacity),
+            metadata_host: runtime.pinned_u8(metadata_capacity)?,
+            metadata_len: 0,
             pending_tokens: 0,
             transfers: TransferCounters::default(),
         })
@@ -188,22 +208,34 @@ impl GpuBatch {
 
         let tokens = self.pending_tokens;
         let segments = segment_slots.len();
-        append_u32_bytes(&mut self.metadata_host, segment_offsets);
-        append_u32_bytes(&mut self.metadata_host, segment_slots);
-        append_u32_bytes(&mut self.metadata_host, output_rows);
+        {
+            let slab = self
+                .metadata_host
+                .as_mut_slice()
+                .context("failed to access pinned metadata slab")?;
+            append_u32_bytes(slab, &mut self.metadata_len, segment_offsets)?;
+            append_u32_bytes(slab, &mut self.metadata_len, segment_slots)?;
+            append_u32_bytes(slab, &mut self.metadata_len, output_rows)?;
+        }
 
         let packed_bytes = packed_metadata_bytes(tokens, segments)?;
         ensure!(
-            self.metadata_host.len() == packed_bytes,
+            self.metadata_len == packed_bytes,
             "packed metadata layout mismatch: expected {packed_bytes} bytes, got {}",
-            self.metadata_host.len()
+            self.metadata_len
         );
         ensure!(
             packed_bytes <= self.metadata_staging.storage_capacity(),
             "packed metadata exceeds staging capacity"
         );
 
-        runtime.upload_prefix(&self.metadata_host, &mut self.metadata_staging)?;
+        {
+            let slab = self
+                .metadata_host
+                .as_slice()
+                .context("failed to read pinned metadata slab")?;
+            runtime.upload_prefix(&slab[..packed_bytes], &mut self.metadata_staging)?;
+        }
         self.metadata_staging
             .set_logical_shape(Shape::new([packed_bytes]))?;
 
@@ -277,13 +309,24 @@ impl GpuBatch {
             .checked_add(1)
             .context("GPU batch context length overflow")?;
 
-        self.metadata_host.clear();
-        append_u32_bytes(&mut self.metadata_host, token_ids);
-        append_u32_bytes(&mut self.metadata_host, positions);
-        append_u32_bytes(&mut self.metadata_host, request_slots);
-        let physical_offset = align_up_8(self.metadata_host.len())?;
-        self.metadata_host.resize(physical_offset, 0);
-        append_i64_bytes(&mut self.metadata_host, physical_slots);
+        self.metadata_len = 0;
+        {
+            let slab = self
+                .metadata_host
+                .as_mut_slice()
+                .context("failed to access pinned metadata slab")?;
+            append_u32_bytes(slab, &mut self.metadata_len, token_ids)?;
+            append_u32_bytes(slab, &mut self.metadata_len, positions)?;
+            append_u32_bytes(slab, &mut self.metadata_len, request_slots)?;
+            let physical_offset = align_up_8(self.metadata_len)?;
+            ensure!(
+                physical_offset <= slab.len(),
+                "pinned metadata alignment exceeds slab capacity"
+            );
+            slab[self.metadata_len..physical_offset].fill(0);
+            self.metadata_len = physical_offset;
+            append_i64_bytes(slab, &mut self.metadata_len, physical_slots)?;
+        }
         self.pending_tokens = tokens;
         Ok(())
     }
