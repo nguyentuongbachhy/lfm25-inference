@@ -24,6 +24,8 @@ const MMA_BN: usize = 64;
 const MMA_BLOCK_THREADS: u32 = 128;
 
 pub(crate) struct Int4LinearKernels {
+    pub(crate) sm120: bool,
+    legacy_asym: [CudaFunction; 3],
     quantize_sym: CudaFunction,
     quantize_asym: CudaFunction,
     quantize_nf4: CudaFunction,
@@ -56,6 +58,12 @@ impl KernelSet for Int4LinearKernels {
     fn from_module(module: Arc<CudaModule>) -> Result<Self> {
         let m = Self::MODULE_NAME;
         Ok(Self {
+            sm120: false,
+            legacy_asym: [
+                load_function(&module, m, "w4_legacy_asym_m1")?,
+                load_function(&module, m, "w4_legacy_asym_m2")?,
+                load_function(&module, m, "w4_legacy_asym_m4")?,
+            ],
             quantize_sym: load_function(&module, m, "quantize_bf16_w4_sym")?,
             quantize_asym: load_function(&module, m, "quantize_bf16_w4_asym")?,
             quantize_nf4: load_function(&module, m, "quantize_bf16_nf4")?,
@@ -535,6 +543,10 @@ impl Int4LinearKernels {
         n: usize,
         k: usize,
     ) -> Result<(&CudaFunction, LaunchConfig)> {
+        if !self.sm120 {
+            let [a, b, c] = &self.legacy_asym;
+            return Self::select_dispatch(m, a, b, c, &self.asym_wmma, n, k);
+        }
         if m <= 2 || !k.is_multiple_of(64) || (m <= 4 && n <= 512) {
             if m == 1 && n <= 2048 {
                 let grid_x = u32::try_from(n.div_ceil(GEMV_SMALL_N_WARPS_PER_BLOCK as usize))?;

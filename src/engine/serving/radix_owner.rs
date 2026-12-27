@@ -52,6 +52,7 @@ pub(super) fn run_owner_radix(
         config.scheduler,
         config.cost_model.clone(),
     )?;
+    scheduler.w4_cost = engine.model.w4_cost_profile();
     let mut work = Vec::with_capacity(config.maximum_request_slots + 1);
     let mut token_ids = Vec::with_capacity(config.maximum_batch_tokens);
     let mut positions = Vec::with_capacity(config.maximum_batch_tokens);
@@ -1211,7 +1212,7 @@ fn admit_request_radix(
         active_decodes_now,
         avg_active_decode_ctx,
         config.scheduler.prefill_precision,
-        config.scheduler.w4_cost,
+        scheduler.w4_cost,
     ) * prefill_online_scale
         + per_request_tail_overhead_ms;
     for state in slots.entries() {
@@ -1229,7 +1230,7 @@ fn admit_request_radix(
                 active_decodes_now,
                 avg_active_decode_ctx,
                 config.scheduler.prefill_precision,
-                config.scheduler.w4_cost,
+                scheduler.w4_cost,
             ) * prefill_online_scale
                 + queued_tail;
         }
@@ -1241,7 +1242,7 @@ fn admit_request_radix(
         decode_count,
         effective_context,
         config.scheduler.fp8_decode,
-        config.scheduler.w4_cost,
+        scheduler.w4_cost,
     ) * scheduler.online_latency_scale(regime);
     if predicted_decode_ms >= config.scheduler.step_budget_ms
         || predicted_decode_ms * 1000.0 >= config.scheduler.tpot_slo_us as f64
@@ -1476,7 +1477,6 @@ mod tests {
                 tpot_slo_us: 100_000,
                 fp8_decode: false,
                 prefill_precision: crate::precision::PrefillPrecisionMode::Bf16,
-                w4_cost: crate::precision::W4CostProfile::disabled(),
                 maximum_prefill_tokens: 64,
             },
             cost_model,

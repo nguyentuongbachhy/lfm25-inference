@@ -236,34 +236,16 @@ impl W4CompressionPolicy {
     }
 
     pub fn effective_acceptance_tier(&self) -> &str {
-        self.acceptance_tier
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("experimental_quality_tradeoff")
+        // Untrusted recipe metadata cannot certify a runtime configuration.
+        "experimental_quality_tradeoff"
     }
 
     pub fn startup_warning(&self) -> String {
-        let tier = self.effective_acceptance_tier();
-        let detail = self
-            .quality_tradeoff_note
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(
-                "opt-in experimental sub-8-bit W4A16 policy does not satisfy the strict 4K BF16/FP8 quality gate; omit --w4-policy to keep default Campaign V FP8 decode + BF16 prefill",
-            );
-        if tier == "strict_quality_accepted_opt_in" {
-            format!(
-                "QUALITY-ACCEPTED OPT-IN W4A16 policy '{}' [class={}, tier={}]: {}",
-                self.name, self.policy_class, tier, detail
-            )
-        } else {
-            format!(
-                "EXPERIMENTAL W4A16 policy '{}' [class={}, tier={}]: {}",
-                self.name, self.policy_class, tier, detail
-            )
-        }
+        format!(
+            "EXPERIMENTAL W4A16 policy '{}' [tier={}]. No runtime promotion. Campaign VI Q1 missed the strict gate and M1 FAILED BOTH gates. Omit --w4-policy for default FP8.",
+            self.name,
+            self.effective_acceptance_tier()
+        )
     }
 }
 

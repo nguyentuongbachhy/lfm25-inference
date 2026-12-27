@@ -127,7 +127,7 @@ impl W4WeightArtifact {
                 )
             })?;
         }
-        let file = File::create(path)
+        let file = File::create_new(path)
             .with_context(|| format!("failed to create W4 artifact {}", path.display()))?;
         let mut writer = BufWriter::new(file);
         let mut hasher = Sha256::new();
@@ -161,6 +161,18 @@ impl W4WeightArtifact {
     pub fn load(path: &Path, expected_sha256: Option<&str>) -> Result<Self> {
         let file = File::open(path)
             .with_context(|| format!("failed to open W4 weight artifact {}", path.display()))?;
+        let size = file.metadata()?.len();
+        // At 5 bits per parameter even the entire 1.2B model fits below 1 GiB.
+        ensure!(
+            (16..=1 << 30).contains(&size),
+            "invalid W4 artifact size {size}"
+        );
+        if let Some(digest) = expected_sha256 {
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected full W4 SHA-256 digest"
+            );
+        }
         let mut reader = BufReader::new(file);
         let mut hasher = Sha256::new();
 
@@ -187,60 +199,156 @@ impl W4WeightArtifact {
         let mut hdr_len_bytes = [0u8; 4];
         read_exact_hashed(&mut hdr_len_bytes)?;
         let hdr_len = u32::from_le_bytes(hdr_len_bytes) as usize;
+        ensure!(
+            hdr_len <= 1 << 20 && hdr_len as u64 <= size - 16,
+            "invalid W4 header length"
+        );
         let mut hdr_bytes = vec![0u8; hdr_len];
         read_exact_hashed(&mut hdr_bytes)?;
         let header: W4ArtifactHeader = serde_json::from_slice(&hdr_bytes)
             .context("failed to parse W4 artifact JSON header")?;
 
-        let mut payload = Vec::new();
-        reader.read_to_end(&mut payload)?;
-        hasher.update(&payload);
-        let sha256 = format!("{:x}", hasher.finalize());
-
-        if let Some(expected) = expected_sha256 {
-            ensure!(
-                sha256 == expected || sha256.starts_with(expected),
-                "W4 artifact SHA-256 mismatch for {}: expected '{expected}', got '{sha256}'",
-                path.display()
-            );
-        }
-
+        ensure!(
+            header.schema_version == W4_ARTIFACT_VERSION
+                && !header.sites.is_empty()
+                && header.sites.len() <= 77,
+            "invalid W4 header version or site count"
+        );
+        let payload_len = size - 16 - hdr_len as u64;
+        let mut cursor = 0u64;
         let mut sites = BTreeMap::new();
+        // Only the canonical contiguous writer layout is supported. Read in chunks
+        // so the payload never coexists with a second complete decoded copy.
+        let mut read_words = |offset: u64, count: usize| -> Result<Vec<u32>> {
+            ensure!(offset == cursor, "noncanonical W4 offset");
+            let bytes = count.checked_mul(4).context("W4 byte length overflow")?;
+            cursor = cursor
+                .checked_add(u64::try_from(bytes)?)
+                .context("W4 offset overflow")?;
+            ensure!(cursor <= payload_len, "truncated W4 payload");
+            let mut words = Vec::new();
+            words.try_reserve_exact(count)?;
+            let mut buf = [0u8; 16384];
+            let mut left = bytes;
+            while left > 0 {
+                let n = left.min(buf.len());
+                read_exact_hashed(&mut buf[..n])?;
+                words.extend(
+                    buf[..n]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+                left -= n;
+            }
+            Ok(words)
+        };
         for entry in &header.sites {
-            let p_start = usize::try_from(entry.packed_offset)?;
-            let p_end = p_start + entry.packed_u32_len * 4;
-            let s_start = usize::try_from(entry.scale_zeros_offset)?;
-            let s_end = s_start + entry.scale_zeros_u32_len * 4;
+            let (n, k, group_size) = (entry.n, entry.k, entry.group_size);
             ensure!(
-                p_end <= payload.len() && s_end <= payload.len(),
-                "W4 artifact payload truncated for site '{}'",
-                entry.site
+                n > 0
+                    && k > 0
+                    && matches!(group_size, 32 | 64)
+                    && k.is_multiple_of(group_size)
+                    && !sites.contains_key(&entry.site)
+                    && !entry.site.is_empty(),
+                "invalid or duplicate W4 site"
             );
-            let packed: Vec<u32> = payload[p_start..p_end]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            let scale_zeros: Vec<u32> = payload[s_start..s_end]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            let params = n.checked_mul(k).context("W4 shape overflow")?;
+            ensure!(
+                entry.packed_u32_len == params / 8
+                    && entry.scale_zeros_u32_len == params / group_size,
+                "incorrect W4 site length"
+            );
+            let packed = read_words(entry.packed_offset, entry.packed_u32_len)?;
+            let scale_zeros = read_words(entry.scale_zeros_offset, entry.scale_zeros_u32_len)?;
+            ensure!(
+                scale_zeros
+                    .iter()
+                    .all(|&v| v & 0x7c00 != 0x7c00 && v & 0x7c000000 != 0x7c000000),
+                "nonfinite W4 metadata"
+            );
             sites.insert(
                 entry.site.clone(),
                 W4PrecalibratedSite {
-                    n: entry.n,
-                    k: entry.k,
-                    group_size: entry.group_size,
+                    n,
+                    k,
+                    group_size,
                     packed,
                     scale_zeros,
                 },
             );
         }
-
+        ensure!(
+            cursor == payload_len && reader.read(&mut [0])? == 0,
+            "unexpected trailing W4 data"
+        );
+        let sha256 = format!("{:x}", hasher.finalize());
+        if let Some(expected) = expected_sha256 {
+            ensure!(
+                sha256 == expected,
+                "W4 artifact SHA-256 mismatch for {}: expected {expected}, got {sha256}",
+                path.display()
+            );
+        }
         Ok(Self {
             header,
             sha256,
             sites,
         })
+    }
+
+    pub(crate) fn validate_policy(
+        &self,
+        policy: &crate::precision::W4CompressionPolicy,
+        config: &crate::config::Lfm2Config,
+    ) -> Result<()> {
+        let h = &self.header;
+        ensure!(
+            h.policy_name == policy.name
+                && h.quantization_recipe == policy.quantization_recipe
+                && h.clip_steps == policy.mse_clip_grid
+                && h.calibration_sequences > 0
+                && h.calibration_tokens > 0
+                && h.calibration_corpus_sha256.len() == 64
+                && h.calibration_corpus_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+                && policy.calibration_corpus_sha256.as_ref() == Some(&h.calibration_corpus_sha256)
+                && h.model_weights_sha256_prefix == policy.model_weights_sha256_prefix
+                && h.config_sha256_prefix == policy.config_sha256_prefix
+                && h.tokenizer_sha256_prefix == policy.tokenizer_sha256_prefix
+                && self.sites.len() == policy.count_w4_sites(),
+            "W4 artifact recipe, provenance or site count mismatch"
+        );
+        let d = config.hidden_size;
+        let f = config.effective_intermediate_size();
+        for (name, site) in &self.sites {
+            let group = policy
+                .site_assignments
+                .get(name)
+                .and_then(|p| p.w4_group_size());
+            ensure!(
+                group == Some(site.group_size),
+                "W4 artifact assignment mismatch at {name}"
+            );
+            // The policy's layer names have already been checked against the model.
+            let shape = match name.splitn(3, '.').last() {
+                Some("mlp.gate_up") => (2 * f, d),
+                Some("mlp.down") => (d, f),
+                Some("conv.input") => (3 * d, d),
+                Some("attention.key" | "attention.value") => {
+                    (config.num_key_value_heads * config.head_dim(), d)
+                }
+                Some("attention.query" | "attention.output" | "conv.output") => (d, d),
+                Some("lm_head") => (config.vocab_size, d),
+                _ => anyhow::bail!("unknown W4 site {name}"),
+            };
+            ensure!(
+                shape == (site.n, site.k),
+                "W4 artifact shape mismatch at {name}"
+            );
+        }
+        Ok(())
     }
 
     pub fn validate_provenance(
@@ -250,6 +358,10 @@ impl W4WeightArtifact {
         expected_tokenizer_sha256: Option<&str>,
     ) -> Result<()> {
         let check = |label: &str, prefix: &str, actual_opt: Option<&str>| -> Result<()> {
+            ensure!(
+                (8..=64).contains(&prefix.len()) && prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid artifact provenance prefix"
+            );
             if let Some(actual) = actual_opt {
                 ensure!(
                     actual.starts_with(prefix),

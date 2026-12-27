@@ -92,6 +92,7 @@ pub struct Lfm2Model {
     decode_fp8_enabled: bool,
     fp8_generation: u64,
     w4_enabled: bool,
+    w4_sm120: bool,
     w4_compressed_residency: bool,
     w4_generation: u64,
     fused_rms_fp8_enabled: bool,
@@ -179,6 +180,7 @@ impl Lfm2Model {
             decode_fp8_enabled: false,
             fp8_generation: 0,
             w4_enabled: false,
+            w4_sm120: runtime.kernels().int4_linear().sm120,
             w4_compressed_residency: false,
             w4_generation: 0,
             fused_rms_fp8_enabled: std::env::var("LFM25_FUSED_RMS_FP8")
@@ -213,7 +215,7 @@ impl Lfm2Model {
     /// Computes the exact active W4A16 parameter fraction and M=1 traffic ratio
     /// for hardware-aware scheduler cost modeling (Campaign VII M53).
     pub(crate) fn w4_cost_profile(&self) -> crate::precision::W4CostProfile {
-        if !self.w4_enabled {
+        if !self.w4_enabled || !self.w4_sm120 {
             return crate::precision::W4CostProfile::disabled();
         }
         let mut total_params = 0usize;
@@ -269,15 +271,16 @@ impl Lfm2Model {
         }
     }
 
-    /// Returns true when compressed W4A16 execution stays strictly on the fused
-    /// SM120 MMA path across all serving batch sizes up to `maximum_batch_tokens`,
-    /// requiring 0 MiB of global BF16 dequantization scratch.
+    /// Reserve dequantization scratch if any serving step can select the fallback.
     pub(crate) fn w4_compressed_requires_dequant_scratch(
         &self,
         maximum_batch_tokens: usize,
     ) -> bool {
         if !self.w4_compressed_residency {
             return false;
+        }
+        if !self.w4_sm120 {
+            return maximum_batch_tokens > self.precision_policy.w4_dequant_prefill_threshold;
         }
         let k_aligned = self.config.hidden_size.is_multiple_of(64)
             && self.config.effective_intermediate_size().is_multiple_of(64);
@@ -329,16 +332,25 @@ impl Lfm2Model {
             self.config_sha256.as_deref(),
             self.tokenizer_sha256.as_deref(),
         )?;
+        ensure!(
+            !self.w4_compressed_residency,
+            "reload BF16 weights before replacing a compressed policy"
+        );
         let artifact_path_buf = artifact_override
             .map(Path::to_path_buf)
             .or_else(|| w4_policy.weights_artifact.as_ref().map(PathBuf::from));
         let precalibrated_artifact = if let Some(ref path) = artifact_path_buf {
-            let expected_sha = if artifact_override.is_none() {
-                w4_policy.weights_artifact_sha256.as_deref()
-            } else {
-                None
-            };
-            let loaded = crate::model::w4_artifact::W4WeightArtifact::load(path, expected_sha)?;
+            ensure!(
+                w4_policy.uses_gptq_recipe(),
+                "only GPTQ policies can use pre-calibrated weights"
+            );
+            let expected_sha = w4_policy
+                .weights_artifact_sha256
+                .as_deref()
+                .context("GPTQ installation requires weights_artifact_sha256")?;
+            let loaded =
+                crate::model::w4_artifact::W4WeightArtifact::load(path, Some(expected_sha))?;
+            loaded.validate_policy(w4_policy, &self.config)?;
             loaded.validate_provenance(
                 Some(&self.model_sha256),
                 self.config_sha256.as_deref(),
@@ -362,6 +374,9 @@ impl Lfm2Model {
             );
         }
 
+        if !self.w4_sm120 {
+            self.precision_policy.w4_dequant_prefill_threshold = 32;
+        }
         // Invalidate any cached CUDA Graphs before mutating weights.
         self.w4_generation = self.w4_generation.wrapping_add(1);
 

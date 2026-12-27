@@ -108,7 +108,11 @@ impl Kernels {
             sampling: SamplingKernels::load(context)?,
             fp8_quantize: Fp8QuantizeKernels::load(context)?,
             gptq_quantize: GptqQuantizeKernels::load(context)?,
-            int4_linear: Int4LinearKernels::load(context)?,
+            int4_linear: {
+                let mut kernels = Int4LinearKernels::load(context)?;
+                kernels.sm120 = context.compute_capability()? == (12, 0);
+                kernels
+            },
             gather: GatherKernels::load(context)?,
             metadata: MetadataKernels::load(context)?,
         })

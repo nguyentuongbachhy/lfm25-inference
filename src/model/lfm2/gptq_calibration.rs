@@ -95,24 +95,29 @@ impl Lfm2Model {
         let total_tokens: usize = sequences.iter().map(Vec::len).sum();
         ensure!(total_tokens > 0, "GPTQ calibration sequences are empty");
 
-        // Clear any previously installed W4 weights so we start from exact BF16 reference.
-        self.weights.lm_head_w4_asym = None;
-        for layer in &mut self.weights.layers {
-            layer.feed_forward.gate_up.w4_asym = None;
-            layer.feed_forward.down.w4_asym = None;
-            match &mut layer.operator {
-                OperatorWeights::Conv(c) => {
-                    c.input.w4_asym = None;
-                    c.output.w4_asym = None;
-                }
-                OperatorWeights::Attention(a) => {
-                    a.query.w4_asym = None;
-                    a.key.w4_asym = None;
-                    a.value.w4_asym = None;
-                    a.output.w4_asym = None;
-                }
-            }
-        }
+        ensure!(
+            !self.w4_enabled && !self.has_installed_fp8_weights() && !self.w4_compressed_residency,
+            "GPTQ requires a fresh BF16 model"
+        );
+        ensure!(
+            w4_policy.uses_gptq_recipe()
+                && w4_policy.count_w4_sites() > 0
+                && cfg.clip_steps == w4_policy.mse_clip_grid
+                && cfg.damp_percent > 0.0
+                && cfg.damp_percent <= 1.0,
+            "invalid GPTQ recipe, clipping or damping"
+        );
+        ensure!(
+            w4_policy.calibration_corpus_sha256.as_ref() == Some(&cfg.calibration_corpus_sha256),
+            "GPTQ calibration corpus mismatch"
+        );
+        ensure!(
+            sequences.iter().all(|seq| !seq.is_empty()
+                && seq.len() <= self.config.max_position_embeddings
+                && seq.iter().all(|&t| (t as usize) < self.config.vocab_size)),
+            "invalid calibration tokens"
+        );
+        self.w4_generation = self.w4_generation.wrapping_add(1);
 
         let hidden_size = self.config.hidden_size;
         let inter_size = self.config.effective_intermediate_size();

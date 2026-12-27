@@ -14,7 +14,6 @@ pub struct SchedulerConfig {
     pub tpot_slo_us: u64,
     pub fp8_decode: bool,
     pub prefill_precision: PrefillPrecisionMode,
-    pub w4_cost: W4CostProfile,
     pub maximum_prefill_tokens: usize,
 }
 
@@ -26,7 +25,6 @@ impl Default for SchedulerConfig {
             tpot_slo_us: 50_000,
             fp8_decode: true,
             prefill_precision: PrefillPrecisionMode::Bf16,
-            w4_cost: W4CostProfile::disabled(),
             maximum_prefill_tokens: 512,
         }
     }
@@ -117,6 +115,7 @@ impl BatchPlan {
 
 pub struct Scheduler {
     config: SchedulerConfig,
+    pub(crate) w4_cost: W4CostProfile,
     cost: HardwareCostModel,
     plan: BatchPlan,
     prefill_order: Vec<(u64, RequestSlotId)>,
@@ -137,6 +136,7 @@ impl Scheduler {
         );
         Ok(Self {
             config,
+            w4_cost: W4CostProfile::disabled(),
             cost,
             plan: BatchPlan::with_capacity(capacity.saturating_add(1)),
             prefill_order: Vec::with_capacity(capacity),
@@ -287,7 +287,7 @@ impl Scheduler {
                 self.plan.decode_count,
                 effective_context,
                 self.config.fp8_decode,
-                self.config.w4_cost,
+                self.w4_cost,
             ) * self.regime_scales[regime as usize]
         };
         self.plan.predicted_ms = decode_ms;
@@ -349,7 +349,7 @@ impl Scheduler {
                     projected_count,
                     projected_context,
                     self.config.fp8_decode,
-                    self.config.w4_cost,
+                    self.w4_cost,
                 ) * self.regime_scales[projected_regime as usize];
                 if projected_ms >= self.config.step_budget_ms
                     || projected_ms * 1000.0 >= self.config.tpot_slo_us as f64
@@ -439,7 +439,7 @@ impl Scheduler {
             };
             (self
                 .cost
-                .predict_prefill_step_ms_with_w4(&features, self.config.w4_cost)
+                .predict_prefill_step_ms_with_w4(&features, self.w4_cost)
                 * prefill_scale)
                 .max(decode_ms)
         };

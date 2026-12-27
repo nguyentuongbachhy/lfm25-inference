@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "name": "c7_m1_gptq_64",
-  "policy_class": "aggressive_experimental_gptq",
+  "policy_class": "experimental_gptq",
   "acceptance_tier": "experimental_quality_tradeoff",
-  "quality_tradeoff_note": "Experimental aggressive W4A16 GPTQ policy (64 W4 g=32 + 1 FP8 + 12 BF16, 884.1 MB/step, damp=0.01): failed strict 4K KL/top1 gate on Holdout D (KL 0.0549 > 0.025, top1 0.8911 < 0.920) despite huge PPL recovery vs RTN (-0.15% vs +9.69%) and 2K/4K needle PASS + 4/4 JSON. Remains strictly opt-in experimental.",
+  "quality_tradeoff_note": "Experimental W4 GPTQ. See the Campaign VII final audit for the scope of quality measurements and exclusions.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",

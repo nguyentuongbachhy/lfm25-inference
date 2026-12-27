@@ -169,6 +169,13 @@ impl Engine {
         mode: crate::precision::PrefillPrecisionMode,
     ) -> Result<usize> {
         use crate::precision::PrefillPrecisionMode;
+        if self.model.uses_compressed_w4_residency() {
+            ensure!(
+                mode == PrefillPrecisionMode::Bf16,
+                "compressed W4 needs BF16 activation prefill"
+            );
+            return Ok(0);
+        }
         let enabled = match mode {
             PrefillPrecisionMode::Bf16 => {
                 self.model.clear_prefill_precision();
@@ -218,6 +225,11 @@ impl Engine {
         require_fp8_v2_provenance: bool,
         w4_weights_override: Option<&Path>,
     ) -> Result<crate::model::W4InstallSummary> {
+        ensure!(
+            residency_mode != crate::precision::W4ResidencyMode::CompressedDeployment
+                || self.prefill_precision == crate::precision::PrefillPrecisionMode::Bf16,
+            "compressed W4 needs BF16 activation prefill"
+        );
         let raw = std::fs::read_to_string(w4_policy_path).with_context(|| {
             format!(
                 "failed to read W4 compression policy {}",
@@ -264,6 +276,8 @@ impl Engine {
     ) -> Result<crate::model::GptqCalibrationSummary> {
         #[derive(serde::Deserialize)]
         struct CalEntry {
+            id: String,
+            domain: String,
             text: String,
         }
         #[derive(serde::Deserialize)]
@@ -298,6 +312,15 @@ impl Engine {
         let corpus: CalCorpus = serde_json::from_str(&corpus_raw)
             .context("failed to parse W4 calibration corpus JSON")?;
         let bos = self.model.config().bos_token_id;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for e in &corpus.sequences {
+            hash.update(format!("{}:{}:{}\n", e.id, e.domain, e.text));
+        }
+        ensure!(
+            format!("{:x}", hash.finalize()) == corpus.corpus_sha256,
+            "calibration content digest mismatch"
+        );
         let mut tokenized = Vec::with_capacity(corpus.sequences.len());
         for entry in &corpus.sequences {
             let mut ids = vec![bos];

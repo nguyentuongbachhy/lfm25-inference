@@ -468,7 +468,6 @@ impl Engine {
         let model_cfg = self.model.config();
         let mut config = ContinuousEngineConfig::from_cost_model(cost_model)?;
         config.scheduler.prefill_precision = self.prefill_precision_mode();
-        config.scheduler.w4_cost = self.model.w4_cost_profile();
         config.maximum_sequence_tokens = config
             .maximum_sequence_tokens
             .min(model_cfg.max_position_embeddings);

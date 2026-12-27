@@ -449,7 +449,7 @@ impl HardwareCostModel {
         w4: W4CostProfile,
     ) -> f64 {
         let base = self.predict_prefill_step_ms(features);
-        if !w4.is_active() {
+        if !w4.is_active() || !w4.compressed_prefill {
             return base;
         }
         let pf = w4.param_fraction.clamp(0.0, 1.0);
@@ -459,14 +459,11 @@ impl HardwareCostModel {
             // across M <= 64 (-8.5% Q1 / -15.1% M1 at M=33; -19.6% M1 on mixed chunk=32).
             let speedup_frac = 0.22 * pf;
             (base * (1.0 - speedup_frac)).max(0.5)
-        } else if w4.compressed_prefill {
+        } else {
             // Compute-bound fused SM120 W4A16 MMA (~27-30 TF vs BF16 ~32-34 TF) adds
             // +0.0155 ms/token * param_fraction (matches M53 measured M=128..512 within ~0.3 ms).
             let excess_tokens = q.saturating_sub(96) as f64;
             (base + 0.0155 * pf * excess_tokens).max(0.5)
-        } else {
-            // RetainBf16Reference switches to resident BF16 above M=64 (0 overhead).
-            base
         }
     }
 
@@ -482,7 +479,7 @@ impl HardwareCostModel {
         precision: PrefillPrecisionMode,
         w4: W4CostProfile,
     ) -> f64 {
-        if !w4.is_active() {
+        if !w4.is_active() || !w4.compressed_prefill {
             return self.predict_request_prefill_ms(
                 prefix_tokens,
                 remaining_tokens,
@@ -755,6 +752,23 @@ mod tests {
             emits_logits: true,
             precision: PrefillPrecisionMode::Bf16,
         };
+        for q in [1, 33, 64, 65, 512] {
+            for decodes in [0, 4] {
+                let f = PrefillStepFeatures {
+                    total_new_tokens: q,
+                    decode_count: decodes,
+                    ..f33
+                };
+                let retained = W4CostProfile {
+                    compressed_prefill: false,
+                    ..m1_w4
+                };
+                assert_eq!(
+                    model.predict_prefill_step_ms_with_w4(&f, retained),
+                    model.predict_prefill_step_ms(&f)
+                );
+            }
+        }
         let bf16_33 = model.predict_prefill_step_ms(&f33);
         let m1_33 = model.predict_prefill_step_ms_with_w4(&f33, m1_w4);
         assert!(m1_33 < bf16_33, "M1 M=33 should be faster than BF16");

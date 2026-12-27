@@ -420,24 +420,6 @@ impl CudaRuntime {
             .context("failed to allocate pinned host output ring")
     }
 
-    pub(crate) fn pinned_u8(&self, bytes: usize) -> Result<PinnedHostSlice<u8>> {
-        ensure!(bytes > 0, "pinned staging buffer cannot be empty");
-        // SAFETY: callers initialize every logical byte before issuing H2D copies.
-        unsafe { self._context.alloc_pinned::<u8>(bytes) }
-            .context("failed to allocate pinned host metadata slab")
-    }
-
-    pub(crate) fn record_completion_event(&self) -> Result<CudaEvent> {
-        let event = self
-            ._context
-            .new_event(Some(CUevent_flags::CU_EVENT_DISABLE_TIMING))
-            .context("failed to create CUDA completion event")?;
-        event
-            .record(&self.stream)
-            .context("failed to record CUDA completion event")?;
-        Ok(event)
-    }
-
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.stream
             .synchronize()

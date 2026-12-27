@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "name": "c7_sens16_gptq_d05",
-  "policy_class": "quality_accepted_opt_in_gptq",
-  "acceptance_tier": "strict_quality_accepted_opt_in",
-  "quality_tradeoff_note": "Quality-accepted opt-in GPTQ-sensitivity-ranked W4A16 policy (16 W4 g=32 + 7 FP8 + 54 BF16, damp=0.05): PASSED all 12 strict 4K criteria on M47 Regression C (PPL +0.31%, KL 0.0223, top1 0.9311) and untouched Frozen Final Holdout D (PPL +0.87%, KL 0.0215, top1 0.9355, worstDom +1.72%, p95Seq +3.03%, worstSeq +5.87%, 2K/4K needle PASS, 4/4 JSON).",
+  "policy_class": "experimental_gptq",
+  "acceptance_tier": "experimental_quality_tradeoff",
+  "quality_tradeoff_note": "Experimental W4 GPTQ. See the Campaign VII final audit for the scope of quality measurements and exclusions.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",

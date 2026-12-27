@@ -655,6 +655,22 @@ fn check_strict_gate(
     json_total: usize,
 ) -> (bool, bool, Vec<String>) {
     let mut fails = Vec::new();
+    if ![
+        s.ppl_delta_pct,
+        s.worst_domain_ppl_delta_pct,
+        s.p95_seq_ppl_delta_pct,
+        s.worst_seq_ppl_delta_pct,
+        s.mean_kl,
+        s.p95_kl,
+        s.logit_cosine,
+        s.top1_agreement,
+        s.top5_overlap,
+    ]
+    .iter()
+    .all(|x| x.is_finite())
+    {
+        fails.push("nonfinite metric".into());
+    }
     if s.non_finite_logits != 0 {
         fails.push(format!("non_finite={}", s.non_finite_logits));
     }
@@ -1463,7 +1479,7 @@ fn m54_2_screen_gptq_candidates_m47_reg() -> Result<()> {
     fs::create_dir_all("target/w4_artifacts")?;
     let mut results = Vec::new();
 
-    for (pol, run_gptq) in candidates {
+    for (mut pol, run_gptq) in candidates {
         let art_path = PathBuf::from(format!("target/w4_artifacts/{}.w4bin", pol.name));
         let mut model = Lfm2Model::load(&runtime, &model_dir())?;
         let (cal_secs, art_sha) = if run_gptq {
@@ -1477,6 +1493,7 @@ fn m54_2_screen_gptq_candidates_m47_reg() -> Result<()> {
         } else {
             (0.0, None)
         };
+        pol.weights_artifact_sha256 = art_sha.clone();
         // Reload fresh model and install from saved .w4bin artifact (verifying full load path!)
         drop(model);
         let mut eval_model = Lfm2Model::load(&runtime, &model_dir())?;
@@ -1806,7 +1823,7 @@ fn m54_3_refine_gptq_strict_candidates() -> Result<()> {
 
     fs::create_dir_all("target/w4_artifacts")?;
     let mut results = Vec::new();
-    for (pol, damp) in specs {
+    for (mut pol, damp) in specs {
         let art_path = PathBuf::from(format!("target/w4_artifacts/{}.w4bin", pol.name));
         let mut model = Lfm2Model::load(&runtime, &model_dir())?;
         let cal_cfg = GptqCalibrationConfig {
@@ -1815,6 +1832,7 @@ fn m54_3_refine_gptq_strict_candidates() -> Result<()> {
             calibration_corpus_sha256: cal_sha.clone(),
         };
         let csum = model.calibrate_w4_gptq(&runtime, &pol, &cal_seqs, &cal_cfg, &art_path)?;
+        pol.weights_artifact_sha256 = Some(csum.artifact_sha256.clone());
         drop(model);
 
         let mut eval_model = Lfm2Model::load(&runtime, &model_dir())?;
@@ -1944,21 +1962,40 @@ fn m54_3_refine_gptq_strict_candidates() -> Result<()> {
     Ok(())
 }
 
-/// M55: ONE-SHOT evaluation of locked candidates on the untouched frozen Campaign VII
-/// Final Held-Out 4K Corpus D (4,224 scored tokens across 6 domains + fresh 2K/4K needle + JSON).
 #[test]
-#[ignore = "M55 one-shot frozen Final Holdout D qualification"]
+#[ignore = "Recheck inspected Holdout D against the tracked policies"]
 fn m55_final_holdout_d_qualification() -> Result<()> {
-    let candidates_env = env::var("LFM25_M55_CANDIDATES").unwrap_or_else(|_| {
-        "c7_q1_gptq_16,c7_gptq_sens24_g32,c7_gptq_sens32_g32,c7_b1_gptq_40,c7_m1_gptq_64".into()
-    });
-    let cand_names: Vec<String> = candidates_env
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
+    qualify(false)
+}
 
+#[test]
+#[ignore = "M59 independent confirmation. See m59_preregistration.md"]
+fn m59_confirm_frozen_e() -> Result<()> {
+    qualify(true)
+}
+
+fn qualify(confirm: bool) -> Result<()> {
+    use super::m41_m42_sensitivity_and_policy_tests::{capture_final_hidden, hidden_nrmse_and_cos};
+    let mut cand_names = vec!["c7_q1_gptq_16_d05", "c7_sens16_gptq_d05"];
+    if !confirm {
+        cand_names.extend(["c7_sens15_lmw4_d05", "c7_m1_gptq_64"]);
+    }
+    let corpus = if confirm {
+        "docs/campaign_vii/m59_holdout_e.json"
+    } else {
+        "docs/campaign_vii/m54_final_holdout_4k_corpus.json"
+    };
+    let out = if confirm {
+        "m59_confirmation_e"
+    } else {
+        "m55_recheck_d"
+    };
+    let report_path = format!("docs/campaign_vii/verification/{out}.json");
+    let needle = if confirm {
+        "ORCHID-PEBBLE-5813"
+    } else {
+        "COBALT-FALCON-7392"
+    };
     let runtime = CudaRuntime::new(0)?;
     let tokenizer = Lfm2Tokenizer::from_model_dir(&model_dir())?;
     let fp8_policy: Fp8PrecisionPolicy =
@@ -1966,13 +2003,9 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
 
     let bf16_model = Lfm2Model::load(&runtime, &model_dir())?;
     let bos = bf16_model.config().bos_token_id;
-    let (holdout_sha, seqs) = load_4k_corpus(
-        "docs/campaign_vii/m54_final_holdout_4k_corpus.json",
-        &tokenizer,
-        bos,
-    )?;
+    let (holdout_sha, seqs) = load_4k_corpus(corpus, &tokenizer, bos)?;
     let total_scored: usize = seqs.iter().map(|s| s.scored_len).sum();
-    ensure!(total_scored >= 4000, "Holdout D scored tokens < 4000");
+    ensure!(total_scored >= 4000, "Holdout scored tokens < 4000");
 
     // 1. Exact BF16 reference logits on Holdout D
     let (ref_logits, targets) =
@@ -1988,15 +2021,36 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
         &targets,
     )?;
 
-    // Fresh Holdout D needle (COBALT-FALCON-7392) and fresh JSON prompts (distinct from M47!)
-    let needle_2k_ids = build_needle_prompt(&tokenizer, 1950, "COBALT-FALCON-7392")?;
-    let needle_4k_ids = build_needle_prompt(&tokenizer, 3900, "COBALT-FALCON-7392")?;
-    let json_prompts = [
-        "Return ONLY valid JSON with keys \"planet\" and \"moons\" (integer 2) for Mars.",
-        "Return ONLY valid JSON with keys \"language\" and \"typed\" (boolean true) for Rust.",
-        "Return ONLY valid JSON with keys \"unit\" and \"si_symbol\" (string \"Hz\") for Hertz.",
-        "Return ONLY valid JSON with keys \"structure\" and \"lifo\" (boolean true) for Stack.",
-    ];
+    let prompts: Vec<_> = seqs.iter().map(|s| s.tokens.clone()).collect();
+    let hidden_ref = capture_final_hidden(&runtime, &bf16_model, &prompts, 3)?;
+    let hidden_cos = |model: &Lfm2Model| -> Result<f64> {
+        let h = capture_final_hidden(&runtime, model, &prompts, 3)?;
+        ensure!(
+            h.len() == hidden_ref.len()
+                && h.iter().zip(&hidden_ref).all(|(a, b)| !a.is_empty()
+                    && a.len() == b.len()
+                    && a.iter().chain(b).all(|x| x.is_finite())),
+            "invalid hidden capture"
+        );
+        Ok(hidden_nrmse_and_cos(&hidden_ref, &h).1)
+    };
+    let needle_2k_ids = build_needle_prompt(&tokenizer, 1950, needle)?;
+    let needle_4k_ids = build_needle_prompt(&tokenizer, 3900, needle)?;
+    let json_prompts = if confirm {
+        [
+            "Return only valid JSON with keys substance and freezing_c for water at standard pressure.",
+            "Return only valid JSON with keys polygon and sides for a hexagon.",
+            "Return only valid JSON with keys element and symbol for copper.",
+            "Return only valid JSON with keys python_type and mutable (boolean) for a list.",
+        ]
+    } else {
+        [
+            "Return ONLY valid JSON with keys \"planet\" and \"moons\" (integer 2) for Mars.",
+            "Return ONLY valid JSON with keys \"language\" and \"typed\" (boolean true) for Rust.",
+            "Return ONLY valid JSON with keys \"unit\" and \"si_symbol\" (string \"Hz\") for Hertz.",
+            "Return ONLY valid JSON with keys \"structure\" and \"lifo\" (boolean true) for Stack.",
+        ]
+    };
     let json_prompt_ids: Vec<Vec<u32>> = json_prompts
         .iter()
         .map(|p| tokenizer.encode_user_prompt(p))
@@ -2017,11 +2071,7 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
                 jv += 1;
             }
         }
-        Ok((
-            n2k.contains("COBALT-FALCON-7392"),
-            n4k.contains("COBALT-FALCON-7392"),
-            jv,
-        ))
+        Ok((n2k.contains(needle), n4k.contains(needle), jv))
     };
 
     #[derive(Serialize)]
@@ -2029,6 +2079,7 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
         name: String,
         residency: String,
         combined: RegimeQualitySummary,
+        final_hidden_cosine: f64,
         prefill_fullseq: Option<RegimeQualitySummary>,
         prefill_handoff: Option<RegimeQualitySummary>,
         needle_2k_pass: bool,
@@ -2062,7 +2113,7 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
         let (n2k, n4k, jv) = eval_downstream(&fp8_model)?;
         let (sp, bp, sf) = check_strict_gate(&sum, n2k, n4k, jv, json_prompt_ids.len());
         eprintln!(
-            "[HOLDOUT D] campaign_v_fp8 | PPL={:+.2}% KL={:.4} p95KL={:.4} top1={:.4} worstDom={:+.2}% worstSeq={:+.2}% N2K={} N4K={} JSON={}/4 | STRICT={}",
+            "[{out}] campaign_v_fp8 | PPL={:+.2}% KL={:.4} p95KL={:.4} top1={:.4} worstDom={:+.2}% worstSeq={:+.2}% N2K={} N4K={} JSON={}/4 | STRICT={}",
             sum.ppl_delta_pct,
             sum.mean_kl,
             sum.p95_kl,
@@ -2078,6 +2129,7 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
             name: "campaign_v_fp8".into(),
             residency: "bf16+fp8".into(),
             combined: sum,
+            final_hidden_cosine: hidden_cos(&fp8_model)?,
             prefill_fullseq: None,
             prefill_handoff: None,
             needle_2k_pass: n2k,
@@ -2097,12 +2149,14 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
         PathBuf::from("docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json"),
         None,
     )];
-    for cname in &cand_names {
-        let pjson = PathBuf::from(format!("target/w4_artifacts/{cname}.json"));
+    for cname in cand_names {
+        let pjson = PathBuf::from(format!("docs/campaign_vii/policies/{cname}.json"));
         let pw4 = PathBuf::from(format!("target/w4_artifacts/{cname}.w4bin"));
-        if pjson.exists() && pw4.exists() {
-            eval_specs.push((cname.clone(), pjson, Some(pw4)));
-        }
+        ensure!(
+            pjson.exists() && pw4.exists(),
+            "missing frozen candidate {cname}"
+        );
+        eval_specs.push((cname.to_string(), pjson, Some(pw4)));
     }
 
     for (label, pol_path, art_opt) in eval_specs {
@@ -2140,7 +2194,8 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
             &targets,
         )?;
         let (n2k, n4k, jv) = eval_downstream(&m_comp)?;
-        let (sp, bp, sf) = check_strict_gate(&sum_comp, n2k, n4k, jv, json_prompt_ids.len());
+        let (mut sp, bp, mut sf) =
+            check_strict_gate(&sum_comp, n2k, n4k, jv, json_prompt_ids.len());
 
         // Prefill-only handoff (W4 prefill -> exact BF16 decode)
         let bf16_decode = Lfm2Model::load(&runtime, &model_dir())?;
@@ -2156,10 +2211,21 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
             &targets,
         )?;
         drop(bf16_decode);
+        let final_hidden_cosine = hidden_cos(&m_comp)?;
         drop(m_comp);
+        for regime in [&sum_fullseq, &sum_handoff] {
+            let (pass, _, failures) =
+                check_strict_gate(regime, n2k, n4k, jv, json_prompt_ids.len());
+            sp &= pass;
+            sf.extend(
+                failures
+                    .into_iter()
+                    .map(|f| format!("{}: {f}", regime.regime)),
+            );
+        }
 
-        let class = if sp && sum_fullseq.ppl_delta_pct <= 3.0 && sum_fullseq.mean_kl <= 0.025 {
-            "strict_quality_accepted_opt_in"
+        let class = if sp {
+            "passed_this_corpus_only"
         } else if bp {
             "experimental_quality_tradeoff"
         } else {
@@ -2167,7 +2233,7 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
         };
 
         eprintln!(
-            "[HOLDOUT D] {:22} | PPL={:+.2}% (fullseq={:+.2}%, handoff={:+.2}%) KL={:.4} p95KL={:.4} top1={:.4} top5={:.4} worstDom={:+.2}% p95Seq={:+.2}% worstSeq={:+.2}% N2K={} N4K={} JSON={}/4 | STRICT={} -> {} {:?}",
+            "[{out}] {:22} | PPL={:+.2}% (fullseq={:+.2}%, handoff={:+.2}%) KL={:.4} p95KL={:.4} top1={:.4} top5={:.4} worstDom={:+.2}% p95Seq={:+.2}% worstSeq={:+.2}% N2K={} N4K={} JSON={}/4 | STRICT={} -> {} {:?}",
             label,
             sum_comp.ppl_delta_pct,
             sum_fullseq.ppl_delta_pct,
@@ -2191,6 +2257,7 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
             name: label,
             residency: "compressed".into(),
             combined: sum_comp,
+            final_hidden_cosine,
             prefill_fullseq: Some(sum_fullseq),
             prefill_handoff: Some(sum_handoff),
             needle_2k_pass: n2k,
@@ -2215,16 +2282,13 @@ fn m55_final_holdout_d_qualification() -> Result<()> {
     }
 
     let report = HoldoutReport {
-        corpus_path: "docs/campaign_vii/m54_final_holdout_4k_corpus.json".into(),
+        corpus_path: corpus.into(),
         corpus_sha256: holdout_sha,
         total_sequences: seqs.len(),
         total_scored_tokens: total_scored,
         bf16_fullseq_vs_step_ppl_delta_pct: bf16_fullseq_sum.ppl_delta_pct.abs(),
         entries,
     };
-    fs::write(
-        "docs/campaign_vii/m55_final_holdout_d_quality.json",
-        serde_json::to_string_pretty(&report)?,
-    )?;
+    fs::write(report_path, serde_json::to_string_pretty(&report)?)?;
     Ok(())
 }

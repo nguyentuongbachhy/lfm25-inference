@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "name": "c7_q1_gptq_16_d05",
-  "policy_class": "quality_accepted_opt_in_gptq",
-  "acceptance_tier": "strict_quality_accepted_opt_in",
-  "quality_tradeoff_note": "Quality-accepted opt-in W4A16 GPTQ policy (16 W4 g=32 + 9 FP8 + 52 BF16, damp=0.05, clip=16): PASSED all 12 unchanged strict 4K gate criteria on both M47 Regression C (PPL +0.45%, KL 0.0216, top1 0.9295, worstSeq +4.12%) and untouched Frozen Final Holdout D (PPL +0.82%, fullseq +0.35%, handoff -0.18%, KL 0.0204, p95KL 0.0706, top1 0.9336, top5 0.9066, worstDom +2.44%, p95Seq +4.24%, worstSeq +4.84%, 2K/4K needle PASS, 4/4 JSON). Default remains Campaign V FP8 unless --w4-policy is explicitly passed.",
+  "policy_class": "experimental_gptq",
+  "acceptance_tier": "experimental_quality_tradeoff",
+  "quality_tradeoff_note": "Experimental W4 GPTQ. See the Campaign VII final audit for the scope of quality measurements and exclusions.",
   "model_id": "LFM2.5-1.2B-Instruct",
   "model_weights_sha256_prefix": "1ba63d9a",
   "config_sha256_prefix": "15d6157f",
