@@ -123,6 +123,12 @@ pub struct W4CompressionPolicy {
     pub mse_clip_grid: usize,
     pub dev_validation_split_sha256: String,
     #[serde(default)]
+    pub calibration_corpus_sha256: Option<String>,
+    #[serde(default)]
+    pub weights_artifact: Option<String>,
+    #[serde(default)]
+    pub weights_artifact_sha256: Option<String>,
+    #[serde(default)]
     pub supported_execution_regimes: Vec<String>,
     pub site_assignments: BTreeMap<String, W4SitePrecision>,
 }
@@ -132,8 +138,13 @@ const fn default_mse_clip_grid() -> usize {
 }
 
 pub const W4_CANONICAL_QUANTIZATION_RECIPE: &str = "w4a16_asymmetric_fp16_scale_zero_mse_clip";
+pub const W4_GPTQ_QUANTIZATION_RECIPE: &str = "w4a16_asymmetric_fp16_scale_zero_gptq";
 
 impl W4CompressionPolicy {
+    pub fn uses_gptq_recipe(&self) -> bool {
+        self.quantization_recipe == W4_GPTQ_QUANTIZATION_RECIPE
+    }
+
     pub fn validate(
         &self,
         valid_sites: &[String],
@@ -151,14 +162,21 @@ impl W4CompressionPolicy {
             "W4 policy name must be non-empty"
         );
         ensure!(
-            self.quantization_recipe == W4_CANONICAL_QUANTIZATION_RECIPE,
-            "unsupported W4 quantization_recipe '{}' (expected '{W4_CANONICAL_QUANTIZATION_RECIPE}')",
+            self.quantization_recipe == W4_CANONICAL_QUANTIZATION_RECIPE
+                || self.quantization_recipe == W4_GPTQ_QUANTIZATION_RECIPE,
+            "unsupported W4 quantization_recipe '{}' (expected '{W4_CANONICAL_QUANTIZATION_RECIPE}' or '{W4_GPTQ_QUANTIZATION_RECIPE}')",
             self.quantization_recipe
         );
+        let valid_clip = if self.uses_gptq_recipe() {
+            matches!(self.mse_clip_grid, 0 | 1 | 8 | 16)
+        } else {
+            matches!(self.mse_clip_grid, 0 | 1 | 8)
+        };
         ensure!(
-            matches!(self.mse_clip_grid, 0 | 1 | 8),
-            "unsupported W4 mse_clip_grid {} (kernel supports 0/1 for disabled or 8 for 8-point grid)",
-            self.mse_clip_grid
+            valid_clip,
+            "unsupported W4 mse_clip_grid {} for recipe '{}'",
+            self.mse_clip_grid,
+            self.quantization_recipe
         );
         ensure!(
             !self.site_assignments.is_empty(),
@@ -218,26 +236,22 @@ impl W4CompressionPolicy {
     }
 
     pub fn effective_acceptance_tier(&self) -> &str {
-        self.acceptance_tier
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("experimental_quality_tradeoff")
+        // Untrusted recipe metadata cannot certify a runtime configuration.
+        "experimental_quality_tradeoff"
     }
 
     pub fn startup_warning(&self) -> String {
-        let tier = self.effective_acceptance_tier();
-        let detail = self
-            .quality_tradeoff_note
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(
-                "opt-in experimental sub-8-bit W4A16 policy does not satisfy the strict 4K BF16/FP8 quality gate; omit --w4-policy to keep default Campaign V FP8 decode + BF16 prefill",
-            );
+        let detail = match self.name.as_str() {
+            "q1_prot_top16_g32_cvfp8" | "b1_prot_top40_g32_cvfp8" => {
+                "The original Campaign VI policy missed the M47 strict gate."
+            }
+            "m1_prot_top64_g32_lmfp8" => "The original Campaign VI policy FAILED BOTH M47 gates.",
+            _ => "This execution configuration has no production qualification.",
+        };
         format!(
-            "EXPERIMENTAL W4A16 policy '{}' [class={}, tier={}]: {}",
-            self.name, self.policy_class, tier, detail
+            "EXPERIMENTAL W4A16 policy '{}' [tier={}]. {detail} Omit --w4-policy for default FP8.",
+            self.name,
+            self.effective_acceptance_tier()
         )
     }
 }
@@ -281,9 +295,51 @@ pub enum ActiveFp8Bank {
     Prefill,
 }
 
-/// Default M threshold above which W4A16 sites without resident BF16 switch
-/// from fused W4A16 WMMA to reusable-scratch dequantization + cuBLASLt BF16.
-pub const DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD: usize = 32;
+/// Hardware-calibrated M threshold above which W4A16 sites WITH resident BF16
+/// (`RetainBf16Reference`) switch from fused SM120 W4A16 MMA to resident cuBLASLt BF16.
+/// On SM120, fused W4A16 `mma.sync` beats resident BF16 through M=64.
+pub const DEFAULT_W4_DEQUANT_PREFILL_THRESHOLD: usize = 64;
+
+/// Maximum M for which compressed W4A16 sites WITHOUT resident BF16 (`CompressedDeployment`)
+/// execute directly via the fused SM120 W4A16 MMA kernel (0 MiB global dequantization scratch)
+/// before falling back to dequantize-to-BF16 + cuBLASLt. Covers all serving chunks (M <= 576)
+/// and standard contiguous prefills up to M=1024 when K % 64 == 0.
+pub const DEFAULT_W4_COMPRESSED_FUSED_MAX_M: usize = 1024;
+
+/// Parameterized W4A16 workload cost profile for hardware-aware scheduler modeling
+/// (Campaign VII M53). When `param_fraction == 0.0`, cost predictions match the
+/// default BF16/FP8 curves identically.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct W4CostProfile {
+    /// Fraction of total linear parameters executed in W4A16 (`0.0` = disabled, `0.33` ≈ Q1, `0.81` ≈ M1).
+    pub param_fraction: f64,
+    /// Active M=1 logical weight traffic ratio relative to Campaign V default FP8 (`1.0` = disabled).
+    pub decode_traffic_ratio: f64,
+    /// True when W4-compressed sites drop BF16 copies and execute fused SM120 W4 MMA during prefill/mixed.
+    pub compressed_prefill: bool,
+}
+
+impl Default for W4CostProfile {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl W4CostProfile {
+    #[inline]
+    pub const fn disabled() -> Self {
+        Self {
+            param_fraction: 0.0,
+            decode_traffic_ratio: 1.0,
+            compressed_prefill: false,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(self) -> bool {
+        self.param_fraction > 0.0
+    }
+}
 
 /// Resolved precision configuration for a single forward execution step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1111,6 +1167,9 @@ mod tests {
             quantization_recipe: W4_CANONICAL_QUANTIZATION_RECIPE.into(),
             mse_clip_grid: 8,
             dev_validation_split_sha256: "abc".into(),
+            calibration_corpus_sha256: None,
+            weights_artifact: None,
+            weights_artifact_sha256: None,
             supported_execution_regimes: vec!["pure_decode".into()],
             site_assignments: sites,
         };
@@ -1186,6 +1245,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn metadata_cannot_certify_a_w4_policy() {
+        let raw =
+            std::fs::read_to_string("docs/campaign_vii/policies/c7_q1_gptq_16_d05.json").unwrap();
+        let mut policy: W4CompressionPolicy = serde_json::from_str(&raw).unwrap();
+        policy.acceptance_tier = Some("strict_quality_accepted_opt_in".into());
+        policy.quality_tradeoff_note = Some("QUALITY-ACCEPTED".into());
+        assert_eq!(
+            policy.effective_acceptance_tier(),
+            "experimental_quality_tradeoff"
+        );
+        assert!(!policy.startup_warning().contains("QUALITY-ACCEPTED"));
     }
 
     #[test]

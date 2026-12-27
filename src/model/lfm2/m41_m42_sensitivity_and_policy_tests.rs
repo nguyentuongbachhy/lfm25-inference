@@ -285,7 +285,7 @@ fn run_batched_teacher_forced(
     Ok((all_logits, all_targets))
 }
 
-fn capture_final_hidden(
+pub(super) fn capture_final_hidden(
     runtime: &CudaRuntime,
     model: &Lfm2Model,
     prompts: &[Vec<u32>],
@@ -311,7 +311,7 @@ fn capture_final_hidden(
     Ok(out)
 }
 
-fn hidden_nrmse_and_cos(refs: &[Vec<bf16>], cands: &[Vec<bf16>]) -> (f64, f64) {
+pub(super) fn hidden_nrmse_and_cos(refs: &[Vec<bf16>], cands: &[Vec<bf16>]) -> (f64, f64) {
     let mut err2 = 0.0f64;
     let mut ref2 = 0.0f64;
     let mut tst2 = 0.0f64;

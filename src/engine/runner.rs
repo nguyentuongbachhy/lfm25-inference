@@ -169,6 +169,13 @@ impl Engine {
         mode: crate::precision::PrefillPrecisionMode,
     ) -> Result<usize> {
         use crate::precision::PrefillPrecisionMode;
+        if self.model.uses_compressed_w4_residency() {
+            ensure!(
+                mode == PrefillPrecisionMode::Bf16,
+                "compressed W4 needs BF16 activation prefill"
+            );
+            return Ok(0);
+        }
         let enabled = match mode {
             PrefillPrecisionMode::Bf16 => {
                 self.model.clear_prefill_precision();
@@ -201,6 +208,28 @@ impl Engine {
         residency_mode: crate::precision::W4ResidencyMode,
         require_fp8_v2_provenance: bool,
     ) -> Result<crate::model::W4InstallSummary> {
+        self.install_w4_policy_with_artifact(
+            w4_policy_path,
+            fp8_policy_path,
+            residency_mode,
+            require_fp8_v2_provenance,
+            None,
+        )
+    }
+
+    pub fn install_w4_policy_with_artifact(
+        &mut self,
+        w4_policy_path: &Path,
+        fp8_policy_path: Option<&Path>,
+        residency_mode: crate::precision::W4ResidencyMode,
+        require_fp8_v2_provenance: bool,
+        w4_weights_override: Option<&Path>,
+    ) -> Result<crate::model::W4InstallSummary> {
+        ensure!(
+            residency_mode != crate::precision::W4ResidencyMode::CompressedDeployment
+                || self.prefill_precision == crate::precision::PrefillPrecisionMode::Bf16,
+            "compressed W4 needs BF16 activation prefill"
+        );
         let raw = std::fs::read_to_string(w4_policy_path).with_context(|| {
             format!(
                 "failed to read W4 compression policy {}",
@@ -226,14 +255,90 @@ impl Engine {
             }
             None
         };
-        let summary = self.model.install_w4_policy(
+        let summary = self.model.install_w4_policy_with_artifact(
             &self.runtime,
             &w4_policy,
             fp8_policy.as_ref(),
             residency_mode,
             require_fp8_v2_provenance,
+            w4_weights_override,
         )?;
         Ok(summary)
+    }
+
+    pub fn calibrate_w4_gptq(
+        &mut self,
+        w4_policy_path: &Path,
+        corpus_json_path: &Path,
+        output_path: &Path,
+        damp_percent: f32,
+        clip_steps: usize,
+    ) -> Result<crate::model::GptqCalibrationSummary> {
+        #[derive(serde::Deserialize)]
+        struct CalEntry {
+            id: String,
+            domain: String,
+            text: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct CalCorpus {
+            corpus_sha256: String,
+            #[serde(default = "default_cal_tokens")]
+            target_tokens_per_seq: usize,
+            sequences: Vec<CalEntry>,
+        }
+        const fn default_cal_tokens() -> usize {
+            512
+        }
+        let policy_raw = std::fs::read_to_string(w4_policy_path).with_context(|| {
+            format!(
+                "failed to read W4 policy for calibration {}",
+                w4_policy_path.display()
+            )
+        })?;
+        let w4_policy: crate::precision::W4CompressionPolicy = serde_json::from_str(&policy_raw)
+            .with_context(|| {
+                format!(
+                    "failed to parse W4 policy for calibration {}",
+                    w4_policy_path.display()
+                )
+            })?;
+        let corpus_raw = std::fs::read_to_string(corpus_json_path).with_context(|| {
+            format!(
+                "failed to read W4 calibration corpus {}",
+                corpus_json_path.display()
+            )
+        })?;
+        let corpus: CalCorpus = serde_json::from_str(&corpus_raw)
+            .context("failed to parse W4 calibration corpus JSON")?;
+        let bos = self.model.config().bos_token_id;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for e in &corpus.sequences {
+            hash.update(format!("{}:{}:{}\n", e.id, e.domain, e.text));
+        }
+        ensure!(
+            format!("{:x}", hash.finalize()) == corpus.corpus_sha256,
+            "calibration content digest mismatch"
+        );
+        let mut tokenized = Vec::with_capacity(corpus.sequences.len());
+        for entry in &corpus.sequences {
+            let mut ids = vec![bos];
+            ids.extend(self.tokenizer.encode_text(&entry.text)?);
+            if ids.len() > corpus.target_tokens_per_seq {
+                ids.truncate(corpus.target_tokens_per_seq);
+            }
+            if ids.len() >= 32 {
+                tokenized.push(ids);
+            }
+        }
+        let cfg = crate::model::GptqCalibrationConfig {
+            damp_percent,
+            clip_steps,
+            calibration_corpus_sha256: corpus.corpus_sha256,
+        };
+        self.model
+            .calibrate_w4_gptq(&self.runtime, &w4_policy, &tokenized, &cfg, output_path)
     }
 
     pub fn generate(&self, prompt: &str, options: GenerationOptions) -> Result<GenerationResult> {

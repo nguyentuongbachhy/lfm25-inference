@@ -1,0 +1,84 @@
+{
+  "campaign": "Campaign VII (M49-M60)",
+  "branch": "research/hardware-roofline-optimization",
+  "origin_main_commit": "e27ef68233c31205353450753f3a5342fb0437a1",
+  "campaign_vii_m59_commit": "58e7e66",
+  "origin_main_divergence": {
+    "behind_origin_main": 0,
+    "fast_forward_clean": true
+  },
+  "binaries": {
+    "frozen_baseline": {
+      "commit": "e27ef68233c31205353450753f3a5342fb0437a1",
+      "path": "target/baseline/lfm25-inference-e27ef682",
+      "sha256": "b9183e19eedce338b7562a712f1df6a486515aa75fa354c1a93f1ae5586017df"
+    },
+    "superseded_m58_pilot": {
+      "commit": "3ad4b61",
+      "sha256": "cb7174302952bae0fe2660aeaf8bc23ace83d68ad5dc1029694c45be83cd26b1",
+      "status": "historical_superseded_pre_m57_revert"
+    },
+    "superseded_m59_pre_hardening": {
+      "commit": "026d0c12c5f29460a8219f08c6b7232a2dc66bfb",
+      "sha256": "1747d646d1aab5f9930626fc63f81881d306c147abb57a7655e48ba72d476943",
+      "status": "historical_pre_58e7e66_and_m60_fixes"
+    },
+    "final_m60_candidate": {
+      "path": "target/release/lfm25-inference",
+      "sha256": "9e9f690b648c5c998f099d0254cedae8b93ee4d89a43de080e0fa15da9782e89",
+      "status": "canonical_final_release_candidate"
+    }
+  },
+  "model_and_config_digests": {
+    "model.safetensors": "1ba63d9adb03ae43581db0e136e4416febe0441aff7296397bd455fb6017f73a",
+    "config.json": "15d6157fb6df3f8272e2fe90e18f57727ccf02a125c94469198b0f3281510185",
+    "tokenizer.json": "df1d8d5ec5d091b460562ffd545e4a5e91d17d4a0db7ebe733be34ed374377bd",
+    "docs/benchmarks/fp8/selected-policy.json": "43a6dfa641d42de4d4422a0eecde80a81cc71ec5a982193f728ccead336e2b5d",
+    "docs/serving/m35-adaptive-hardware-ps16.cost-model.json": "5d26c3533fca8b6fd4babd86d4480f28f830bef24ac2bf28bccaa83da0be55ce"
+  },
+  "w4_policies_and_local_artifacts": {
+    "c7_q1_gptq_16_d05": {
+      "policy_json": "docs/campaign_vii/policies/c7_q1_gptq_16_d05.json",
+      "policy_sha256": "243004a317a0b953d98b60bf25b1d1b8f435c42fca57d37d3cc1c71cee149201",
+      "local_w4bin_gitignored": "target/w4_artifacts/c7_q1_gptq_16_d05.w4bin",
+      "w4bin_sha256": "efa60620538753231cc726592ba4b162fd2a61a445d8fd679a2f88b92f90b4be"
+    },
+    "c7_sens16_gptq_d05": {
+      "policy_json": "docs/campaign_vii/policies/c7_sens16_gptq_d05.json",
+      "policy_sha256": "43c17982a94720d43a0bff81460c062859a2b985087d66531a44bff06f913b60",
+      "local_w4bin_gitignored": "target/w4_artifacts/c7_sens16_gptq_d05.w4bin",
+      "w4bin_sha256": "27071d28be8970998d0c920015afb88fed341b03455d7e7f2f856712897d3943"
+    },
+    "c7_sens15_lmw4_d05": {
+      "policy_json": "docs/campaign_vii/policies/c7_sens15_lmw4_d05.json",
+      "policy_sha256": "ac31ce62cd95f209f7d489f59dfcf71d12e5746bf0cb97ac20b1b0b03dbd9b69",
+      "local_w4bin_gitignored": "target/w4_artifacts/c7_sens15_lmw4_d05.w4bin",
+      "w4bin_sha256": "f1a77a160f75d768d2e2d00362cb9832fe7dc2d41acb76340f93d485411598a0"
+    },
+    "c7_m1_gptq_64": {
+      "policy_json": "docs/campaign_vii/policies/c7_m1_gptq_64.json",
+      "policy_sha256": "9b779297bd6dbb36ed5e3775d539ccafad6bb79a75e0b31860068d9e21d7da01",
+      "local_w4bin_gitignored": "target/w4_artifacts/c7_m1_gptq_64.w4bin",
+      "w4bin_sha256": "8661e6afc5be997f94ae6030f418083f110ff7c0ca73bc2151b1c6839133a3c5"
+    }
+  },
+  "hardware_and_toolchain": {
+    "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+    "compute_capability": "12.0 (sm_120)",
+    "sm_count": 26,
+    "l2_bytes": 33554432,
+    "vram_bytes": 8546484224,
+    "driver_kmd": "610.62",
+    "cuda_nvcc": "12.8.93",
+    "cublaslt": "120805",
+    "rustc": "1.97.1",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2"
+  },
+  "reverted_m57_features_verified_absent": [
+    "src/cuda/blaslt/mod.rs (tune_linear_bf16/tune_linear_fp8 removed, 0 lines diff vs e27ef682)",
+    "src/cuda/blaslt/plan.rs (MAX_HEURISTIC_CANDIDATES=8 restored, 0 lines diff vs e27ef682)",
+    "src/cuda/runtime.rs (pinned_u8/record_completion_event removed, 0 lines diff vs e27ef682)",
+    "src/scheduler/batch.rs (Vec<u8> metadata_host restored, 0 lines diff vs e27ef682)",
+    "src/model/lfm2/decode_executor.rs (EXPANDED_GRAPH_MAX_BATCH=16, MAX_CACHED_DECODE_GRAPHS=48 restored)"
+  ]
+}

@@ -4,7 +4,10 @@ use half::bf16;
 use crate::{
     cuda::CudaRuntime,
     ops,
-    precision::{ActivationQuantization, ActiveFp8Bank, ResolvedStepPrecision},
+    precision::{
+        ActivationQuantization, ActiveFp8Bank, DEFAULT_W4_COMPRESSED_FUSED_MAX_M,
+        ResolvedStepPrecision,
+    },
     tensor::{Shape, Tensor},
 };
 
@@ -28,6 +31,28 @@ fn ensure_w4_dequant_scratch<'a>(
     Ok(slot.as_mut().expect("w4_dequant_scratch initialized"))
 }
 
+#[inline]
+fn use_fused_w4_linear(
+    sm120: bool,
+    m: usize,
+    k: usize,
+    has_resident_bf16: bool,
+    threshold: usize,
+) -> bool {
+    if !sm120 {
+        return m <= threshold;
+    }
+    if has_resident_bf16 {
+        m <= threshold
+    } else if k.is_multiple_of(64) {
+        // Compressed deployment (no resident BF16): SM120 fused cp.async+mma.sync
+        // beats dequant+cuBLASLt across all serving M <= 1024 with 0 MiB scratch.
+        m <= threshold.max(DEFAULT_W4_COMPRESSED_FUSED_MAX_M)
+    } else {
+        m <= threshold
+    }
+}
+
 fn dispatch_w4_alloc(
     runtime: &CudaRuntime,
     input: &Tensor<bf16>,
@@ -36,7 +61,13 @@ fn dispatch_w4_alloc(
     threshold: usize,
 ) -> Result<Tensor<bf16>> {
     let m = input.numel() / w4.k;
-    if m <= threshold {
+    if use_fused_w4_linear(
+        runtime.kernels().int4_linear().sm120,
+        m,
+        w4.k,
+        bf16_opt.is_some(),
+        threshold,
+    ) {
         ops::linear_w4_asym(
             runtime,
             input,
@@ -212,7 +243,13 @@ fn dispatch_w4_into(
     output: &mut Tensor<bf16>,
 ) -> Result<()> {
     let m = input.numel() / w4.k;
-    if m <= threshold {
+    if use_fused_w4_linear(
+        runtime.kernels().int4_linear().sm120,
+        m,
+        w4.k,
+        bf16_opt.is_some(),
+        threshold,
+    ) {
         ops::linear_w4_asym_into(
             runtime,
             input,

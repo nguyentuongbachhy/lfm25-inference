@@ -79,6 +79,13 @@ impl PrefillWorkspace {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn dequant_bytes(&self) -> usize {
+        self.w4_dequant_scratch
+            .as_ref()
+            .map_or(0, |x| x.storage_capacity() * 2)
+    }
+
     pub(crate) fn capacity_tokens(&self) -> usize {
         self.capacity_tokens
     }

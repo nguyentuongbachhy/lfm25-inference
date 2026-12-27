@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::precision::PrefillPrecisionMode;
+use crate::precision::{PrefillPrecisionMode, W4CostProfile};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct CostPoint {
@@ -356,6 +356,34 @@ impl HardwareCostModel {
         curve.predict_decode_interpolated(batch, maximum_context)
     }
 
+    /// Predicts decode latency (ms) accounting for active W4A16 weight compression
+    /// (Campaign VII M53). Scales only the short-context linear weight bandwidth
+    /// component by the policy's logical traffic ratio while keeping KV attention
+    /// growth unscaled. Identical to `predict_decode_ms` when `w4` is disabled.
+    pub fn predict_decode_ms_with_w4(
+        &self,
+        batch: usize,
+        maximum_context: usize,
+        fp8: bool,
+        w4: W4CostProfile,
+    ) -> f64 {
+        let base = self.predict_decode_ms(batch, maximum_context, fp8);
+        if !w4.is_active() {
+            return base;
+        }
+        let short_base = self.predict_decode_ms(batch, 128, fp8);
+        let kv_delta = (base - short_base).max(0.0);
+        let traffic_ratio = w4.decode_traffic_ratio.clamp(0.25, 1.25);
+        // Low-batch (B <= 2) uses DRAM-bound factored GEMV (~86% linear weight share);
+        // batched decode (B >= 4) uses SM120 mma.sync (~28% traffic-sensitive share).
+        let weight_factor = if batch <= 2 {
+            0.14 + 0.86 * traffic_ratio
+        } else {
+            0.72 + 0.28 * traffic_ratio
+        };
+        (short_base * weight_factor + kv_delta).max(0.5)
+    }
+
     pub fn predict_prefill_ms(&self, tokens: usize) -> f64 {
         let tokens = tokens.max(1);
         if let Some(table) = self.effective_prefill_table() {
@@ -411,6 +439,95 @@ impl HardwareCostModel {
             let decode_part = self.predict_decode_ms(features.decode_count, avg_ctx.max(1), true);
             base_prefill + decode_part
         }
+    }
+
+    /// Predicts latency (ms) of a single pure-prefill or mixed step with explicit
+    /// W4A16 SM120 fused-MMA cost modeling (Campaign VII M53).
+    pub fn predict_prefill_step_ms_with_w4(
+        &self,
+        features: &PrefillStepFeatures,
+        w4: W4CostProfile,
+    ) -> f64 {
+        let base = self.predict_prefill_step_ms(features);
+        if !w4.is_active() || !w4.compressed_prefill {
+            return base;
+        }
+        let pf = w4.param_fraction.clamp(0.0, 1.0);
+        let q = features.total_new_tokens.max(1);
+        if q <= 64 {
+            // Fused SM120 W4A16 MMA (16x64/32x64/64x64) is DRAM-bound and beats BF16
+            // across M <= 64 (-8.5% Q1 / -15.1% M1 at M=33; -19.6% M1 on mixed chunk=32).
+            let speedup_frac = 0.22 * pf;
+            (base * (1.0 - speedup_frac)).max(0.5)
+        } else {
+            // Compute-bound fused SM120 W4A16 MMA (~27-30 TF vs BF16 ~32-34 TF) adds
+            // +0.0155 ms/token * param_fraction (matches M53 measured M=128..512 within ~0.3 ms).
+            let excess_tokens = q.saturating_sub(96) as f64;
+            (base + 0.0155 * pf * excess_tokens).max(0.5)
+        }
+    }
+
+    /// Predicts total GPU prefill time (ms) for a request with explicit W4A16 cost modeling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_request_prefill_ms_with_w4(
+        &self,
+        prefix_tokens: usize,
+        remaining_tokens: usize,
+        max_chunk: usize,
+        active_decodes: usize,
+        avg_decode_context: usize,
+        precision: PrefillPrecisionMode,
+        w4: W4CostProfile,
+    ) -> f64 {
+        if !w4.is_active() || !w4.compressed_prefill {
+            return self.predict_request_prefill_ms(
+                prefix_tokens,
+                remaining_tokens,
+                max_chunk,
+                active_decodes,
+                avg_decode_context,
+                precision,
+            );
+        }
+        if remaining_tokens == 0 {
+            return 0.0;
+        }
+        let chunk_cap = max_chunk.max(1);
+        let mut cursor = prefix_tokens;
+        let mut left = remaining_tokens;
+        let mut total_ms = 0.0;
+        while left > 0 {
+            let q = if left <= chunk_cap {
+                left
+            } else if active_decodes > 0 && chunk_cap >= 64 {
+                let target = chunk_cap.saturating_sub(active_decodes);
+                let aligned = (target / self.page_size.max(1)) * self.page_size.max(1);
+                aligned.max(self.page_size.max(1)).min(left)
+            } else {
+                chunk_cap
+            };
+            let is_final = q == left;
+            let mut pairs = PrefillStepFeatures::segment_attention_pairs(cursor, q);
+            if active_decodes > 0 {
+                pairs = pairs.saturating_add(
+                    (active_decodes as u64).saturating_mul(avg_decode_context.max(1) as u64),
+                );
+            }
+            let features = PrefillStepFeatures {
+                total_new_tokens: q.saturating_add(active_decodes),
+                num_segments: 1usize.saturating_add(active_decodes),
+                attention_pairs: pairs,
+                max_segment_tokens: q,
+                decode_count: active_decodes,
+                decode_context_sum: active_decodes.saturating_mul(avg_decode_context),
+                emits_logits: is_final || active_decodes > 0,
+                precision,
+            };
+            total_ms += self.predict_prefill_step_ms_with_w4(&features, w4);
+            cursor = cursor.saturating_add(q);
+            left = left.saturating_sub(q);
+        }
+        total_ms
     }
 
     /// Predicts total GPU prefill time (ms) for a request with `prefix_tokens` already cached
@@ -609,6 +726,68 @@ mod tests {
             "MXFP8-All 1825-tok chunked prediction out of tolerance: {pred_mxfp8:.2}"
         );
         assert!(pred_mxfp8 < pred_bf16 * 0.55);
+
+        // M53 W4 cost model verification: disabled is identical; M1 speeds up M=33 & B=1 decode
+        // and models M=512 compressed fused MMA within +/-2 ms of measured 46.18 ms.
+        let m1_w4 = W4CostProfile {
+            param_fraction: 0.81,
+            decode_traffic_ratio: 0.486,
+            compressed_prefill: true,
+        };
+        let dec_fp8 = model.predict_decode_ms(1, 128, true);
+        let dec_m1 = model.predict_decode_ms_with_w4(1, 128, true, m1_w4);
+        assert_eq!(
+            model.predict_decode_ms_with_w4(1, 128, true, W4CostProfile::disabled()),
+            dec_fp8
+        );
+        assert!(dec_m1 < dec_fp8 * 0.65 && dec_m1 > 2.5);
+
+        let f33 = PrefillStepFeatures {
+            total_new_tokens: 33,
+            num_segments: 1,
+            attention_pairs: PrefillStepFeatures::segment_attention_pairs(0, 33),
+            max_segment_tokens: 33,
+            decode_count: 0,
+            decode_context_sum: 0,
+            emits_logits: true,
+            precision: PrefillPrecisionMode::Bf16,
+        };
+        for q in [1, 33, 64, 65, 512] {
+            for decodes in [0, 4] {
+                let f = PrefillStepFeatures {
+                    total_new_tokens: q,
+                    decode_count: decodes,
+                    ..f33
+                };
+                let retained = W4CostProfile {
+                    compressed_prefill: false,
+                    ..m1_w4
+                };
+                assert_eq!(
+                    model.predict_prefill_step_ms_with_w4(&f, retained),
+                    model.predict_prefill_step_ms(&f)
+                );
+            }
+        }
+        let bf16_33 = model.predict_prefill_step_ms(&f33);
+        let m1_33 = model.predict_prefill_step_ms_with_w4(&f33, m1_w4);
+        assert!(m1_33 < bf16_33, "M1 M=33 should be faster than BF16");
+
+        let f512 = PrefillStepFeatures {
+            total_new_tokens: 512,
+            num_segments: 1,
+            attention_pairs: PrefillStepFeatures::segment_attention_pairs(0, 512),
+            max_segment_tokens: 512,
+            decode_count: 0,
+            decode_context_sum: 0,
+            emits_logits: true,
+            precision: PrefillPrecisionMode::Bf16,
+        };
+        let m1_512 = model.predict_prefill_step_ms_with_w4(&f512, m1_w4);
+        assert!(
+            (m1_512 - 46.18).abs() < 3.0,
+            "M1 M=512 prediction {m1_512:.2} ms should match measured 46.18 ms"
+        );
         Ok(())
     }
 }

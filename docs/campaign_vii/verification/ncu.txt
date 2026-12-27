@@ -1,0 +1,8 @@
+loading model from models/LFM2.5-1.2B-Instruct
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 13538 (/home/hyy4hc/source/lfm25-inference/target/baseline/lfm25-inference-e27ef682)
+
+==ERROR== An error was reported by the counter measurement library:
+==ERROR== Failed to initialize the profiler: LibraryNotLoaded. Check that a compatible driver library is loaded.
+==PROF== Trying to shutdown target application
+==ERROR== The application returned an error code (9).

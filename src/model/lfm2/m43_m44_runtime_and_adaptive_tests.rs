@@ -569,10 +569,9 @@ fn m44_run_adaptive_dispatch_and_engine_bench() -> Result<()> {
         decode_rows,
         prefill_adaptive_rows,
     };
-    fs::write(
-        "docs/campaign_vi/m44_adaptive_engine_bench.json",
-        serde_json::to_string_pretty(&report)?,
-    )?;
+    let out_path = env::var("LFM25_M44_OUT")
+        .unwrap_or_else(|_| "docs/campaign_vi/m44_adaptive_engine_bench.json".to_string());
+    fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
 
     println!("=== M44 Startup Quantization & Resident Weight Memory ===");
     for (name, ms, mib) in &report.startup_quant_ms {

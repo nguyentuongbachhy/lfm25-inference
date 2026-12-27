@@ -1,0 +1,1 @@
+CUPTI v26 activity enable 2 CUPTI_ERROR_INVALID_DEVICE

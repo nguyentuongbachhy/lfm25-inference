@@ -1,0 +1,125 @@
+{
+  "mode": "detailed",
+  "decode_steps": 128,
+  "decode_gpu_envelope_ms": 873.3840312957764,
+  "sum_measured_gpu_ops_ms": 834.822496915469,
+  "other_cuda_ms": 38.56153438030742,
+  "components": [
+    {
+      "name": "mlp_gate_up_gemm",
+      "total_gpu_ms": 307.13836731016636,
+      "mean_us_per_decode_step": 2399.5184946106747,
+      "percent_of_decode_envelope": 35.16647388829488
+    },
+    {
+      "name": "mlp_silu",
+      "total_gpu_ms": 9.044575903564692,
+      "mean_us_per_decode_step": 70.66074924659915,
+      "percent_of_decode_envelope": 1.035578345776017
+    },
+    {
+      "name": "mlp_down_gemm",
+      "total_gpu_ms": 175.62208018824458,
+      "mean_us_per_decode_step": 1372.0475014706608,
+      "percent_of_decode_envelope": 20.10823118985664
+    },
+    {
+      "name": "conv_in_proj",
+      "total_gpu_ms": 102.6954253911972,
+      "mean_us_per_decode_step": 802.3080108687282,
+      "percent_of_decode_envelope": 11.758335590225467
+    },
+    {
+      "name": "conv_kernel",
+      "total_gpu_ms": 5.9744959329254925,
+      "mean_us_per_decode_step": 46.67574947598041,
+      "percent_of_decode_envelope": 0.6840628771356819
+    },
+    {
+      "name": "conv_out_proj",
+      "total_gpu_ms": 40.99523196928203,
+      "mean_us_per_decode_step": 320.27524976001587,
+      "percent_of_decode_envelope": 4.693838048362344
+    },
+    {
+      "name": "attn_qkv_proj",
+      "total_gpu_ms": 43.181664042174816,
+      "mean_us_per_decode_step": 337.35675032949075,
+      "percent_of_decode_envelope": 4.944178333339725
+    },
+    {
+      "name": "attn_postprocess",
+      "total_gpu_ms": 6.102847971720621,
+      "mean_us_per_decode_step": 47.67849977906735,
+      "percent_of_decode_envelope": 0.6987588223551866
+    },
+    {
+      "name": "attn_xqa",
+      "total_gpu_ms": 8.54448004020378,
+      "mean_us_per_decode_step": 66.75375031409203,
+      "percent_of_decode_envelope": 0.9783187846389814
+    },
+    {
+      "name": "attn_out_proj",
+      "total_gpu_ms": 29.19536005333066,
+      "mean_us_per_decode_step": 228.08875041664578,
+      "percent_of_decode_envelope": 3.3427861063609816
+    },
+    {
+      "name": "residual_norm",
+      "total_gpu_ms": 34.55753580434248,
+      "mean_us_per_decode_step": 269.9807484714256,
+      "percent_of_decode_envelope": 3.9567400554681513
+    },
+    {
+      "name": "lm_head",
+      "total_gpu_ms": 48.57926428318024,
+      "mean_us_per_decode_step": 379.5255022123456,
+      "percent_of_decode_envelope": 5.562188286303646
+    },
+    {
+      "name": "sampling",
+      "total_gpu_ms": 23.191168025135994,
+      "mean_us_per_decode_step": 181.18100019637495,
+      "percent_of_decode_envelope": 2.6553231103537516
+    }
+  ],
+  "aggregates": [
+    {
+      "name": "attention_total",
+      "total_gpu_ms": 87.02435210742988,
+      "mean_us_per_decode_step": 679.8777508392959,
+      "percent_of_decode_envelope": 9.964042046694875
+    },
+    {
+      "name": "conv_total",
+      "total_gpu_ms": 149.66515329340473,
+      "mean_us_per_decode_step": 1169.2590101047244,
+      "percent_of_decode_envelope": 17.136236515723493
+    },
+    {
+      "name": "lm_head",
+      "total_gpu_ms": 48.57926428318024,
+      "mean_us_per_decode_step": 379.5255022123456,
+      "percent_of_decode_envelope": 5.562188286303646
+    },
+    {
+      "name": "mlp_total",
+      "total_gpu_ms": 491.80502340197563,
+      "mean_us_per_decode_step": 3842.2267453279346,
+      "percent_of_decode_envelope": 56.31028342392754
+    },
+    {
+      "name": "residual_norm",
+      "total_gpu_ms": 34.55753580434248,
+      "mean_us_per_decode_step": 269.9807484714256,
+      "percent_of_decode_envelope": 3.9567400554681513
+    },
+    {
+      "name": "sampling",
+      "total_gpu_ms": 23.191168025135994,
+      "mean_us_per_decode_step": 181.18100019637495,
+      "percent_of_decode_envelope": 2.6553231103537516
+    }
+  ]
+}

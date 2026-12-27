@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use half::bf16;
@@ -25,10 +28,13 @@ use super::{
 
 mod cache;
 mod decode_executor;
+mod gptq_calibration;
 mod operator_dispatch;
 mod prefill_executor;
 mod prefix_cache;
 mod weights;
+
+pub use gptq_calibration::{GptqCalibrationConfig, GptqCalibrationSummary};
 
 pub(crate) use cache::RaggedBatchInput;
 pub use cache::{BatchModelCache, ModelCache, SpeculativeCheckpoint};
@@ -86,6 +92,7 @@ pub struct Lfm2Model {
     decode_fp8_enabled: bool,
     fp8_generation: u64,
     w4_enabled: bool,
+    w4_sm120: bool,
     w4_compressed_residency: bool,
     w4_generation: u64,
     fused_rms_fp8_enabled: bool,
@@ -173,6 +180,7 @@ impl Lfm2Model {
             decode_fp8_enabled: false,
             fp8_generation: 0,
             w4_enabled: false,
+            w4_sm120: runtime.kernels().int4_linear().sm120,
             w4_compressed_residency: false,
             w4_generation: 0,
             fused_rms_fp8_enabled: std::env::var("LFM25_FUSED_RMS_FP8")
@@ -204,12 +212,92 @@ impl Lfm2Model {
         self.w4_compressed_residency
     }
 
+    /// Computes the exact active W4A16 parameter fraction and M=1 traffic ratio
+    /// for hardware-aware scheduler cost modeling (Campaign VII M53).
+    pub(crate) fn w4_cost_profile(&self) -> crate::precision::W4CostProfile {
+        if !self.w4_enabled || !self.w4_sm120 {
+            return crate::precision::W4CostProfile::disabled();
+        }
+        let mut total_params = 0usize;
+        let mut w4_params = 0usize;
+        let mut active_bytes = 0usize;
+        let mut account = |w: &LinearWeight| {
+            let params = w.n.saturating_mul(w.k);
+            total_params = total_params.saturating_add(params);
+            if let Some(w4) = w.w4_asym.as_ref() {
+                w4_params = w4_params.saturating_add(params);
+                active_bytes = active_bytes.saturating_add(w4.resident_bytes());
+            } else if w.decode_fp8.is_some() {
+                active_bytes = active_bytes.saturating_add(params);
+            } else {
+                active_bytes = active_bytes.saturating_add(params.saturating_mul(2));
+            }
+        };
+        for layer in &self.weights.layers {
+            account(&layer.feed_forward.gate_up);
+            account(&layer.feed_forward.down);
+            match &layer.operator {
+                OperatorWeights::Conv(c) => {
+                    account(&c.input);
+                    account(&c.output);
+                }
+                OperatorWeights::Attention(a) => {
+                    account(&a.query);
+                    account(&a.key);
+                    account(&a.value);
+                    account(&a.output);
+                }
+            }
+        }
+        let lm_params = self.weights.embedding.numel();
+        total_params = total_params.saturating_add(lm_params);
+        if let Some(w4) = self.weights.lm_head_w4_asym.as_ref() {
+            w4_params = w4_params.saturating_add(lm_params);
+            active_bytes = active_bytes.saturating_add(w4.resident_bytes());
+        } else if self.weights.lm_head_decode_fp8.is_some() {
+            active_bytes = active_bytes.saturating_add(lm_params);
+        } else {
+            active_bytes = active_bytes.saturating_add(lm_params.saturating_mul(2));
+        }
+        const CAMPAIGN_V_FP8_M1_BYTES: f64 = 1_820_330_000.0;
+        crate::precision::W4CostProfile {
+            param_fraction: if total_params > 0 {
+                w4_params as f64 / total_params as f64
+            } else {
+                0.0
+            },
+            decode_traffic_ratio: active_bytes as f64 / CAMPAIGN_V_FP8_M1_BYTES,
+            compressed_prefill: self.uses_compressed_w4_residency(),
+        }
+    }
+
+    /// Reserve dequantization scratch if any serving step can select the fallback.
+    pub(crate) fn w4_compressed_requires_dequant_scratch(
+        &self,
+        maximum_batch_tokens: usize,
+    ) -> bool {
+        if !self.w4_compressed_residency {
+            return false;
+        }
+        if !self.w4_sm120 {
+            return maximum_batch_tokens > self.precision_policy.w4_dequant_prefill_threshold;
+        }
+        let k_aligned = self.config.hidden_size.is_multiple_of(64)
+            && self.config.effective_intermediate_size().is_multiple_of(64);
+        let fused_max_m = self
+            .precision_policy
+            .w4_dequant_prefill_threshold
+            .max(crate::precision::DEFAULT_W4_COMPRESSED_FUSED_MAX_M);
+        !(k_aligned && maximum_batch_tokens <= fused_max_m)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn set_w4_dequant_prefill_threshold(&mut self, threshold: usize) {
         self.precision_policy.w4_dequant_prefill_threshold = threshold;
         self.w4_generation = self.w4_generation.wrapping_add(1);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn install_w4_policy(
         &mut self,
         runtime: &CudaRuntime,
@@ -218,6 +306,25 @@ impl Lfm2Model {
         residency_mode: W4ResidencyMode,
         require_fp8_v2_provenance: bool,
     ) -> Result<W4InstallSummary> {
+        self.install_w4_policy_with_artifact(
+            runtime,
+            w4_policy,
+            fp8_policy_opt,
+            residency_mode,
+            require_fp8_v2_provenance,
+            None,
+        )
+    }
+
+    pub(crate) fn install_w4_policy_with_artifact(
+        &mut self,
+        runtime: &CudaRuntime,
+        w4_policy: &W4CompressionPolicy,
+        fp8_policy_opt: Option<&Fp8PrecisionPolicy>,
+        residency_mode: W4ResidencyMode,
+        require_fp8_v2_provenance: bool,
+        artifact_override: Option<&Path>,
+    ) -> Result<W4InstallSummary> {
         let valid_sites = self.config.valid_fp8_site_names();
         w4_policy.validate(
             &valid_sites,
@@ -225,6 +332,39 @@ impl Lfm2Model {
             self.config_sha256.as_deref(),
             self.tokenizer_sha256.as_deref(),
         )?;
+        ensure!(
+            !self.w4_compressed_residency,
+            "reload BF16 weights before replacing a compressed policy"
+        );
+        let artifact_path_buf = artifact_override
+            .map(Path::to_path_buf)
+            .or_else(|| w4_policy.weights_artifact.as_ref().map(PathBuf::from));
+        let precalibrated_artifact = if let Some(ref path) = artifact_path_buf {
+            ensure!(
+                w4_policy.uses_gptq_recipe(),
+                "only GPTQ policies can use pre-calibrated weights"
+            );
+            let expected_sha = w4_policy
+                .weights_artifact_sha256
+                .as_deref()
+                .context("GPTQ installation requires weights_artifact_sha256")?;
+            let loaded =
+                crate::model::w4_artifact::W4WeightArtifact::load(path, Some(expected_sha))?;
+            loaded.validate_policy(w4_policy, &self.config)?;
+            loaded.validate_provenance(
+                Some(&self.model_sha256),
+                self.config_sha256.as_deref(),
+                self.tokenizer_sha256.as_deref(),
+            )?;
+            Some(loaded)
+        } else {
+            ensure!(
+                !w4_policy.uses_gptq_recipe(),
+                "W4 GPTQ policy '{}' requires a pre-calibrated .w4bin artifact (set weights_artifact in policy JSON or pass --w4-weights <PATH>)",
+                w4_policy.name
+            );
+            None
+        };
         let need_fp8 = w4_policy.count_fp8_sites();
         if need_fp8 > 0 {
             ensure!(
@@ -234,6 +374,13 @@ impl Lfm2Model {
             );
         }
 
+        if !self.w4_sm120 {
+            self.precision_policy.w4_dequant_prefill_threshold = 32;
+        }
+        // Disable the previous decode policy before touching any of its banks.
+        self.w4_enabled = false;
+        self.decode_fp8_enabled = false;
+        self.precision_policy.decode = DomainPrecisionConfig::bf16_reference();
         // Invalidate any cached CUDA Graphs before mutating weights.
         self.w4_generation = self.w4_generation.wrapping_add(1);
 
@@ -267,22 +414,7 @@ impl Lfm2Model {
         } else {
             // Clear any previously installed decode FP8 weights on 0-FP8 W4 policies.
             self.weights.lm_head_decode_fp8 = None;
-            for layer in &mut self.weights.layers {
-                layer.feed_forward.gate_up.decode_fp8 = None;
-                layer.feed_forward.down.decode_fp8 = None;
-                match &mut layer.operator {
-                    OperatorWeights::Conv(c) => {
-                        c.input.decode_fp8 = None;
-                        c.output.decode_fp8 = None;
-                    }
-                    OperatorWeights::Attention(a) => {
-                        a.query.decode_fp8 = None;
-                        a.key.decode_fp8 = None;
-                        a.value.decode_fp8 = None;
-                        a.output.decode_fp8 = None;
-                    }
-                }
-            }
+            self.weights.for_each_body_linear(|w| w.decode_fp8 = None);
         }
 
         let drop_bf16 = residency_mode == W4ResidencyMode::CompressedDeployment;
@@ -290,51 +422,99 @@ impl Lfm2Model {
         let mut enabled_w4 = 0usize;
         let mut dropped_bf16_bytes = 0usize;
 
-        for (layer_idx, layer) in self.weights.layers.iter_mut().enumerate() {
-            let mut apply = |site_name: String, weight: &mut LinearWeight| -> Result<()> {
-                let g = w4_policy
-                    .site_assignments
-                    .get(&site_name)
-                    .copied()
-                    .and_then(W4SitePrecision::w4_group_size);
-                let (cnt, dropped) =
-                    install_linear_w4_asym(runtime, weight, g, use_mse_clip, drop_bf16)?;
-                enabled_w4 += cnt;
-                dropped_bf16_bytes = dropped_bf16_bytes.saturating_add(dropped);
-                Ok(())
-            };
-            apply(
-                format!("layers.{layer_idx}.mlp.gate_up"),
-                &mut layer.feed_forward.gate_up,
-            )?;
-            apply(
-                format!("layers.{layer_idx}.mlp.down"),
-                &mut layer.feed_forward.down,
-            )?;
-            match &mut layer.operator {
-                OperatorWeights::Conv(c) => {
-                    apply(format!("layers.{layer_idx}.conv.input"), &mut c.input)?;
-                    apply(format!("layers.{layer_idx}.conv.output"), &mut c.output)?;
-                }
-                OperatorWeights::Attention(a) => {
-                    apply(format!("layers.{layer_idx}.attention.query"), &mut a.query)?;
-                    apply(format!("layers.{layer_idx}.attention.key"), &mut a.key)?;
-                    apply(format!("layers.{layer_idx}.attention.value"), &mut a.value)?;
-                    apply(
-                        format!("layers.{layer_idx}.attention.output"),
-                        &mut a.output,
-                    )?;
+        let upload_result: Result<()> = (|| {
+            for (layer_idx, layer) in self.weights.layers.iter_mut().enumerate() {
+                let mut apply = |site_name: String, weight: &mut LinearWeight| -> Result<()> {
+                    let g = w4_policy
+                        .site_assignments
+                        .get(&site_name)
+                        .copied()
+                        .and_then(W4SitePrecision::w4_group_size);
+                    let pre = if g.is_some() {
+                        if let Some(art) = precalibrated_artifact.as_ref() {
+                            Some(art.sites.get(&site_name).with_context(|| {
+                                format!(
+                                    "W4 artifact is missing calibrated weights for site '{site_name}'"
+                                )
+                            })?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    enabled_w4 += install_linear_w4_asym(runtime, weight, g, use_mse_clip, pre)?;
+                    Ok(())
+                };
+                apply(
+                    format!("layers.{layer_idx}.mlp.gate_up"),
+                    &mut layer.feed_forward.gate_up,
+                )?;
+                apply(
+                    format!("layers.{layer_idx}.mlp.down"),
+                    &mut layer.feed_forward.down,
+                )?;
+                match &mut layer.operator {
+                    OperatorWeights::Conv(c) => {
+                        apply(format!("layers.{layer_idx}.conv.input"), &mut c.input)?;
+                        apply(format!("layers.{layer_idx}.conv.output"), &mut c.output)?;
+                    }
+                    OperatorWeights::Attention(a) => {
+                        apply(format!("layers.{layer_idx}.attention.query"), &mut a.query)?;
+                        apply(format!("layers.{layer_idx}.attention.key"), &mut a.key)?;
+                        apply(format!("layers.{layer_idx}.attention.value"), &mut a.value)?;
+                        apply(
+                            format!("layers.{layer_idx}.attention.output"),
+                            &mut a.output,
+                        )?;
+                    }
                 }
             }
+            let lm_g = w4_policy
+                .site_assignments
+                .get("lm_head")
+                .copied()
+                .and_then(W4SitePrecision::w4_group_size);
+            let lm_pre =
+                if lm_g.is_some() {
+                    if let Some(art) = precalibrated_artifact.as_ref() {
+                        Some(art.sites.get("lm_head").context(
+                            "W4 artifact is missing calibrated weights for site 'lm_head'",
+                        )?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            enabled_w4 +=
+                install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip, lm_pre)?;
+            runtime.synchronize()?;
+            Ok(())
+        })();
+        if let Err(err) = upload_result {
+            // Roll back any partially uploaded W4/decode-FP8 tensors so a failed
+            // install leaves zero leaked VRAM and a clean BF16 reference model.
+            self.weights.lm_head_w4_asym = None;
+            self.weights.lm_head_decode_fp8 = None;
+            self.weights.for_each_body_linear(|w| {
+                w.w4_asym = None;
+                w.decode_fp8 = None;
+            });
+            return Err(err);
         }
-        let lm_g = w4_policy
-            .site_assignments
-            .get("lm_head")
-            .copied()
-            .and_then(W4SitePrecision::w4_group_size);
-        enabled_w4 += install_lm_head_w4_asym(runtime, &mut self.weights, lm_g, use_mse_clip)?;
-        runtime.synchronize()?;
 
+        // Only discard source tensors after every upload has completed. An error
+        // during installation must leave the BF16 reference fully executable.
+        if drop_bf16 {
+            self.weights.for_each_body_linear(|w| {
+                if w.w4_asym.is_some()
+                    && let Some(source) = w.bf16.take()
+                {
+                    dropped_bf16_bytes += source.numel() * std::mem::size_of::<bf16>();
+                }
+            });
+        }
         self.w4_enabled = enabled_w4 > 0;
         self.w4_compressed_residency = enabled_w4 > 0 && drop_bf16;
         self.w4_generation = self.w4_generation.wrapping_add(1);
@@ -416,6 +596,10 @@ impl Lfm2Model {
         policy: &Fp8PrecisionPolicy,
         require_v2_provenance: bool,
     ) -> Result<usize> {
+        ensure!(
+            !self.w4_enabled,
+            "reload BF16 weights before replacing W4 with FP8"
+        );
         let enabled = self.install_fp8_policy_for_bank(
             runtime,
             policy,
@@ -2210,6 +2394,12 @@ mod m43_m44_runtime_and_adaptive_tests;
 mod m45_heldout_quality_tests;
 #[cfg(test)]
 mod m47_acceptance_tests;
+#[cfg(test)]
+mod m54_m55_gptq_tests;
+#[cfg(test)]
+mod m56_attention_kv_tests;
+#[cfg(test)]
+mod m57_execution_plan_tests;
 #[cfg(test)]
 mod numerical_audit_tests;
 #[cfg(test)]

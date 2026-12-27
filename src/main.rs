@@ -14,7 +14,7 @@ mod cli {
         path::PathBuf,
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Context as _, Result, bail, ensure};
 
     use lfm25_inference::{
         benchmark,
@@ -31,6 +31,10 @@ mod cli {
         prompt: Option<String>,
         serve: Option<String>,
         calibrate_fp8: Option<PathBuf>,
+        calibrate_w4: Option<PathBuf>,
+        w4_calibration_corpus: Option<PathBuf>,
+        w4_calibration_output: Option<PathBuf>,
+        w4_damp: f32,
         benchmark_fp8: Option<PathBuf>,
         benchmark_batched_fp8: Option<PathBuf>,
         benchmark_serving: Option<PathBuf>,
@@ -49,6 +53,7 @@ mod cli {
         fp8_policy: Option<PathBuf>,
         fp8_policy_auto: bool,
         w4_policy: Option<PathBuf>,
+        w4_weights: Option<PathBuf>,
         w4_residency: W4ResidencyMode,
         max_new_tokens: usize,
         device: usize,
@@ -76,6 +81,10 @@ mod cli {
             let mut prompt = None;
             let mut serve = None;
             let mut calibrate_fp8 = None;
+            let mut calibrate_w4 = None;
+            let mut w4_calibration_corpus = None;
+            let mut w4_calibration_output = None;
+            let mut w4_damp = 0.05;
             let mut benchmark_fp8 = None;
             let mut benchmark_batched_fp8 = None;
             let mut benchmark_serving = None;
@@ -97,6 +106,10 @@ mod cli {
                 .map(PathBuf::from);
             let mut disable_fp8_policy = false;
             let mut w4_policy = env::var("LFM25_W4_POLICY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from);
+            let mut w4_weights = env::var("LFM25_W4_WEIGHTS")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from);
@@ -143,6 +156,22 @@ mod cli {
                     "--calibrate-fp8" => {
                         calibrate_fp8 =
                             Some(PathBuf::from(next_value(&mut args, "--calibrate-fp8")?));
+                    }
+                    "--calibrate-w4" => {
+                        calibrate_w4 =
+                            Some(PathBuf::from(next_value(&mut args, "--calibrate-w4")?));
+                    }
+                    "--w4-calibration-corpus" => {
+                        w4_calibration_corpus = Some(PathBuf::from(next_value(
+                            &mut args,
+                            "--w4-calibration-corpus",
+                        )?));
+                    }
+                    "--w4-calibration-output" => {
+                        w4_calibration_output = Some(PathBuf::from(next_value(
+                            &mut args,
+                            "--w4-calibration-output",
+                        )?));
                     }
                     "--benchmark-fp8" => {
                         benchmark_fp8 =
@@ -268,6 +297,10 @@ mod cli {
                     "--w4-policy" => {
                         w4_policy = Some(PathBuf::from(next_value(&mut args, "--w4-policy")?));
                     }
+                    "--w4-damp" => w4_damp = next_value(&mut args, "--w4-damp")?.parse()?,
+                    "--w4-weights" => {
+                        w4_weights = Some(PathBuf::from(next_value(&mut args, "--w4-weights")?));
+                    }
                     "--w4-residency" => {
                         w4_residency =
                             W4ResidencyMode::parse(&next_value(&mut args, "--w4-residency")?)?;
@@ -357,6 +390,7 @@ mod cli {
             let modes = usize::from(prompt.is_some())
                 + usize::from(serve.is_some())
                 + usize::from(calibrate_fp8.is_some())
+                + usize::from(calibrate_w4.is_some())
                 + usize::from(benchmark_fp8.is_some())
                 + usize::from(benchmark_batched_fp8.is_some())
                 + usize::from(benchmark_serving.is_some())
@@ -374,6 +408,17 @@ mod cli {
             }
             if calibrate_fp8.is_some() && fp8_policy.is_some() {
                 bail!("calibration must use the BF16 reference path without --fp8-policy");
+            }
+            ensure!(
+                w4_weights.is_none() || w4_policy.is_some(),
+                "--w4-weights requires --w4-policy"
+            );
+            if calibrate_w4.is_some()
+                && (w4_calibration_corpus.is_none() || w4_calibration_output.is_none())
+            {
+                bail!(
+                    "--calibrate-w4 requires --w4-calibration-corpus and --w4-calibration-output"
+                );
             }
             if benchmark_fp8.is_some() && fp8_policy.is_some() {
                 bail!("--benchmark-fp8 already specifies the policy; do not also use --fp8-policy");
@@ -436,6 +481,10 @@ mod cli {
                 prompt,
                 serve,
                 calibrate_fp8,
+                calibrate_w4,
+                w4_calibration_corpus,
+                w4_calibration_output,
+                w4_damp,
                 benchmark_fp8,
                 benchmark_batched_fp8,
                 benchmark_serving,
@@ -454,6 +503,7 @@ mod cli {
                 fp8_policy,
                 fp8_policy_auto,
                 w4_policy,
+                w4_weights,
                 w4_residency,
                 max_new_tokens,
                 device,
@@ -498,7 +548,7 @@ mod cli {
     }
 
     fn usage() -> &'static str {
-        "Usage:\n  llm-inference --prompt TEXT [OPTIONS]\n  llm-inference --serve ADDRESS --hardware-profile PATH [OPTIONS]\n  llm-inference --calibrate-fp8 CORPUS --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --evaluate-fp8 POLICY --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --benchmark-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-batched-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-serving OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-hardware OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-load OUTPUT.json --hardware-profile PATH [OPTIONS]\n\nOptions:\n  --model PATH\n  --max-new-tokens N\n  --speculative-draft N\n  --fused-rms-fp8\n  --no-fused-rms-fp8\n  --fused-swiglu-fp8\n  --no-fused-swiglu-fp8\n  --metadata-scratch\n  --no-metadata-scratch\n  --device N\n  --page-size 16|32\n  --kv-fp8 / --kv-bf16\n  --prefill-precision bf16|fp8-frontier|mxfp8-mlp|mxfp8-all\n  --w4-policy PATH\n  --w4-residency compressed|retain-bf16\n  --hardware-profile PATH\n  --fp8-policy PATH\n  --no-fp8-policy / --bf16\n  --benchmark-output PATH\n  --benchmark-pairs 20..30\n  --evaluation-output PATH\n  --profile-decode coarse|detailed\n  --profile-warmup-steps N\n  --profile-steps N\n  --profile-output PATH\n  --temperature FLOAT\n  --top-k N\n  --repetition-penalty FLOAT\n  --seed N\n  --calibration-output PATH\n  --calibration-max-sequences N\n  --calibration-max-tokens N\n  --fp8-eval-corpus PATH\n  --fp8-eval-sequences N\n  --fp8-eval-max-tokens N"
+        "Usage:\n  llm-inference --prompt TEXT [OPTIONS]\n  llm-inference --serve ADDRESS --hardware-profile PATH [OPTIONS]\n  llm-inference --calibrate-fp8 CORPUS --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --evaluate-fp8 POLICY --fp8-eval-corpus CORPUS [OPTIONS]\n  llm-inference --benchmark-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-batched-fp8 POLICY [OPTIONS]\n  llm-inference --benchmark-serving OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-hardware OUTPUT.json [OPTIONS]\n  llm-inference --benchmark-load OUTPUT.json --hardware-profile PATH [OPTIONS]\n\nOptions:\n  --model PATH\n  --max-new-tokens N\n  --speculative-draft N\n  --fused-rms-fp8\n  --no-fused-rms-fp8\n  --fused-swiglu-fp8\n  --no-fused-swiglu-fp8\n  --metadata-scratch\n  --no-metadata-scratch\n  --device N\n  --page-size 16|32\n  --kv-fp8 / --kv-bf16\n  --prefill-precision bf16|fp8-frontier|mxfp8-mlp|mxfp8-all\n  --w4-policy PATH\n  --w4-weights PATH\n  --w4-residency compressed|retain-bf16\n  --calibrate-w4 POLICY_JSON --w4-calibration-corpus CORPUS_JSON --w4-calibration-output OUT.w4bin [--w4-damp FRACTION]\n  --hardware-profile PATH\n  --fp8-policy PATH\n  --no-fp8-policy / --bf16\n  --benchmark-output PATH\n  --benchmark-pairs 20..30\n  --evaluation-output PATH\n  --profile-decode coarse|detailed\n  --profile-warmup-steps N\n  --profile-steps N\n  --profile-output PATH\n  --temperature FLOAT\n  --top-k N\n  --repetition-penalty FLOAT\n  --seed N\n  --calibration-output PATH\n  --calibration-max-sequences N\n  --calibration-max-tokens N\n  --fp8-eval-corpus PATH\n  --fp8-eval-sequences N\n  --fp8-eval-max-tokens N"
     }
 
     pub(super) fn run() -> Result<()> {
@@ -518,12 +568,29 @@ mod cli {
                 metadata_scratch: args.metadata_scratch,
             },
         )?;
+        if let Some(cal_policy) = &args.calibrate_w4 {
+            let corpus_path = args.w4_calibration_corpus.as_ref().unwrap();
+            let out_path = args.w4_calibration_output.as_ref().unwrap();
+            let summary =
+                engine.calibrate_w4_gptq(cal_policy, corpus_path, out_path, args.w4_damp, 16)?;
+            eprintln!(
+                "calibrated W4 GPTQ artifact {} ({} sites, {} seqs / {} tokens, {:.2}s, sha256={})",
+                out_path.display(),
+                summary.sites_calibrated,
+                summary.calibration_sequences,
+                summary.calibration_tokens,
+                summary.elapsed_secs,
+                summary.artifact_sha256,
+            );
+            return Ok(());
+        }
         if let Some(w4_path) = &args.w4_policy {
-            let summary = engine.install_w4_policy(
+            let summary = engine.install_w4_policy_with_artifact(
                 w4_path,
                 args.fp8_policy.as_deref(),
                 args.w4_residency,
                 args.fp8_policy_auto,
+                args.w4_weights.as_deref(),
             )?;
             eprintln!(
                 "installed opt-in W4A16 policy '{}' [class={}, tier={}] ({} W4, {} FP8, {} BF16; residency={}, dropped_bf16={:.1} MiB, resident={:.1} MiB)",

@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 
-use crate::precision::PrefillPrecisionMode;
+use crate::precision::{PrefillPrecisionMode, W4CostProfile};
 
 use super::{HardwareCostModel, PrefillStepFeatures, RequestPhase, RequestSlotId, RequestSlots};
 
@@ -115,6 +115,7 @@ impl BatchPlan {
 
 pub struct Scheduler {
     config: SchedulerConfig,
+    pub(crate) w4_cost: W4CostProfile,
     cost: HardwareCostModel,
     plan: BatchPlan,
     prefill_order: Vec<(u64, RequestSlotId)>,
@@ -135,6 +136,7 @@ impl Scheduler {
         );
         Ok(Self {
             config,
+            w4_cost: W4CostProfile::disabled(),
             cost,
             plan: BatchPlan::with_capacity(capacity.saturating_add(1)),
             prefill_order: Vec::with_capacity(capacity),
@@ -281,10 +283,11 @@ impl Scheduler {
         let decode_ms = if self.plan.decode_count == 0 {
             0.0
         } else {
-            self.cost.predict_decode_ms(
+            self.cost.predict_decode_ms_with_w4(
                 self.plan.decode_count,
                 effective_context,
                 self.config.fp8_decode,
+                self.w4_cost,
             ) * self.regime_scales[regime as usize]
         };
         self.plan.predicted_ms = decode_ms;
@@ -342,10 +345,11 @@ impl Scheduler {
                     .saturating_add(1);
                 let projected_context = singleton_context.max(request.prefilled.saturating_add(1));
                 let projected_regime = DecodeRegime::classify(projected_count, projected_context);
-                let projected_ms = self.cost.predict_decode_ms(
+                let projected_ms = self.cost.predict_decode_ms_with_w4(
                     projected_count,
                     projected_context,
                     self.config.fp8_decode,
+                    self.w4_cost,
                 ) * self.regime_scales[projected_regime as usize];
                 if projected_ms >= self.config.step_budget_ms
                     || projected_ms * 1000.0 >= self.config.tpot_slo_us as f64
@@ -433,7 +437,11 @@ impl Scheduler {
                 emits_logits: cur_emits || cand_emits,
                 precision: self.config.prefill_precision,
             };
-            (self.cost.predict_prefill_step_ms(&features) * prefill_scale).max(decode_ms)
+            (self
+                .cost
+                .predict_prefill_step_ms_with_w4(&features, self.w4_cost)
+                * prefill_scale)
+                .max(decode_ms)
         };
 
         for &(_, slot) in &self.prefill_order {

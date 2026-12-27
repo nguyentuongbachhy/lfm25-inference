@@ -753,6 +753,425 @@ __device__ __forceinline__ void w4_wmma_gemm_core(
     }
 }
 
+// ============================================================================
+// Engine 1b (Campaign VII M51): Spill-free single-unpack factored GEMV (M=1..4)
+// Factors (scale, zero) outside the 32-weight inner loop:
+//   sum_j x_j * (q_j * s + z) = s * sum_j(x_j * q_j) + z * sum_j(x_j)
+// Eliminates 32 FMAs per 32 weights and eliminates M=2 local-memory spills.
+// ============================================================================
+template <int M_TILE, int WARPS_PER_BLOCK>
+__device__ __forceinline__ void w4_asym_gemv_factored_core(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ w_packed,
+    const __half2* __restrict__ asym_sz,
+    __nv_bfloat16* __restrict__ out,
+    int m_total,
+    int n_total,
+    int k_total,
+    int group_shift
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row_n = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    const int m_base = blockIdx.y * M_TILE;
+    if (row_n >= n_total) {
+        return;
+    }
+
+    float acc[M_TILE];
+    #pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        acc[mi] = 0.0f;
+    }
+
+    const int k_words = k_total >> 3;
+    const int groups_per_row = k_total >> group_shift;
+    const uint32_t* w_row = w_packed + static_cast<size_t>(row_n) * k_words;
+    const __half2* sz_row = asym_sz + static_cast<size_t>(row_n) * groups_per_row;
+
+    for (int k_base = 0; k_base < k_total; k_base += 1024) {
+        const int k_lane = k_base + (lane << 5);
+        if (k_lane < k_total) {
+            const uint4 w4 = __ldg(reinterpret_cast<const uint4*>(w_row + (k_lane >> 3)));
+            const float2 sz = __half22float2(__ldg(&sz_row[k_lane >> group_shift]));
+            const uint32_t words[4] = { w4.x, w4.y, w4.z, w4.w };
+
+            float q_dot[M_TILE];
+            float x_sum[M_TILE];
+            #pragma unroll
+            for (int mi = 0; mi < M_TILE; ++mi) {
+                q_dot[mi] = 0.0f;
+                x_sum[mi] = 0.0f;
+            }
+
+            #pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                const uint32_t p = words[wi];
+                const float q0 = unpack_u4_to_f32(p & 0xFU);
+                const float q1 = unpack_u4_to_f32((p >> 4) & 0xFU);
+                const float q2 = unpack_u4_to_f32((p >> 8) & 0xFU);
+                const float q3 = unpack_u4_to_f32((p >> 12) & 0xFU);
+                const float q4 = unpack_u4_to_f32((p >> 16) & 0xFU);
+                const float q5 = unpack_u4_to_f32((p >> 20) & 0xFU);
+                const float q6 = unpack_u4_to_f32((p >> 24) & 0xFU);
+                const float q7 = unpack_u4_to_f32((p >> 28) & 0xFU);
+                const int k_off = k_lane + (wi << 3);
+
+                #pragma unroll
+                for (int mi = 0; mi < M_TILE; ++mi) {
+                    const int gm = m_base + mi;
+                    if (gm < m_total) {
+                        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
+                            x + static_cast<size_t>(gm) * k_total + k_off
+                        ));
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                        x_sum[mi] += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
+                        q_dot[mi] = fmaf(f0.x, q0, q_dot[mi]);
+                        q_dot[mi] = fmaf(f0.y, q1, q_dot[mi]);
+                        q_dot[mi] = fmaf(f1.x, q2, q_dot[mi]);
+                        q_dot[mi] = fmaf(f1.y, q3, q_dot[mi]);
+                        q_dot[mi] = fmaf(f2.x, q4, q_dot[mi]);
+                        q_dot[mi] = fmaf(f2.y, q5, q_dot[mi]);
+                        q_dot[mi] = fmaf(f3.x, q6, q_dot[mi]);
+                        q_dot[mi] = fmaf(f3.y, q7, q_dot[mi]);
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int mi = 0; mi < M_TILE; ++mi) {
+                acc[mi] = fmaf(q_dot[mi], sz.x, fmaf(x_sum[mi], sz.y, acc[mi]));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        const int gm = m_base + mi;
+        if (gm < m_total) {
+            float sum = acc[mi];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_down_sync(0xffffffffU, sum, offset);
+            }
+            if (lane == 0) {
+                out[static_cast<size_t>(gm) * n_total + row_n] = __float2bfloat16(sum);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Engine 3 (Campaign VII M51-M52): SM120 Native mma.sync.m16n8k16 + 3-Stage
+// 100%-Async cp.async Pipeline + In-Register Exact-FP16 Dequantization.
+//
+// Features:
+//   - 100% asynchronous cp.async staging for X (16B), packed W4 (16B), and
+//     FP16 (scale, zero) metadata (8B for g=32, 4B for g>=64).
+//   - Zero unpacked weight traffic to shared memory (4x less SMEM than BF16).
+//   - XOR-swizzled s_x for bank-conflict-free ldmatrix.x4.
+//   - Exact FP16-precision vectorized nibble unpacking via 0x6400 magic +
+//     __hsub2 + __hfma2 -> packed bf16x2 directly into MMA B operand registers.
+//   - Single __syncthreads() per BK=64 tile and direct register epilogue.
+//   - Requires K % 64 == 0 and group_size in {32, 64, 128} (verified by launcher).
+// ============================================================================
+
+__device__ __forceinline__ void w4_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    if (pred) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    } else {
+        *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0U, 0U, 0U, 0U);
+    }
+}
+
+__device__ __forceinline__ void w4_cp_async_ca_8(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    if (pred) {
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    } else {
+        *reinterpret_cast<uint2*>(smem_ptr) = make_uint2(0U, 0U);
+    }
+}
+
+__device__ __forceinline__ void w4_cp_async_ca_4(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    if (pred) {
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    } else {
+        *reinterpret_cast<uint32_t*>(smem_ptr) = 0U;
+    }
+}
+
+__device__ __forceinline__ void w4_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void w4_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
+__device__ __forceinline__ void w4_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
+) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr)
+    );
+}
+
+__device__ __forceinline__ void w4_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3)
+    );
+}
+
+__device__ __forceinline__ uint32_t w4_dequant_u4_pair_fp16_to_bf16x2(
+    uint32_t word, uint32_t byte_shift, __half2 scale_h2, __half2 zero_h2
+) {
+    uint32_t bp = (word >> byte_shift) & 0xFFU;
+    uint32_t biased = ((bp & 0x0FU) | ((bp & 0xF0U) << 12)) | 0x64006400U;
+    uint32_t c1024 = 0x64006400U;
+    __half2 q2 = __hsub2(
+        *reinterpret_cast<const __half2*>(&biased),
+        *reinterpret_cast<const __half2*>(&c1024)
+    );
+    __half2 w2 = __hfma2(q2, scale_h2, zero_h2);
+    float2 wf = __half22float2(w2);
+    __nv_bfloat162 bf = __float22bfloat162_rn(wf);
+    return *reinterpret_cast<const uint32_t*>(&bf);
+}
+
+template <int BM, int BN, int WARPS_M, int WARPS_N, int STAGES>
+__device__ __forceinline__ void w4_asym_mma_sm120_core(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ w_packed,
+    const __half2* __restrict__ asym_sz,
+    __nv_bfloat16* __restrict__ out,
+    int m_total,
+    int n_total,
+    int k_total,
+    int group_shift
+) {
+    constexpr int BK = 64;
+    constexpr int BK_WORDS = BK / 8;         // 8 uint32 words = 32 bytes
+    constexpr int BK_VECS = BK / 8;          // 8 uint4 (16B) chunks
+    constexpr int NUM_WARPS = WARPS_M * WARPS_N;
+    constexpr int THREADS = NUM_WARPS * 32;
+    constexpr int WM = BM / WARPS_M;
+    constexpr int WN = BN / WARPS_N;
+    constexpr int WM_TILES = WM / 16;
+    constexpr int WN_TILES = WN / 8;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = warp_id / WARPS_N;
+    const int warp_n = warp_id % WARPS_N;
+
+    const int n_block = blockIdx.x * BN;
+    const int m_block = blockIdx.y * BM;
+    const int num_tiles = k_total / BK;
+    if (num_tiles <= 0) {
+        return;
+    }
+
+    __shared__ __align__(16) __nv_bfloat16 s_x[STAGES][BM][BK];
+    __shared__ __align__(16) uint32_t s_w[STAGES][BN][BK_WORDS];
+    __shared__ __align__(16) __half2 s_sz[STAGES][BN][2];
+
+    float c_acc[WM_TILES][WN_TILES][4];
+    #pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            c_acc[mi][ni][0] = 0.0f;
+            c_acc[mi][ni][1] = 0.0f;
+            c_acc[mi][ni][2] = 0.0f;
+            c_acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const int k_words_total = k_total >> 3;
+    const int groups_per_row = k_total >> group_shift;
+    const bool is_g32 = (group_shift == 5);
+
+    auto issue_stage = [&](int st, int k_tile) {
+        const int k_base = k_tile * BK;
+        constexpr int X_TOTAL_VECS = BM * BK_VECS;
+        #pragma unroll
+        for (int idx = tid; idx < X_TOTAL_VECS; idx += THREADS) {
+            const int r = idx >> 3;
+            const int c = idx & 7;
+            const int c_swz = c ^ (r & 7);
+            const int gm = m_block + r;
+            const int gk = k_base + (c << 3);
+            w4_cp_async_cg_16(
+                &s_x[st][r][c_swz << 3],
+                x + static_cast<size_t>(gm) * k_total + gk,
+                gm < m_total
+            );
+        }
+        constexpr int W_TOTAL_VECS = BN * 2;
+        #pragma unroll
+        for (int idx = tid; idx < W_TOTAL_VECS; idx += THREADS) {
+            const int r = idx >> 1;
+            const int c = idx & 1;
+            const int gn = n_block + r;
+            const int gk_word = (k_base >> 3) + (c << 2);
+            w4_cp_async_cg_16(
+                &s_w[st][r][c << 2],
+                w_packed + static_cast<size_t>(gn) * k_words_total + gk_word,
+                gn < n_total
+            );
+        }
+        if (is_g32) {
+            #pragma unroll
+            for (int r = tid; r < BN; r += THREADS) {
+                const int gn = n_block + r;
+                const int g_idx = k_base >> 5;
+                w4_cp_async_ca_8(
+                    &s_sz[st][r][0],
+                    &asym_sz[static_cast<size_t>(gn) * groups_per_row + g_idx],
+                    gn < n_total
+                );
+            }
+        } else {
+            #pragma unroll
+            for (int r = tid; r < BN; r += THREADS) {
+                const int gn = n_block + r;
+                const int g_idx = k_base >> group_shift;
+                w4_cp_async_ca_4(
+                    &s_sz[st][r][0],
+                    &asym_sz[static_cast<size_t>(gn) * groups_per_row + g_idx],
+                    gn < n_total
+                );
+            }
+        }
+        w4_cp_async_commit();
+    };
+
+    const int preload = min(STAGES - 1, num_tiles);
+    for (int s = 0; s < preload; ++s) {
+        issue_stage(s, s);
+    }
+    if (preload >= STAGES - 1) {
+        w4_cp_async_wait<STAGES - 2>();
+    } else {
+        w4_cp_async_wait<0>();
+    }
+    __syncthreads();
+
+    const int g_id = lane >> 2;
+    const int t_in_g = lane & 3;
+    const uint32_t byte_shift = static_cast<uint32_t>(t_in_g << 3);
+    const int ldm_row_off = lane & 15;
+    const int ldm_col_bit = (lane >> 4) & 1;
+
+    for (int t = 0; t < num_tiles; ++t) {
+        const int cur_st = t % STAGES;
+        const int next_t = t + STAGES - 1;
+
+        #pragma unroll
+        for (int g_sub = 0; g_sub < 2; ++g_sub) {
+            uint32_t a0[WM_TILES][4];
+            uint32_t a1[WM_TILES][4];
+            #pragma unroll
+            for (int mi = 0; mi < WM_TILES; ++mi) {
+                const int r_ldm = warp_m * WM + mi * 16 + ldm_row_off;
+                const int c0 = ((g_sub << 2) + ldm_col_bit) ^ (r_ldm & 7);
+                const int c1 = ((g_sub << 2) + 2 + ldm_col_bit) ^ (r_ldm & 7);
+                w4_ldmatrix_x4(a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3], &s_x[cur_st][r_ldm][c0 << 3]);
+                w4_ldmatrix_x4(a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3], &s_x[cur_st][r_ldm][c1 << 3]);
+            }
+
+            const int sz_slot = is_g32 ? g_sub : 0;
+            #pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int w_r = warp_n * WN + ni * 8 + g_id;
+                const uint4 w4 = *reinterpret_cast<const uint4*>(&s_w[cur_st][w_r][g_sub << 2]);
+                const __half2 sz_raw = s_sz[cur_st][w_r][sz_slot];
+                const __half2 s_h2 = __low2half2(sz_raw);
+                const __half2 z_h2 = __high2half2(sz_raw);
+                const uint32_t b00 = w4_dequant_u4_pair_fp16_to_bf16x2(w4.x, byte_shift, s_h2, z_h2);
+                const uint32_t b01 = w4_dequant_u4_pair_fp16_to_bf16x2(w4.y, byte_shift, s_h2, z_h2);
+                const uint32_t b10 = w4_dequant_u4_pair_fp16_to_bf16x2(w4.z, byte_shift, s_h2, z_h2);
+                const uint32_t b11 = w4_dequant_u4_pair_fp16_to_bf16x2(w4.w, byte_shift, s_h2, z_h2);
+
+                #pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    w4_mma_m16n8k16_bf16(
+                        c_acc[mi][ni][0], c_acc[mi][ni][1], c_acc[mi][ni][2], c_acc[mi][ni][3],
+                        a0[mi][0], a0[mi][1], a0[mi][2], a0[mi][3],
+                        b00, b01,
+                        c_acc[mi][ni][0], c_acc[mi][ni][1], c_acc[mi][ni][2], c_acc[mi][ni][3]
+                    );
+                    w4_mma_m16n8k16_bf16(
+                        c_acc[mi][ni][0], c_acc[mi][ni][1], c_acc[mi][ni][2], c_acc[mi][ni][3],
+                        a1[mi][0], a1[mi][1], a1[mi][2], a1[mi][3],
+                        b10, b11,
+                        c_acc[mi][ni][0], c_acc[mi][ni][1], c_acc[mi][ni][2], c_acc[mi][ni][3]
+                    );
+                }
+            }
+        }
+
+        if (next_t < num_tiles) {
+            issue_stage(next_t % STAGES, next_t);
+            w4_cp_async_wait<STAGES - 2>();
+        } else {
+            w4_cp_async_wait<0>();
+        }
+        __syncthreads();
+    }
+
+    const bool even_n = ((n_total & 1) == 0);
+    #pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+        const int gm0 = m_block + warp_m * WM + mi * 16 + g_id;
+        const int gm1 = gm0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            const int gn0 = n_block + warp_n * WN + ni * 8 + (t_in_g << 1);
+            if (even_n && gn0 + 1 < n_total) {
+                if (gm0 < m_total) {
+                    *reinterpret_cast<__nv_bfloat162*>(&out[static_cast<size_t>(gm0) * n_total + gn0]) =
+                        __float22bfloat162_rn(make_float2(c_acc[mi][ni][0], c_acc[mi][ni][1]));
+                }
+                if (gm1 < m_total) {
+                    *reinterpret_cast<__nv_bfloat162*>(&out[static_cast<size_t>(gm1) * n_total + gn0]) =
+                        __float22bfloat162_rn(make_float2(c_acc[mi][ni][2], c_acc[mi][ni][3]));
+                }
+            } else {
+                if (gm0 < m_total) {
+                    if (gn0 < n_total) out[static_cast<size_t>(gm0) * n_total + gn0] = __float2bfloat16(c_acc[mi][ni][0]);
+                    if (gn0 + 1 < n_total) out[static_cast<size_t>(gm0) * n_total + gn0 + 1] = __float2bfloat16(c_acc[mi][ni][1]);
+                }
+                if (gm1 < m_total) {
+                    if (gn0 < n_total) out[static_cast<size_t>(gm1) * n_total + gn0] = __float2bfloat16(c_acc[mi][ni][2]);
+                    if (gn0 + 1 < n_total) out[static_cast<size_t>(gm1) * n_total + gn0 + 1] = __float2bfloat16(c_acc[mi][ni][3]);
+                }
+            }
+        }
+    }
+}
+
 #define DEFINE_W4_GEMV(NAME, M_TILE, MODE) \
 extern "C" __global__ \
 __launch_bounds__(W4_BLOCK_THREADS) \
@@ -767,6 +1186,24 @@ void NAME( \
     int group_shift \
 ) { \
     w4_gemv_core<M_TILE, MODE>(x, w_packed, meta, out, m_total, n_total, k_total, group_shift); \
+}
+
+#define DEFINE_W4_ASYM_GEMV_FACTORED(NAME, M_TILE, WARPS) \
+extern "C" __global__ \
+__launch_bounds__((WARPS) * 32) \
+void NAME( \
+    const __nv_bfloat16* __restrict__ x, \
+    const uint32_t* __restrict__ w_packed, \
+    const void* __restrict__ meta, \
+    __nv_bfloat16* __restrict__ out, \
+    int m_total, \
+    int n_total, \
+    int k_total, \
+    int group_shift \
+) { \
+    w4_asym_gemv_factored_core<M_TILE, WARPS>( \
+        x, w_packed, reinterpret_cast<const __half2*>(meta), out, m_total, n_total, k_total, group_shift \
+    ); \
 }
 
 #define DEFINE_W4_WMMA(NAME, MODE) \
@@ -785,15 +1222,41 @@ void NAME( \
     w4_wmma_gemm_core<MODE>(x, w_packed, meta, out, m_total, n_total, k_total, group_shift); \
 }
 
+#define DEFINE_W4_ASYM_MMA(NAME, BM, BN, WM, WN, STAGES) \
+extern "C" __global__ \
+__launch_bounds__((WM) * (WN) * 32) \
+void NAME( \
+    const __nv_bfloat16* __restrict__ x, \
+    const uint32_t* __restrict__ w_packed, \
+    const void* __restrict__ meta, \
+    __nv_bfloat16* __restrict__ out, \
+    int m_total, \
+    int n_total, \
+    int k_total, \
+    int group_shift \
+) { \
+    w4_asym_mma_sm120_core<BM, BN, WM, WN, STAGES>( \
+        x, w_packed, reinterpret_cast<const __half2*>(meta), out, m_total, n_total, k_total, group_shift \
+    ); \
+}
+
 DEFINE_W4_GEMV(w4_sym_linear_m1, 1, 0)
 DEFINE_W4_GEMV(w4_sym_linear_m2, 2, 0)
 DEFINE_W4_GEMV(w4_sym_linear_m4, 4, 0)
 DEFINE_W4_WMMA(w4_sym_linear_wmma, 0)
 
-DEFINE_W4_GEMV(w4_asym_linear_m1, 1, 1)
-DEFINE_W4_GEMV(w4_asym_linear_m2, 2, 1)
-DEFINE_W4_GEMV(w4_asym_linear_m4, 4, 1)
+DEFINE_W4_ASYM_GEMV_FACTORED(w4_asym_linear_m1, 1, 8)
+DEFINE_W4_ASYM_GEMV_FACTORED(w4_asym_linear_m1_small_n, 1, 4)
+DEFINE_W4_ASYM_GEMV_FACTORED(w4_asym_linear_m2, 2, 8)
+DEFINE_W4_ASYM_GEMV_FACTORED(w4_asym_linear_m2_small_n, 2, 4)
+DEFINE_W4_ASYM_GEMV_FACTORED(w4_asym_linear_m4, 4, 8)
+DEFINE_W4_GEMV(w4_legacy_asym_m1, 1, 1)
+DEFINE_W4_GEMV(w4_legacy_asym_m2, 2, 1)
+DEFINE_W4_GEMV(w4_legacy_asym_m4, 4, 1)
 DEFINE_W4_WMMA(w4_asym_linear_wmma, 1)
+DEFINE_W4_ASYM_MMA(w4_asym_linear_mma_16x64, 16, 64, 1, 4, 3)
+DEFINE_W4_ASYM_MMA(w4_asym_linear_mma_32x64, 32, 64, 2, 2, 3)
+DEFINE_W4_ASYM_MMA(w4_asym_linear_mma_64x64, 64, 64, 2, 2, 3)
 
 DEFINE_W4_GEMV(w4_nf4_linear_m1, 1, 2)
 DEFINE_W4_GEMV(w4_nf4_linear_m2, 2, 2)

@@ -52,6 +52,7 @@ pub(super) fn run_owner_radix(
         config.scheduler,
         config.cost_model.clone(),
     )?;
+    scheduler.w4_cost = engine.model.w4_cost_profile();
     let mut work = Vec::with_capacity(config.maximum_request_slots + 1);
     let mut token_ids = Vec::with_capacity(config.maximum_batch_tokens);
     let mut positions = Vec::with_capacity(config.maximum_batch_tokens);
@@ -1204,13 +1205,14 @@ fn admit_request_radix(
         } else {
             2.0
         };
-    let mut predicted_prefill_queue_ms = config.cost_model.predict_request_prefill_ms(
+    let mut predicted_prefill_queue_ms = config.cost_model.predict_request_prefill_ms_with_w4(
         prefix_tokens,
         remaining_prompt,
         config.scheduler.maximum_prefill_tokens,
         active_decodes_now,
         avg_active_decode_ctx,
         config.scheduler.prefill_precision,
+        scheduler.w4_cost,
     ) * prefill_online_scale
         + per_request_tail_overhead_ms;
     for state in slots.entries() {
@@ -1221,13 +1223,14 @@ fn admit_request_radix(
             } else {
                 2.0
             };
-            predicted_prefill_queue_ms += config.cost_model.predict_request_prefill_ms(
+            predicted_prefill_queue_ms += config.cost_model.predict_request_prefill_ms_with_w4(
                 state.prefilled,
                 remaining,
                 config.scheduler.maximum_prefill_tokens,
                 active_decodes_now,
                 avg_active_decode_ctx,
                 config.scheduler.prefill_precision,
+                scheduler.w4_cost,
             ) * prefill_online_scale
                 + queued_tail;
         }
@@ -1235,10 +1238,11 @@ fn admit_request_radix(
     let effective_context =
         Scheduler::effective_decode_context(decode_count, total_attended_tokens, maximum_context);
     let regime = crate::scheduler::DecodeRegime::classify(decode_count, effective_context);
-    let predicted_decode_ms = config.cost_model.predict_decode_ms(
+    let predicted_decode_ms = config.cost_model.predict_decode_ms_with_w4(
         decode_count,
         effective_context,
         config.scheduler.fp8_decode,
+        scheduler.w4_cost,
     ) * scheduler.online_latency_scale(regime);
     if predicted_decode_ms >= config.scheduler.step_budget_ms
         || predicted_decode_ms * 1000.0 >= config.scheduler.tpot_slo_us as f64

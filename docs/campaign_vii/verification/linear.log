@@ -1,0 +1,22 @@
+    Blocking waiting for file lock on build directory
+   Compiling lfm25-inference v0.1.0 (/home/hyy4hc/source/lfm25-inference)
+    Finished `release` profile [optimized] target(s) in 17.82s
+     Running unittests src/lib.rs (target/release/deps/lfm25_inference-c8c0dc2abe7d3be6)
+
+running 1 test
+test model::lfm2::m40_primitive_screening_tests::m59_rotating_linear_matrix ... M59 N=16384 K=2048 g=32 18 rows
+M59 N=16384 K=2048 g=64 36 rows
+M59 N=2048 K=8192 g=32 54 rows
+M59 N=2048 K=8192 g=64 72 rows
+M59 N=6144 K=2048 g=32 90 rows
+M59 N=6144 K=2048 g=64 108 rows
+M59 N=2048 K=2048 g=32 126 rows
+M59 N=2048 K=2048 g=64 144 rows
+M59 N=512 K=2048 g=32 162 rows
+M59 N=512 K=2048 g=64 180 rows
+M59 N=65536 K=2048 g=32 198 rows
+M59 N=65536 K=2048 g=64 216 rows
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 211 filtered out; finished in 25.73s
+

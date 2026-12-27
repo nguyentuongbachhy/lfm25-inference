@@ -1,0 +1,62 @@
+   Compiling lfm25-inference v0.1.0 (/home/hyy4hc/source/lfm25-inference)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.33s
+     Running unittests src/lib.rs (target/debug/deps/lfm25_inference-0aad290bb9ddefac)
+
+running 54 tests
+test cache::allocator::tests::allocator_grows_incrementally_and_reclaims_pages ... ok
+test cache::allocator::tests::cached_page_survives_request_release_and_can_be_shared_and_unpinned ... ok
+test cache::allocator::tests::cached_pages_reduce_future_private_reservation_capacity ... ok
+test cache::allocator::tests::publishing_active_pages_does_not_double_count_reservations ... ok
+test cache::allocator::tests::pin_and_retain_are_atomic_on_error ... ok
+test cache::allocator::tests::reservation_prevents_collective_growth_oom ... ok
+test cache::block_table::tests::tables_have_stable_disjoint_slot_ranges ... ok
+test cache::radix::tests::eviction_never_reclaims_active_or_internal_nodes ... ok
+test cache::radix::tests::longest_match_stops_at_deepest_checkpoint ... ok
+test cache::radix::tests::lru_eviction_reclaims_coldest_leaves_and_prunes_orphans ... ok
+test cache::radix::tests::page_budget_counts_only_new_radix_nodes ... ok
+test cache::radix::tests::namespace_isolation_prevents_cross_tenant_reuse_and_prunes_empty_roots ... ok
+test config::tests::config_validation_accepts_valid_and_rejects_malformed ... ok
+test generation::grammar::tests::json_pda_accepts_valid_json_and_rejects_markdown_or_invalid ... ok
+test generation::ngram_drafter::tests::test_draft_empty_when_below_min_ngram ... ok
+test generation::ngram_drafter::tests::test_draft_finds_exact_ngram_continuation ... ok
+test generation::ngram_drafter::tests::test_draft_prefers_higher_frequency_continuation ... ok
+test generation::sampler::tests::sampling_config_rejects_invalid_values ... ok
+test generation::ngram_drafter::tests::test_draft_multilingual_vietnamese_subwords ... ok
+test cache::radix::tests::refresh_probe_does_not_change_admission_statistics ... ok
+test generation::sampler::tests::xorshift_is_deterministic_for_a_seed ... ok
+test precision::tests::execution_precision_policy_isolates_decode_prefill_mixed_and_speculative_domains ... ok
+test precision::tests::domain_validation_blocks_decode_policy_for_prefill_and_vice_versa ... ok
+test precision::tests::scalar_scale_round_trips ... ok
+test precision::tests::policy_validation_catches_duplicates_unknown_sites_bad_scales_and_provenance_mismatch ... ok
+test generation::ngram_drafter::tests::test_draft_falls_back_to_shorter_ngram ... ok
+test precision::tests::metadata_cannot_certify_a_w4_policy ... ok
+test cache::radix::tests::high_churn_eviction_reuses_node_slab_without_unbounded_growth ... ok
+test precision::tests::shipped_w4_policies_declare_experimental_tradeoffs ... ok
+test generation::ngram_drafter::tests::test_draft_depth_scaling_allows_5_tokens_for_4gram ... ok
+test generation::grammar::tests::json_pda_supports_split_multibyte_utf8_and_rejects_invalid_utf8_or_partial_mutation ... ok
+test scheduler::cost_model::tests::decode_interpolation_extrapolates_conservatively_outside_grid ... ok
+test generation::ngram_drafter::tests::test_draft_depth_scaling_limits_2gram_to_2_tokens ... ok
+test scheduler::cost_model::tests::decode_interpolation_preserves_measurements_and_removes_batch_cliffs ... ok
+test precision::tests::zero_scale_is_identity_and_rejected_when_enabled ... ok
+test scheduler::cost_model::tests::m35_attention_pairs_and_prefill_cost_model_accuracy ... ok
+test generation::grammar::tests::schema_validator_enforces_types_required_enum_and_rejects_unsupported ... ok
+test scheduler::cost_model::tests::measured_points_are_exact_and_unmeasured_interior_is_conservative ... ok
+test scheduler::planner::tests::adaptive_effective_context_and_online_ewma_calibration ... ok
+test scheduler::planner::tests::decode_is_scheduled_before_aged_prefill_without_reallocation ... ok
+test precision::tests::w4_policy_provenance_and_residency_validation ... ok
+test generation::ngram_drafter::tests::test_draft_empty_when_no_match ... ok
+test scheduler::planner::tests::large_long_context_tail_burst_is_decode_only ... ok
+test scheduler::planner::tests::long_tail_pressure_forces_short_cached_tails_to_singletons_too ... ok
+test scheduler::planner::tests::m35_adaptive_non_pow2_chunking_wave_alignment_and_isolated_prefill_ewma ... ok
+test scheduler::planner::tests::packs_multiple_short_prefills_into_one_step ... ok
+test scheduler::planner::tests::small_long_context_tail_batch_keeps_chunked_prefill ... ok
+test scheduler::slots::tests::admission_guard_rolls_back_on_drop_and_keeps_on_commit ... ok
+test scheduler::slots::tests::reserved_slot_can_be_released_before_initialization ... ok
+test scheduler::slots::tests::slots_reuse_preallocated_token_capacity ... ok
+test scheduler::slots::tests::randomized_slot_state_machine_preserves_invariants ... ok
+test tensor::shape::tests::shape_metadata ... ok
+test tokenizer::tests::test_message_content_deserialization ... ok
+test tokenizer::tests::incremental_decoder_matches_full_decode_across_utf8_emoji_and_stops ... ok
+
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+

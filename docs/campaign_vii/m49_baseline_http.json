@@ -1,0 +1,197 @@
+[
+  {
+    "label": "default_fp8",
+    "extra_args": [],
+    "idle_telemetry": {
+      "vram_mib": 6026,
+      "temp_c": 48,
+      "power_w": 18.78,
+      "gr_mhz": 2400,
+      "mem_mhz": 12001
+    },
+    "kv_total_pages": 13292,
+    "waves": {
+      "C=1": {
+        "agg_tok_s_mean": 169.528766752171,
+        "tpot_mean_ms": 5.734487042347186,
+        "tpot_p50_ms": 5.734487042347186,
+        "ttft_mean_ms": 15.88689166722664
+      },
+      "C=8": {
+        "agg_tok_s_mean": 1263.0254684435854,
+        "tpot_mean_ms": 5.86570729761401,
+        "tpot_p50_ms": 5.862825269802848,
+        "ttft_mean_ms": 32.8968830423643
+      },
+      "C=16": {
+        "agg_tok_s_mean": 2443.691573662384,
+        "tpot_mean_ms": 5.634224638222361,
+        "tpot_p50_ms": 5.630524526481091,
+        "ttft_mean_ms": 54.97628170754373
+      }
+    },
+    "cold_long_ttft": {
+      "prompt_tokens": 1624,
+      "ttft_ms_runs": [
+        137.93526499648578,
+        138.7101040018024,
+        138.3623970032204
+      ],
+      "ttft_ms_mean": 138.33592200050285
+    },
+    "post_telemetry": {
+      "vram_mib": 6028,
+      "temp_c": 62,
+      "power_w": 83.91,
+      "gr_mhz": 2707,
+      "mem_mhz": 12001
+    }
+  },
+  {
+    "label": "mxfp8_all_prefill",
+    "extra_args": [
+      "--prefill-precision",
+      "mxfp8-all"
+    ],
+    "idle_telemetry": {
+      "vram_mib": 6092,
+      "temp_c": 52,
+      "power_w": 26.09,
+      "gr_mhz": 2377,
+      "mem_mhz": 12001
+    },
+    "kv_total_pages": 11244,
+    "waves": {
+      "C=1": {
+        "agg_tok_s_mean": 168.80704589065715,
+        "tpot_mean_ms": 5.809076566177682,
+        "tpot_p50_ms": 5.809076566177682,
+        "ttft_mean_ms": 12.881125333175683
+      }
+    },
+    "cold_long_ttft": {
+      "prompt_tokens": 1624,
+      "ttft_ms_runs": [
+        72.9387610044796,
+        72.1239200065611,
+        71.578009010409
+      ],
+      "ttft_ms_mean": 72.21356334048323
+    },
+    "post_telemetry": {
+      "vram_mib": 6092,
+      "temp_c": 59,
+      "power_w": 81.16,
+      "gr_mhz": 2722,
+      "mem_mhz": 11001
+    }
+  },
+  {
+    "label": "w4_q1_comp",
+    "extra_args": [
+      "--w4-policy",
+      "docs/campaign_vi/policies/q1_prot_top16_g32_cvfp8.json",
+      "--w4-residency",
+      "compressed"
+    ],
+    "idle_telemetry": {
+      "vram_mib": 5994,
+      "temp_c": 52,
+      "power_w": 24.48,
+      "gr_mhz": 2325,
+      "mem_mhz": 12001
+    },
+    "kv_total_pages": 16023,
+    "waves": {
+      "C=1": {
+        "agg_tok_s_mean": 212.8861693215821,
+        "tpot_mean_ms": 4.551498772574604,
+        "tpot_p50_ms": 4.551498772574604,
+        "ttft_mean_ms": 13.516496668065278
+      },
+      "C=16": {
+        "agg_tok_s_mean": 2596.896312595209,
+        "tpot_mean_ms": 5.208608116061047,
+        "tpot_p50_ms": 5.2025073598121745,
+        "ttft_mean_ms": 58.46045225037718
+      }
+    },
+    "post_telemetry": {
+      "vram_mib": 5996,
+      "temp_c": 62,
+      "power_w": 82.94,
+      "gr_mhz": 2737,
+      "mem_mhz": 11001
+    }
+  },
+  {
+    "label": "w4_b1_comp",
+    "extra_args": [
+      "--w4-policy",
+      "docs/campaign_vi/policies/b1_prot_top40_g32_cvfp8.json",
+      "--w4-residency",
+      "compressed"
+    ],
+    "idle_telemetry": {
+      "vram_mib": 6026,
+      "temp_c": 53,
+      "power_w": 28.87,
+      "gr_mhz": 2362,
+      "mem_mhz": 12001
+    },
+    "kv_total_pages": 18924,
+    "waves": {
+      "C=1": {
+        "agg_tok_s_mean": 261.00100447906215,
+        "tpot_mean_ms": 3.6695763650756805,
+        "tpot_p50_ms": 3.6695763650756805,
+        "ttft_mean_ms": 13.713725672763152
+      }
+    },
+    "post_telemetry": {
+      "vram_mib": 6026,
+      "temp_c": 63,
+      "power_w": 83.14,
+      "gr_mhz": 2452,
+      "mem_mhz": 11001
+    }
+  },
+  {
+    "label": "w4_m1_comp",
+    "extra_args": [
+      "--w4-policy",
+      "docs/campaign_vi/policies/m1_prot_top64_g32_lmfp8.json",
+      "--w4-residency",
+      "compressed"
+    ],
+    "idle_telemetry": {
+      "vram_mib": 6058,
+      "temp_c": 55,
+      "power_w": 28.78,
+      "gr_mhz": 2212,
+      "mem_mhz": 11001
+    },
+    "kv_total_pages": 20802,
+    "waves": {
+      "C=1": {
+        "agg_tok_s_mean": 321.83496270341567,
+        "tpot_mean_ms": 2.9498975554286506,
+        "tpot_p50_ms": 2.9498975554286506,
+        "ttft_mean_ms": 12.933898673509248
+      },
+      "C=16": {
+        "agg_tok_s_mean": 2721.4915234299183,
+        "tpot_mean_ms": 4.857687265559444,
+        "tpot_p50_ms": 4.849855611119271,
+        "ttft_mean_ms": 63.59810029152868
+      }
+    },
+    "post_telemetry": {
+      "vram_mib": 6058,
+      "temp_c": 63,
+      "power_w": 81.13,
+      "gr_mhz": 2722,
+      "mem_mhz": 11001
+    }
+  }
+]

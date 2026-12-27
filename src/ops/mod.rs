@@ -11,6 +11,7 @@ mod attention_splitk_bench_tests;
 mod attention_splitk_tests;
 mod embedding;
 mod gather;
+mod gptq;
 mod linear;
 mod mok_dispatch;
 #[cfg(test)]
@@ -53,6 +54,11 @@ pub use embedding::embedding_bf16;
 pub(crate) use embedding::embedding_bf16_into;
 pub use gather::gather_rows_bf16;
 pub(crate) use gather::gather_rows_bf16_into;
+#[cfg(test)]
+pub(crate) use gptq::PreparedGptqHessian;
+pub(crate) use gptq::{
+    gptq_accumulate_hessian, gptq_prepare_hessian_inverse_chol, gptq_quantize_weight_w4_asym,
+};
 pub use linear::{linear_bf16, linear_last_row_bf16};
 pub(crate) use linear::{
     linear_bf16_into, linear_fp8_e4m3, linear_fp8_e4m3_dynamic, linear_fp8_e4m3_dynamic_into,

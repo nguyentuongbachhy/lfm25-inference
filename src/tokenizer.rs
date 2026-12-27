@@ -28,6 +28,18 @@ impl Lfm2Tokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// Tokenizes a raw completion prompt (`/v1/completions`, `/api/generate`),
+    /// prepending `<|startoftext|>` unless already present, matching
+    /// `tokenizer_config.json` (`add_bos_token: true`).
+    pub fn encode_completion_prompt(&self, prompt: &str) -> Result<Vec<u32>> {
+        if prompt.starts_with("<|startoftext|>") {
+            self.encode_text(prompt)
+        } else {
+            let formatted = format!("<|startoftext|>{prompt}");
+            self.encode_text(&formatted)
+        }
+    }
+
     pub fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
         let encoding = self
             .inner
@@ -480,6 +492,23 @@ mod tests {
         }
         assert!(dec.stopped());
         assert_eq!(out, "Prefix answer ");
+        Ok(())
+    }
+
+    #[test]
+    fn encode_completion_prompt_prepends_single_bos() -> Result<()> {
+        let model_dir = Path::new("models/LFM2.5-1.2B-Instruct");
+        if !model_dir.exists() {
+            return Ok(());
+        }
+        let tokenizer = Lfm2Tokenizer::from_model_dir(model_dir)?;
+        let raw = tokenizer.encode_text("Artificial intelligence is")?;
+        let comp = tokenizer.encode_completion_prompt("Artificial intelligence is")?;
+        assert_eq!(comp.first().copied(), Some(1));
+        assert_eq!(&comp[1..], raw.as_slice());
+        let explicit =
+            tokenizer.encode_completion_prompt("<|startoftext|>Artificial intelligence is")?;
+        assert_eq!(explicit, comp);
         Ok(())
     }
 }

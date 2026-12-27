@@ -1,0 +1,7 @@
+# Independent confirmation E
+
+Freeze before scoring. D has been seen. E is an additional falsification test with 24 original synthetic texts, four per domain. It deliberately includes repetitive and structured data. No common 10-word whitespace shingles with A, B, C or D. This narrow diagnostic cannot establish general model quality. Do not select, modify or calibrate against E.
+
+Locked candidates are c7_q1_gptq_16_d05 and c7_sens16_gptq_d05 with their tracked artifact digests, compressed occupancy, BF16 KV, selected FP8 bank and default prefill. Controls are exact BF16, default FP8 and RTN Q1. No candidate substitution. Sens15 already exceeds the full sequence worst-case limit on D. All W4 remains experimental pending all gates.
+
+Require 4,000 or more scored tokens. Use the unchanged M47 strict limits for combined, full sequence and prefill handoff relative to exact BF16. Require zero nonfinite logits, relative PPL increase at most 3%, worst domain 5%, p95 sequence 5%, worst sequence 8%, mean KL 0.025, p95 KL 0.100, minimum top-1 agreement 0.920 and top-5 overlap 0.880. Require successful 2K and 4K retrieval and four valid JSON responses for the combined model. Fresh retrieval value ORCHID-PEBBLE-5813. JSON tasks cover water freezing point, hexagon sides, copper symbol and Python list mutability. Report cosine diagnostics without introducing a new cutoff. Any miss blocks promotion.

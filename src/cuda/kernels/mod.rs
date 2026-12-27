@@ -4,6 +4,7 @@ mod attention_fused;
 mod embedding;
 mod fp8_quantize;
 mod gather;
+mod gptq_quantize;
 mod int4_linear;
 mod kernel_set;
 mod kv_cache;
@@ -45,6 +46,7 @@ use fp8_quantize::Fp8QuantizeKernels;
 pub(crate) use fp8_quantize::mxfp8_scale_storage_len;
 use gather::GatherKernels;
 pub(crate) use gather::GatherLaunch;
+use gptq_quantize::GptqQuantizeKernels;
 use int4_linear::Int4LinearKernels;
 use kernel_set::KernelSet;
 use kv_cache::KvCacheKernels;
@@ -82,6 +84,8 @@ pub(crate) struct Kernels {
     short_conv: ShortConvKernels,
     sampling: SamplingKernels,
     fp8_quantize: Fp8QuantizeKernels,
+    context: Arc<CudaContext>,
+    gptq_quantize: std::sync::OnceLock<Result<GptqQuantizeKernels, String>>,
     #[allow(dead_code)]
     int4_linear: Int4LinearKernels,
     gather: GatherKernels,
@@ -104,7 +108,13 @@ impl Kernels {
             short_conv: ShortConvKernels::load(context)?,
             sampling: SamplingKernels::load(context)?,
             fp8_quantize: Fp8QuantizeKernels::load(context)?,
-            int4_linear: Int4LinearKernels::load(context)?,
+            context: context.clone(),
+            gptq_quantize: std::sync::OnceLock::new(),
+            int4_linear: {
+                let mut kernels = Int4LinearKernels::load(context)?;
+                kernels.sm120 = context.compute_capability()? == (12, 0);
+                kernels
+            },
             gather: GatherKernels::load(context)?,
             metadata: MetadataKernels::load(context)?,
         })
@@ -160,6 +170,13 @@ impl Kernels {
 
     pub(crate) fn fp8_quantize(&self) -> &Fp8QuantizeKernels {
         &self.fp8_quantize
+    }
+
+    pub(crate) fn gptq_quantize(&self) -> Result<&GptqQuantizeKernels> {
+        self.gptq_quantize
+            .get_or_init(|| GptqQuantizeKernels::load(&self.context).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     #[allow(dead_code)]
