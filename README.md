@@ -14,7 +14,8 @@ Key runtime features:
 - **GPU-Native Batched Sampling**: Persistent `SamplingWorkspace` (zero per-step allocs) executing device-resident temperature, exact 64-bit radix top-k, 32-bit top-p nucleus, deduplicated repetition penalty, and deterministic seeded RNG with zero CPU logit downloads; differentially verified against CPU softmax reference.
 - **Structured Outputs (Levels 1–3)**: Level 1 strict JSON Schema keyword allowlist (`400` on unsupported keywords like `$ref`, `pattern`, `multipleOf`, `format`); Level 2 strict post-generation JSON Schema validation + truncation rejection (`422`); Level 3 GPU logit-masked RFC-8259 JSON PDA with typed `JsonRootKind` and full RFC-3629 multi-byte UTF-8 support (e.g. Vietnamese/CJK/emoji split across BPE tokens) initialized off the GPU-owner thread (`~13 ms`).
 - **Tensor Core FlashAttention**: Contiguous & segmented/ragged prefill FlashAttention with zero padding waste.
-- **Selective FP8 E4M3 Decode (v2 Provenance-Gated)**: Checkpoint- and GPU-validated (+0.226% NLL delta) selective FP8 decode policy (`schema_version: 2`, verifying full-file `model_sha256`, `config_sha256`, `tokenizer_sha256`, and GPU compute capability before auto-loading, falling back safely to BF16 on mismatch; serves decode batches $B \le 64$).
+- **Selective FP8 E4M3 Decode (v2 Provenance-Gated, Production Default)**: Checkpoint- and GPU-validated (+0.226% NLL delta) selective FP8 decode policy (`schema_version: 2`, verifying full-file `model_sha256`, `config_sha256`, `tokenizer_sha256`, and GPU compute capability before auto-loading, falling back safely to BF16 on mismatch; serves decode batches $B \le 64$).
+- **SM120-Native W4A16 Kernels & Offline GPU GPTQ (Campaign VII, Experimental Opt-In)**: 3-stage `cp.async` + `ldmatrix` + `mma.sync.m16n8k16` fused W4A16 linear kernels with zero global BF16 dequantization scratch on supported SM120 fused paths ($M \le 1024$, $K \bmod 64 = 0$; budgeted 64 MiB fallback retained for $M > 1024$ or non-SM120), hardware-calibrated W4 scheduler cost modeling, and a zero-Python native Rust+CUDA sequential GPU GPTQ calibrator (`--calibrate-w4`) with provenance-verified `.w4bin` artifacts (`--w4-policy` + `--w4-weights`). All W4/GPTQ policies remain strictly opt-in under conservative runtime governance.
 - **Hardened Security Defaults**: Loopback-only default with post-bind resolved-IP verification; non-loopback bindings fail closed unless `LFM25_API_KEY` or `LFM25_TENANT_KEYS` is configured (constant-time Bearer auth), strict configurable CORS allowlist (`LFM25_CORS_ORIGINS`, no wildcard `*`), security headers, connection/tokenization/body/header/timeout bounds, and a `1000 RPS` default global token-bucket rate limiter (`LFM25_RATE_LIMIT_RPS`, exempting `/health`).
 
 The current validated target is an NVIDIA GeForce RTX 5060 Laptop GPU
@@ -400,6 +401,63 @@ Measured on a 738-token multi-turn prompt with unique cold session nonce ([`docs
 `--page-size` and precision selection are engine startup policies. They are not
 request-level overrides.
 
+### Campaign VII (M49–M60): SM120 W4A16, Native GPU GPTQ & Canonical M60 Evidence
+
+Campaign VII adds SM120-specialized W4A16 kernels, zero-scratch fused compressed prefill ($M \le 1024$), W4 scheduler cost modeling, native Rust+CUDA offline GPU GPTQ calibration, hardened `.w4bin` artifact loading, and an intentional raw-completion BOS-token fix (`<|startoftext|>` on `/v1/completions` and `/api/generate`, matching `tokenizer_config.json: "add_bos_token": true`).
+
+#### Canonical M60 Final-Revision HTTP Performance (4 Order-Balanced Blocks, 1,825-Token Prompt, RTX 5060 Laptop SM120)
+
+Medians across 4 Latin-rotated blocks (`docs/campaign_vii/m60/m60_final_performance_matrix.json`, binary SHA-256 `9e9f690b648c...` vs. frozen `e27ef682` baseline `b9183e19...`). Paired statistical deltas are reported separately in parentheses:
+
+| Metric | Previous Default FP8 (`e27ef682`) | Campaign VII Default FP8 | GPTQ Q1 (`c7_q1_gptq_16_d05`) | GPTQ M1 (`c7_m1_gptq_64`) |
+|---|---:|---:|---:|---:|
+| **HTTP C=1 TPOT** (median) | `5.36 ms` | `5.37 ms` *(paired mean `+1.48%`)* | **`4.43 ms`** *(paired `-17.14%`)* | **`2.81 ms`** *(paired `-47.77%`)* |
+| **HTTP C=1 Throughput** (median) | `181.2 tok/s` | `180.8 tok/s` *(paired `-1.47%`)* | **`218.4 tok/s`** *(paired `+20.50%`)* | **`340.9 tok/s`** *(paired `+88.97%`)* |
+| **HTTP C=16 Throughput** (median) | `2,281 tok/s` | `2,280 tok/s` *(paired `-0.13%`)* | **`2,565 tok/s`** *(paired `+11.13%`)* | **`2,843 tok/s`** *(paired `+23.70%`)* |
+| **Cold TTFT, 1,825 tokens** (median) | `155.9 ms` | `154.9 ms` *(paired `-0.65%`, TOST equiv)* | `162.3 ms` *(paired `+3.86%`)* | `167.3 ms` *(paired `+7.27%`)* |
+| **Peak Serving VRAM** | `6,028 MiB` | `6,030 MiB` | **`5,324 MiB`** *(`-775.00 MiB` weights)* | **`4,556 MiB`** *(`-1,628.88 MiB` weights)* |
+
+#### Final Precision-Policy Classification & Opt-In Usage
+
+| Policy | Classification |
+|---|---|
+| Campaign V selective FP8 decode + BF16 prefill | **Production default** |
+| `c7_q1_gptq_16_d05` | Diagnostic quality accepted; **experimental opt-in** |
+| `c7_sens16_gptq_d05` | Diagnostic quality accepted; **experimental opt-in** |
+| `c7_sens15_lmw4_d05` | **Experimental quality trade-off** |
+| `c7_m1_gptq_64` | **Experimental quality trade-off** |
+| Campaign VI RTN W4 policies | **Experimental quality trade-off** |
+
+No W4/GPTQ policy is promoted to production default. Derived `.w4bin` weight files are gitignored and not redistributed; reproduce locally from your checkpoint (~19 s on RTX 5060) and pass `--w4-policy` + `--w4-weights` explicitly:
+
+```bash
+# 1. Calibrate GPTQ Q1 artifact locally
+./target/release/lfm25-inference \
+  --calibrate-w4 docs/campaign_vii/policies/c7_q1_gptq_16_d05.json \
+  --w4-calibration-corpus docs/campaign_vii/m54_calibration_corpus.json \
+  --w4-calibration-output target/w4_artifacts/c7_q1_gptq_16_d05.w4bin \
+  --w4-damp 0.05
+
+# 2. Serve with explicit opt-in W4/GPTQ flags (emits conservative startup warning)
+./target/release/lfm25-inference \
+  --serve 127.0.0.1:8088 \
+  --hardware-profile docs/serving/m35-adaptive-hardware-ps16.cost-model.json \
+  --w4-policy docs/campaign_vii/policies/c7_q1_gptq_16_d05.json \
+  --w4-weights target/w4_artifacts/c7_q1_gptq_16_d05.w4bin \
+  --w4-residency compressed
+```
+
+#### Campaign VII Required Disclosures
+
+- **Diagnostic vs. Downstream Quality:** `c7_q1_gptq_16_d05` and `c7_sens16_gptq_d05` passed all 12/12 unchanged strict 4K diagnostic criteria across M47 Regression C, Holdout D, and Confirmation E, but did not pass all preregistered M60.4 downstream qualification gates: GPTQ Q1 WikiText-2 test KL was `0.0332` (exceeding the `0.025` threshold despite `+0.93%` PPL), several subset non-inferiority tests remain statistically inconclusive ($N=100\text{–}200$), and Structured JSON schema conformance was `16/20` for both BF16 reference and GPTQ Q1 with `14/20` factual accuracy on Q1.
+- **Statistical Equivalence Scope:** Formal final-revision TOST equivalence (`±2.5%`, $\alpha = 0.05$) was established for cold 1,825-token TTFT (`[-1.22%, -0.07%]`), but not conclusively established for C1/C8/C16 decode in the 4-block M60 run due to GPU memory-clock P-state variation (`11,001` vs. `12,001 MHz`).
+- **M57 Reverted / Graph Bounds:** M57 execution-planning experiments (pre-capture cuBLASLt autotuning, pinned metadata slab, $B=32$ graphs, deferred event eviction) were reverted in `00f72db` and are not part of the final implementation. Expanded CUDA Graph batch coverage remains capped at $B \le 16$ with a 48-entry LRU cache.
+- **Roofline & Profiler Boundaries:** Reported roofline efficiency ratios derive from logical byte accounting and CUDA-event timing, not physical DRAM hardware counters. Nsight Compute (`ncu`), CUPTI, and GPU Nsight Systems tracing remain blocked on the validated WSL2 WDDM host.
+- **Hardware & Scratch Scope:** Non-SM120 physical GPU execution remains unverified. Zero global BF16 dequantization scratch applies to supported SM120 fused paths ($M \le 1024$, $K \bmod 64 = 0$); fallback paths retain budgeted scratch (`64 MiB`).
+- **Intentional Raw-Completion Correction:** The M60 BOS-token fix (`encode_completion_prompt`) intentionally corrects missing `<|startoftext|>` tokenization on `/v1/completions` and `/api/generate`; default runtime outputs on raw completion endpoints are therefore intentionally not bit-identical to `e27ef682`.
+
+See [`docs/campaign_vii/campaign_vii_final_report.md`](docs/campaign_vii/campaign_vii_final_report.md) and [`docs/campaign_vii/m60/m60_pre_merge_acceptance_report.md`](docs/campaign_vii/m60/m60_pre_merge_acceptance_report.md) for complete evidence.
+
 ### Production Defaults & Empirical Gating Matrix
 
 All runtime defaults are frozen according to empirical ABBA benchmarking across diverse prompt languages on the target RTX 5060 Laptop GPU.
@@ -587,6 +645,8 @@ scripts/    architecture boundary checks, serving tests, and benchmark automatio
 
 Start with these files:
 
+- [`docs/campaign_vii/campaign_vii_final_report.md`](docs/campaign_vii/campaign_vii_final_report.md) — Campaign VII (M49–M60) final research and engineering acceptance report.
+- [`docs/campaign_vii/m60/m60_pre_merge_acceptance_report.md`](docs/campaign_vii/m60/m60_pre_merge_acceptance_report.md) — M60 pre-merge qualification, downstream evaluation, byte-level memory inventory, and evidence reconciliation.
 - [`docs/campaign/campaign_report.md`](docs/campaign/campaign_report.md) — consolidated engineering campaign report, finding register, verification results, and optimization decisions.
 - [`docs/campaign/architecture.md`](docs/campaign/architecture.md) — module boundaries, dependency direction, and ownership model.
 - [`docs/campaign/invariants_and_lifecycle.md`](docs/campaign/invariants_and_lifecycle.md) — request lifecycle, allocator, radix eviction, and VRAM budget invariants.
@@ -627,4 +687,6 @@ starting another optimization campaign.
 
 ## License
 
-No license has been specified yet.
+This repository is licensed under the [MIT License](LICENSE).
+
+Model checkpoints (`models/LFM2.5-1.2B-Instruct/`, gitignored) and any locally derived quantized `.w4bin` weight artifacts are governed by Liquid AI's upstream LFM Open License v1.0 and are not redistributed in this repository.
